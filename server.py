@@ -33,6 +33,11 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SILENCE_RMS_THRESHOLD = 0.003
 MAX_NEW_TOKENS = 35
 
+# Safety limit for word-level Catch-up inside one long ayah.
+# Small gaps are filled from the official Quran text; large jumps keep the
+# original behavior to avoid displaying a long section based on a bad match.
+MAX_WORD_CATCH_UP_GAP = 8
+
 
 # =========================================================
 # Load model once
@@ -311,6 +316,67 @@ def get_display_phrase(
     return " ".join(official_words[start:end])
 
 
+def get_display_phrase_with_span(
+    chunk_text,
+    official_display_text,
+    max_words=10,
+    min_words=4,
+    min_match_words=2
+):
+    """
+    Builds the same display phrase as get_display_phrase, while also returning
+    the displayed word range inside the official ayah.
+
+    The returned indexes are used only for long-ayah word catch-up. If a safe
+    word span cannot be identified, both indexes are returned as None so the
+    existing display behavior remains unchanged.
+    """
+    official_words = official_display_text.split()
+    official_norm_words = [
+        normalize_arabic(word)
+        for word in official_words
+    ]
+
+    chunk_norm_words = normalize_arabic(chunk_text).split()
+
+    if not official_words or not chunk_norm_words:
+        return official_display_text, None, None
+
+    matcher = SequenceMatcher(
+        None,
+        official_norm_words,
+        chunk_norm_words
+    )
+
+    match = matcher.find_longest_match(
+        0,
+        len(official_norm_words),
+        0,
+        len(chunk_norm_words)
+    )
+
+    if match.size < min_match_words:
+        return official_display_text, None, None
+
+    start = match.a
+    end = match.a + match.size
+
+    while (end - start) < min_words:
+        if end < len(official_words):
+            end += 1
+        elif start > 0:
+            start -= 1
+        else:
+            break
+
+    if (end - start) > max_words:
+        end = start + max_words
+
+    display_phrase = " ".join(official_words[start:end])
+
+    return display_phrase, start, end
+
+
 
 # =========================================================
 # Catch-up
@@ -352,6 +418,11 @@ class SequentialTracker:
         self.last_surah = None
         self.last_ayah = None
         self.last_display_text = None
+
+        # Tracks the end of the last displayed word range inside a long ayah.
+        # It is not used for short ayahs or for ayah-to-ayah Catch-up.
+        self.last_word_end_index = None
+
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
 
@@ -359,6 +430,7 @@ class SequentialTracker:
         self.last_surah = None
         self.last_ayah = None
         self.last_display_text = None
+        self.last_word_end_index = None
 
     def get_last_ayah_in_surah(self, surah):
         rows = quran_df[quran_df["sora"] == surah]
@@ -395,6 +467,7 @@ class SequentialTracker:
             self.last_surah = current_surah
             self.last_ayah = current_ayah
             self.last_display_text = display_text
+            self.last_word_end_index = None
 
             return {
                 "tracker_decision": "ACCEPT_FIRST_MATCH",
@@ -417,6 +490,7 @@ class SequentialTracker:
                 self.last_surah = current_surah
                 self.last_ayah = current_ayah
                 self.last_display_text = display_text
+                self.last_word_end_index = None
 
                 return {
                     "tracker_decision":
@@ -451,6 +525,7 @@ class SequentialTracker:
         if 1 <= ayah_diff <= self.max_forward_jump:
             self.last_ayah = current_ayah
             self.last_display_text = display_text
+            self.last_word_end_index = None
 
             return {
                 "tracker_decision": "ACCEPT_FORWARD",
@@ -734,6 +809,9 @@ def process_chunk_text(chunk_text):
                 tracker.last_surah = selected["surah"]
                 tracker.last_ayah = selected["ayah"]
                 tracker.last_display_text = catch_up_messages[-1]["text"]
+                tracker.last_word_end_index = len(
+                    selected["display_text"].split()
+                )
 
                 for message in catch_up_messages:
                     message["score"] = selected["score"]
@@ -816,15 +894,75 @@ def process_chunk_text(chunk_text):
         chunk_text
     )
 
-    display_phrase = get_display_phrase(
-        chunk_text,
-        clean_display,
-        max_words=10
-    )
+    official_word_count = len(clean_display.split())
+    is_long_ayah = official_word_count > 10
+
+    display_start = None
+    display_end = None
+
+    # Word-level tracking is intentionally limited to long ayahs only.
+    # Short ayahs keep using the exact original behavior.
+    if is_long_ayah:
+        (
+            display_phrase,
+            display_start,
+            display_end
+        ) = get_display_phrase_with_span(
+            chunk_text,
+            clean_display,
+            max_words=10
+        )
+    else:
+        display_phrase = get_display_phrase(
+            chunk_text,
+            clean_display,
+            max_words=10
+        )
 
     # Save tracker state before trying to update it.
     previous_surah = tracker.last_surah
     previous_ayah = tracker.last_ayah
+    previous_word_end = tracker.last_word_end_index
+
+    word_catch_up = False
+
+    # Apply word Catch-up only when all safety conditions are met:
+    # 1) Python accepted the match as safe.
+    # 2) We are still in the exact same surah and ayah.
+    # 3) The ayah is long and both word ranges are known.
+    # 4) The new recognized section starts after the last displayed word,
+    #    meaning there is a real missing gap to fill.
+    if (
+        safety_result["decision"] == "SAFE_TO_DISPLAY"
+        and is_long_ayah
+        and previous_surah == selected["surah"]
+        and previous_ayah == selected["ayah"]
+        and previous_word_end is not None
+        and display_start is not None
+        and display_end is not None
+        and display_start > previous_word_end
+        and (
+            display_start - previous_word_end
+        ) <= MAX_WORD_CATCH_UP_GAP
+        and display_end > previous_word_end
+    ):
+        official_words = clean_display.split()
+
+        catch_up_start = min(
+            previous_word_end,
+            len(official_words)
+        )
+
+        catch_up_end = min(
+            display_end,
+            len(official_words)
+        )
+
+        if catch_up_end > catch_up_start:
+            display_phrase = " ".join(
+                official_words[catch_up_start:catch_up_end]
+            )
+            word_catch_up = True
 
     tracker_result = tracker.check_transition(
         selected,
@@ -852,6 +990,9 @@ def process_chunk_text(chunk_text):
             tracker.last_surah = selected["surah"]
             tracker.last_ayah = selected["ayah"]
             tracker.last_display_text = catch_up_messages[-1]["text"]
+            tracker.last_word_end_index = len(
+                selected["display_text"].split()
+            )
 
             for message in catch_up_messages:
                 message["score"] = selected["score"]
@@ -866,12 +1007,33 @@ def process_chunk_text(chunk_text):
         else safety_result["decision"]
     )
 
+    # Save word progress only for a safe, confidently located section of a
+    # long ayah. Short ayahs and rejected results are untouched.
+    if (
+        final_safety == "SAFE_TO_DISPLAY"
+        and is_long_ayah
+        and display_end is not None
+    ):
+        if (
+            previous_surah == selected["surah"]
+            and previous_ayah == selected["ayah"]
+        ):
+            tracker.last_word_end_index = max(
+                previous_word_end or 0,
+                display_end
+            )
+        else:
+            tracker.last_word_end_index = display_end
+
     message = build_quran_json(
         selected,
         tracker_result["display_text"],
         final_safety,
         tracker_result["tracker_decision"]
     )
+
+    if word_catch_up and final_safety == "SAFE_TO_DISPLAY":
+        message["decision"] = "WORD_CATCH_UP_DISPLAY"
 
     message["score"] = selected["score"]
     message["transcription"] = chunk_text
