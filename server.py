@@ -451,7 +451,7 @@ class SequentialTracker:
 
         return self.last_ayah >= final_ayah
 
-    def check_transition(self, best_match, safety_decision, display_text):
+        def check_transition(self, best_match, safety_decision, display_text):
         if safety_decision != "SAFE_TO_DISPLAY":
             return {
                 "tracker_decision": "KEEP_LAST_CONFIRMED",
@@ -511,8 +511,10 @@ class SequentialTracker:
                 ),
                 "display_text": self.last_display_text
             }
+
         ayah_diff = current_ayah - self.last_ayah
 
+        # الإمام أعاد نفس الآية الحالية
         if ayah_diff == 0:
             self.last_display_text = display_text
 
@@ -522,63 +524,77 @@ class SequentialTracker:
                 "display_text": display_text
             }
 
-    # إذا رجع الإمام لآية سابقة لتصحيح القراءة،
-# نقبل الرجوع إذا كانت المطابقة قوية.
-if ayah_diff < 0:
-    backward_distance = abs(ayah_diff)
+        # انتقال طبيعي إلى الآية التالية
+        if 1 <= ayah_diff <= self.max_forward_jump:
+            self.last_ayah = current_ayah
+            self.last_display_text = display_text
+            self.last_word_end_index = None
 
-    if (
-        (
-            backward_distance <= 5
-            and current_score >= 90
-        )
-        or current_score >= 98
-    ):
-        self.last_ayah = current_ayah
-        self.last_display_text = display_text
+            return {
+                "tracker_decision": "ACCEPT_FORWARD",
+                "reason": f"Moved forward by {ayah_diff} ayah(s)",
+                "display_text": display_text
+            }
+
+        # إذا رجع الإمام لآية سابقة لتصحيح القراءة،
+        # نقبل الرجوع إذا كانت المطابقة قوية.
+        if ayah_diff < 0:
+            backward_distance = abs(ayah_diff)
+
+            if (
+                (
+                    backward_distance <= 5
+                    and current_score >= 90
+                )
+                or current_score >= 98
+            ):
+                self.last_ayah = current_ayah
+                self.last_display_text = display_text
+                self.last_word_end_index = None
+
+                return {
+                    "tracker_decision":
+                        "ACCEPT_BACKWARD_REPEAT",
+                    "reason": (
+                        "Imam repeated a previous ayah. "
+                        f"Moved backward by "
+                        f"{backward_distance} ayah(s)"
+                    ),
+                    "display_text": display_text
+                }
+
+            return {
+                "tracker_decision":
+                    "KEEP_LAST_CONFIRMED",
+                "reason": (
+                    "Backward jump rejected because "
+                    f"confidence was too low. "
+                    f"Distance={backward_distance}, "
+                    f"score={current_score}"
+                ),
+                "display_text": self.last_display_text
+            }
+
+        # القفزة الأمامية الكبيرة يترك التعامل معها لنظام Catch-up
+        if ayah_diff > self.max_forward_jump:
+            return {
+                "tracker_decision":
+                    "KEEP_LAST_CONFIRMED",
+                "reason": (
+                    "Forward jump rejected. Expected ayah "
+                    f"{self.last_ayah + 1}, "
+                    f"but got ayah {current_ayah}"
+                ),
+                "display_text": self.last_display_text
+            }
 
         return {
             "tracker_decision":
-                "ACCEPT_BACKWARD_REPEAT",
-            "reason": (
-                "Imam repeated a previous ayah. "
-                f"Moved backward by "
-                f"{backward_distance} ayah(s)"
-            ),
-            "display_text": display_text
+                "KEEP_LAST_CONFIRMED",
+            "reason":
+                "Transition rejected; not updating yet",
+            "display_text": self.last_display_text
         }
-
-    return {
-        "tracker_decision":
-            "KEEP_LAST_CONFIRMED",
-        "reason": (
-            "Backward jump rejected because "
-            f"confidence was too low. "
-            f"Distance={backward_distance}, "
-            f"score={current_score}"
-        ),
-        "display_text": self.last_display_text
-    }
-
-if ayah_diff > self.max_forward_jump:
-    return {
-        "tracker_decision":
-            "KEEP_LAST_CONFIRMED",
-        "reason": (
-            "Forward jump rejected. Expected ayah "
-            f"{self.last_ayah + 1}, "
-            f"but got ayah {current_ayah}"
-        ),
-        "display_text": self.last_display_text
-    }
-
-return {
-    "tracker_decision":
-        "KEEP_LAST_CONFIRMED",
-    "reason":
-        "Transition rejected; not updating yet",
-    "display_text": self.last_display_text
-}
 
 
 tracker = SequentialTracker(max_forward_jump=1, resync_score=98)
