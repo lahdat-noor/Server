@@ -1,10 +1,11 @@
 ---
 title: Lahdat Noor Quran Server
-emoji: 📈
-colorFrom: red
-colorTo: pink
+emoji: 🕌
+colorFrom: green
+colorTo: blue
 sdk: docker
+app_port: 7860
 pinned: false
 ---
 
-Check out the configuration reference at https://huggingface.co/docs/hub/spaces-config-reference
+FastAPI server for Quran text matching and Quran Whisper audio transcription.
