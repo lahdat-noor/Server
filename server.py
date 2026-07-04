@@ -451,7 +451,7 @@ class SequentialTracker:
 
         return self.last_ayah >= final_ayah
 
-        def check_transition(self, best_match, safety_decision, display_text):
+    def check_transition(self, best_match, safety_decision, display_text):
         if safety_decision != "SAFE_TO_DISPLAY":
             return {
                 "tracker_decision": "KEEP_LAST_CONFIRMED",
@@ -514,7 +514,6 @@ class SequentialTracker:
 
         ayah_diff = current_ayah - self.last_ayah
 
-        # الإمام أعاد نفس الآية الحالية
         if ayah_diff == 0:
             self.last_display_text = display_text
 
@@ -524,7 +523,6 @@ class SequentialTracker:
                 "display_text": display_text
             }
 
-        # انتقال طبيعي إلى الآية التالية
         if 1 <= ayah_diff <= self.max_forward_jump:
             self.last_ayah = current_ayah
             self.last_display_text = display_text
@@ -575,7 +573,6 @@ class SequentialTracker:
                 "display_text": self.last_display_text
             }
 
-        # القفزة الأمامية الكبيرة يترك التعامل معها لنظام Catch-up
         if ayah_diff > self.max_forward_jump:
             return {
                 "tracker_decision":
