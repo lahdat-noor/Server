@@ -934,90 +934,91 @@ def process_chunk_text(chunk_text):
     )
 
     clean_display = clean_display_text_for_recitation(
-    selected["display_text"],
-    chunk_text
-)
-
-official_words = clean_display.split()
-official_word_count = len(official_words)
-is_long_ayah = official_word_count > 10
-
-# نحفظ حالة المتتبع قبل تحديثها
-previous_surah = tracker.last_surah
-previous_ayah = tracker.last_ayah
-previous_word_end = tracker.last_word_end_index
-
-display_start = None
-display_end = None
-
-# هل هذه أول مرة ندخل هذه الآية بشكل طبيعي للأمام؟
-#
-# نعم في الحالات التالية:
-# 1) أول آية مؤكدة بعد بدء الجلسة.
-# 2) الانتقال إلى سورة جديدة.
-# 3) الانتقال إلى آية لاحقة داخل نفس السورة.
-#
-# أما الرجوع لآية سابقة أو إعادة نفس الآية،
-# فلا نجبر العرض أن يبدأ من أول الآية.
-is_new_forward_ayah = (
-    previous_surah is None
-    or selected["surah"] != previous_surah
-    or (
-        selected["surah"] == previous_surah
-        and previous_ayah is not None
-        and selected["ayah"] > previous_ayah
-    )
-)
-
-# Word-level tracking is intentionally limited to long ayahs only.
-# Short ayahs keep using the exact original behavior.
-if is_long_ayah:
-    (
-        matched_phrase,
-        matched_start,
-        matched_end
-    ) = get_display_phrase_with_span(
-        chunk_text,
-        clean_display,
-        max_words=10
+        selected["display_text"],
+        chunk_text
     )
 
-    if is_new_forward_ayah:
-        # أول مرة ندخل آية جديدة:
-        # نبدأ دائمًا من أول كلمة في الآية،
-        # ثم نكمل إلى نهاية الجزء الذي التقطه Azure.
-        display_start = 0
+    official_words = clean_display.split()
+    official_word_count = len(official_words)
+    is_long_ayah = official_word_count > 10
 
-        if matched_end is not None:
-            display_end = min(
-                matched_end,
-                len(official_words)
+    # نحفظ حالة المتتبع قبل تحديثها
+    previous_surah = tracker.last_surah
+    previous_ayah = tracker.last_ayah
+    previous_word_end = tracker.last_word_end_index
+
+    display_start = None
+    display_end = None
+
+    # هل هذه أول مرة ندخل هذه الآية بشكل طبيعي للأمام؟
+    #
+    # نعم في الحالات التالية:
+    # 1) أول آية مؤكدة بعد بدء الجلسة.
+    # 2) الانتقال إلى سورة جديدة.
+    # 3) الانتقال إلى آية لاحقة داخل نفس السورة.
+    #
+    # أما الرجوع لآية سابقة أو إعادة نفس الآية،
+    # فلا نجبر العرض أن يبدأ من أول الآية.
+    is_new_forward_ayah = (
+        previous_surah is None
+        or selected["surah"] != previous_surah
+        or (
+            selected["surah"] == previous_surah
+            and previous_ayah is not None
+            and selected["ayah"] > previous_ayah
+        )
+    )
+
+    # Word-level tracking is intentionally limited to long ayahs only.
+    # Short ayahs keep using the exact original behavior.
+    if is_long_ayah:
+        (
+            matched_phrase,
+            matched_start,
+            matched_end
+        ) = get_display_phrase_with_span(
+            chunk_text,
+            clean_display,
+            max_words=10
+        )
+
+        if is_new_forward_ayah:
+            # أول مرة ندخل آية جديدة:
+            # نبدأ دائمًا من أول كلمة في الآية،
+            # ثم نكمل إلى نهاية الجزء الذي التقطه Azure.
+            display_start = 0
+
+            if matched_end is not None:
+                display_end = min(
+                    matched_end,
+                    len(official_words)
+                )
+            else:
+                # احتياط إذا لم نقدر نحدد موضع الكلام بدقة
+                display_end = min(
+                    10,
+                    len(official_words)
+                )
+
+            display_phrase = " ".join(
+                official_words[
+                    display_start:display_end
+                ]
             )
         else:
-            # احتياط إذا لم نقدر نحدد موضع الكلام بدقة
-            display_end = min(
-                10,
-                len(official_words)
-            )
+            # نفس الآية أو رجوع لآية سابقة:
+            # نحافظ على مكان الإعادة الحقيقي.
+            display_phrase = matched_phrase
+            display_start = matched_start
+            display_end = matched_end
 
-        display_phrase = " ".join(
-            official_words[
-                display_start:display_end
-            ]
-        )
     else:
-        # نفس الآية أو رجوع لآية سابقة:
-        # نحافظ على مكان الإعادة الحقيقي.
-        display_phrase = matched_phrase
-        display_start = matched_start
-        display_end = matched_end
+        display_phrase = get_display_phrase(
+            chunk_text,
+            clean_display,
+            max_words=10
+        )
 
-else:
-    display_phrase = get_display_phrase(
-        chunk_text,
-        clean_display,
-        max_words=10
-    )
     word_catch_up = False
 
     # Apply word Catch-up only when all safety conditions are met:
@@ -1040,8 +1041,6 @@ else:
         ) <= MAX_WORD_CATCH_UP_GAP
         and display_end > previous_word_end
     ):
-        official_words = clean_display.split()
-
         catch_up_start = min(
             previous_word_end,
             len(official_words)
