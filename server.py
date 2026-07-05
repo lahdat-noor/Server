@@ -118,6 +118,175 @@ def get_basmala_display():
     return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
 
 
+# =========================================================
+# Quran opening letters (Al-Huruf Al-Muqatta'ah)
+# =========================================================
+
+# All 14 opening-letter forms found at the beginnings of 29 surahs.
+# Some forms belong to one surah only, while others are shared by several
+# surahs. Shared forms are displayed immediately, then the next confirmed
+# ayah resolves the correct surah without guessing.
+QURAN_OPENINGS = {
+    "الم": {
+        "surahs": [2, 3, 29, 30, 31, 32],
+        "display": "الٓمٓ"
+    },
+    "المص": {
+        "surahs": [7],
+        "display": "الٓمٓصٓ"
+    },
+    "الر": {
+        "surahs": [10, 11, 12, 14, 15],
+        "display": "الٓر"
+    },
+    "المر": {
+        "surahs": [13],
+        "display": "الٓمٓر"
+    },
+    "كهيعص": {
+        "surahs": [19],
+        "display": "كٓهيعٓصٓ"
+    },
+    "طه": {
+        "surahs": [20],
+        "display": "طه"
+    },
+    "طسم": {
+        "surahs": [26, 28],
+        "display": "طسٓمٓ"
+    },
+    "طس": {
+        "surahs": [27],
+        "display": "طسٓ"
+    },
+    "يس": {
+        "surahs": [36],
+        "display": "يسٓ"
+    },
+    "ص": {
+        "surahs": [38],
+        "display": "صٓ"
+    },
+    "حم": {
+        "surahs": [40, 41, 42, 43, 44, 45, 46],
+        "display": "حمٓ"
+    },
+    "ق": {
+        "surahs": [50],
+        "display": "قٓ"
+    },
+    "ن": {
+        "surahs": [68],
+        "display": "نٓ"
+    }
+}
+
+
+# Azure can return either the written letters or their spoken letter names.
+# Every alias is normalized with the same function used by the Quran matcher.
+OPENING_ALIASES_RAW = {
+    "الم": [
+        "الم",
+        "ألف لام ميم",
+        "الف لام ميم"
+    ],
+    "المص": [
+        "المص",
+        "ألف لام ميم صاد",
+        "الف لام ميم صاد",
+        "ألف لام ميم ص",
+        "الف لام ميم ص"
+    ],
+    "الر": [
+        "الر",
+        "ألف لام راء",
+        "الف لام راء",
+        "ألف لام را",
+        "الف لام را"
+    ],
+    "المر": [
+        "المر",
+        "ألف لام ميم راء",
+        "الف لام ميم راء",
+        "ألف لام ميم را",
+        "الف لام ميم را"
+    ],
+    "كهيعص": [
+        "كهيعص",
+        "كاف هاء ياء عين صاد",
+        "كاف ها يا عين صاد",
+        "كاف هاء يا عين صاد"
+    ],
+    "طه": [
+        "طه",
+        "طا ها",
+        "طا هاء",
+        "طاء ها",
+        "طاء هاء",
+        "طاها"
+    ],
+    "طسم": [
+        "طسم",
+        "طا سين ميم",
+        "طاء سين ميم"
+    ],
+    "طس": [
+        "طس",
+        "طا سين",
+        "طاء سين"
+    ],
+    "يس": [
+        "يس",
+        "يا سين",
+        "ياء سين",
+        "ياسين"
+    ],
+    "ص": [
+        "ص",
+        "صاد"
+    ],
+    "حم": [
+        "حم",
+        "حا ميم",
+        "حاء ميم"
+    ],
+    "حم عسق": [
+        "حم عسق",
+        "حا ميم عسق",
+        "حاء ميم عسق",
+        "حا ميم عين سين قاف",
+        "حاء ميم عين سين قاف"
+    ],
+    "عسق": [
+        "عسق",
+        "عين سين قاف"
+    ],
+    "ق": [
+        "ق",
+        "قاف"
+    ],
+    "ن": [
+        "ن",
+        "نون"
+    ]
+}
+
+
+OPENING_ALIAS_MAP = {}
+
+for canonical_opening, aliases in OPENING_ALIASES_RAW.items():
+    for alias in aliases:
+        OPENING_ALIAS_MAP[
+            normalize_arabic(alias)
+        ] = canonical_opening
+
+
+def detect_quran_opening(text):
+    """Returns a canonical opening-letter form for an exact alias match."""
+    normalized = normalize_arabic(text)
+    return OPENING_ALIAS_MAP.get(normalized)
+
+
 def is_reliable_chunk_text(text, min_words=2):
     normalized = normalize_arabic(text)
     words = normalized.split()
@@ -423,6 +592,12 @@ class SequentialTracker:
         # It is not used for short ayahs or for ayah-to-ayah Catch-up.
         self.last_word_end_index = None
 
+        # Shared opening letters such as الم, الر, طسم, and حم do not
+        # identify one surah by themselves. Keep their candidate surahs
+        # until the next confirmed ayah resolves the correct one.
+        self.pending_opening = None
+        self.pending_candidate_surahs = []
+
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
 
@@ -431,6 +606,16 @@ class SequentialTracker:
         self.last_ayah = None
         self.last_display_text = None
         self.last_word_end_index = None
+        self.pending_opening = None
+        self.pending_candidate_surahs = []
+
+    def set_pending_opening(self, opening, candidate_surahs):
+        self.pending_opening = opening
+        self.pending_candidate_surahs = list(candidate_surahs)
+
+    def clear_pending_opening(self):
+        self.pending_opening = None
+        self.pending_candidate_surahs = []
 
     def get_last_ayah_in_surah(self, surah):
         rows = quran_df[quran_df["sora"] == surah]
@@ -463,11 +648,38 @@ class SequentialTracker:
         current_ayah = best_match["ayah"]
         current_score = best_match["score"]
 
+        # A previously displayed shared opening (for example الم or حم)
+        # is resolved only when a safe ayah from one of its candidate
+        # surahs is confirmed. This avoids guessing the surah too early.
+        if (
+            self.pending_candidate_surahs
+            and current_surah in self.pending_candidate_surahs
+            and current_score >= 85
+        ):
+            pending_opening = self.pending_opening
+
+            self.last_surah = current_surah
+            self.last_ayah = current_ayah
+            self.last_display_text = display_text
+            self.last_word_end_index = None
+            self.clear_pending_opening()
+
+            return {
+                "tracker_decision":
+                    "ACCEPT_PENDING_OPENING_SURAH",
+                "reason": (
+                    f"Opening {pending_opening} resolved "
+                    f"to surah {current_surah}"
+                ),
+                "display_text": display_text
+            }
+
         if self.last_surah is None:
             self.last_surah = current_surah
             self.last_ayah = current_ayah
             self.last_display_text = display_text
             self.last_word_end_index = None
+            self.clear_pending_opening()
 
             return {
                 "tracker_decision": "ACCEPT_FIRST_MATCH",
@@ -491,6 +703,7 @@ class SequentialTracker:
                 self.last_ayah = current_ayah
                 self.last_display_text = display_text
                 self.last_word_end_index = None
+                self.clear_pending_opening()
 
                 return {
                     "tracker_decision":
@@ -597,6 +810,136 @@ class SequentialTracker:
 tracker = SequentialTracker(max_forward_jump=1, resync_score=98)
 
 
+def process_quran_opening(chunk_text):
+    """
+    Handles all Quran opening-letter forms before the normal short-text gate.
+
+    Returns None when the text is not an exact opening-letter alias. Otherwise
+    it returns one or more SAFE_TO_DISPLAY messages.
+    """
+    canonical_opening = detect_quran_opening(chunk_text)
+
+    if canonical_opening is None:
+        return None
+
+    # Surah Ash-Shura can arrive as one Azure result: "حم عسق".
+    if canonical_opening == "حم عسق":
+        tracker.last_surah = 42
+        tracker.last_ayah = 2
+        tracker.last_display_text = "عٓسٓقٓ"
+        tracker.last_word_end_index = None
+        tracker.clear_pending_opening()
+
+        return [
+            {
+                "mode": "QURAN",
+                "surah": 42,
+                "surah_name": "الشورى",
+                "ayah": 1,
+                "text": "حمٓ",
+                "decision": "OPENING_LETTERS_CONFIRMED",
+                "safety": "SAFE_TO_DISPLAY",
+                "score": 100.0,
+                "transcription": chunk_text
+            },
+            {
+                "mode": "QURAN",
+                "surah": 42,
+                "surah_name": "الشورى",
+                "ayah": 2,
+                "text": "عٓسٓقٓ",
+                "decision": "OPENING_LETTERS_CONFIRMED",
+                "safety": "SAFE_TO_DISPLAY",
+                "score": 100.0,
+                "transcription": chunk_text
+            }
+        ]
+
+    # Azure may split Ash-Shura into two results: "حم" then "عسق".
+    if canonical_opening == "عسق":
+        if (
+            tracker.pending_opening != "حم"
+            or 42 not in tracker.pending_candidate_surahs
+        ):
+            return None
+
+        tracker.last_surah = 42
+        tracker.last_ayah = 2
+        tracker.last_display_text = "عٓسٓقٓ"
+        tracker.last_word_end_index = None
+        tracker.clear_pending_opening()
+
+        return [{
+            "mode": "QURAN",
+            "surah": 42,
+            "surah_name": "الشورى",
+            "ayah": 2,
+            "text": "عٓسٓقٓ",
+            "decision": "OPENING_LETTERS_CONFIRMED",
+            "safety": "SAFE_TO_DISPLAY",
+            "score": 100.0,
+            "transcription": chunk_text
+        }]
+
+    opening_info = QURAN_OPENINGS.get(canonical_opening)
+
+    if opening_info is None:
+        return None
+
+    candidate_surahs = opening_info["surahs"]
+    display_text = opening_info["display"]
+
+    # Shared opening letters are safe to display, but the server does not
+    # guess which surah is being recited. The next confirmed ayah resolves it.
+    if len(candidate_surahs) > 1:
+        tracker.set_pending_opening(
+            canonical_opening,
+            candidate_surahs
+        )
+
+        return [{
+            "mode": "QURAN",
+            "surah": None,
+            "ayah": 1,
+            "text": display_text,
+            "decision": "OPENING_LETTERS_PENDING_SURAH",
+            "safety": "SAFE_TO_DISPLAY",
+            "score": 100.0,
+            "transcription": chunk_text
+        }]
+
+    # A unique opening identifies its surah immediately.
+    confirmed_surah = candidate_surahs[0]
+
+    tracker.last_surah = confirmed_surah
+    tracker.last_ayah = 1
+    tracker.last_display_text = display_text
+    tracker.last_word_end_index = None
+    tracker.clear_pending_opening()
+
+    surah_rows = quran_df[
+        quran_df["sora"] == confirmed_surah
+    ]
+
+    surah_name = (
+        surah_rows.iloc[0]["sora_name_ar"]
+        if not surah_rows.empty
+        else None
+    )
+
+    return [{
+        "mode": "QURAN",
+        "surah": confirmed_surah,
+        "surah_name": surah_name,
+        "ayah": 1,
+        "text": display_text,
+        "decision": "OPENING_LETTERS_CONFIRMED",
+        "safety": "SAFE_TO_DISPLAY",
+        "score": 100.0,
+        "transcription": chunk_text
+    }]
+
+
 def select_current_ayah(
     locator_result,
     min_score=90,
@@ -609,6 +952,31 @@ def select_current_ayah(
 
     if not candidates:
         return None
+
+    # When shared opening letters are pending, prefer only their candidate
+    # surahs before considering the previously locked surah.
+    if tracker.pending_candidate_surahs:
+        pending_candidates = [
+            candidate
+            for candidate in candidates
+            if candidate["surah"]
+            in tracker.pending_candidate_surahs
+        ]
+
+        if pending_candidates:
+            pending_candidates = sorted(
+                pending_candidates,
+                key=lambda item: (
+                    item["score"],
+                    item["overlap_count"]
+                ),
+                reverse=True
+            )
+
+            best_pending = pending_candidates[0]
+
+            if best_pending["score"] >= 85:
+                return best_pending
 
     if tracker.last_surah is not None:
         locked_candidates = [
@@ -661,6 +1029,23 @@ def contextual_safety_gate(
         return {
             "decision": "SAFE_TO_DISPLAY",
             "reason": "High confidence match",
+            "best_score": score
+        }
+
+    # Shared opening letters provide safe context for one of their candidate
+    # surahs even when the score is slightly below the strict first-match
+    # threshold.
+    if (
+        tracker.pending_candidate_surahs
+        and surah in tracker.pending_candidate_surahs
+        and score >= context_score
+    ):
+        return {
+            "decision": "SAFE_TO_DISPLAY",
+            "reason": (
+                "Match confirmed by pending Quran "
+                "opening letters"
+            ),
             "best_score": score
         }
 
@@ -810,7 +1195,15 @@ def process_chunk_text(chunk_text):
             "safety": "SAFE_TO_DISPLAY"
         }]
 
-    # 2. Very short ayahs
+    # 2. Quran opening letters
+    opening_messages = process_quran_opening(
+        chunk_text
+    )
+
+    if opening_messages is not None:
+        return opening_messages
+
+    # 3. Very short ayahs
     short_matches = find_exact_short_ayah_candidates(
         chunk_text,
         max_words=3
@@ -892,7 +1285,7 @@ def process_chunk_text(chunk_text):
             "safety": "SAFE_TO_DISPLAY"
         }]
 
-    # 3. Unreliable text
+    # 4. Unreliable text
     if not is_reliable_chunk_text(chunk_text, min_words=2):
         return [{
             "mode": "QURAN",
@@ -903,7 +1296,7 @@ def process_chunk_text(chunk_text):
             "safety": "DO_NOT_DISPLAY"
         }]
 
-    # 4. Database matching
+    # 5. Database matching
     locator_result = locate_verse_from_db(
         chunk_text,
         min_score=85
@@ -925,7 +1318,7 @@ def process_chunk_text(chunk_text):
             "safety": "DO_NOT_DISPLAY"
         }]
 
-    # 5. Safety gate and display phrase
+    # 6. Safety gate and display phrase
     safety_result = contextual_safety_gate(
         selected,
         strict_score=90,
@@ -1063,7 +1456,7 @@ def process_chunk_text(chunk_text):
         display_phrase
     )
 
-    # 6. Catch-up:
+    # 7. Catch-up:
     # When a safe result jumps forward within the same surah, return every
     # missing ayah in order, including the newly detected ayah.
     if (
