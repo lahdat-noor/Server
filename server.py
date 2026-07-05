@@ -1,1701 +1,945 @@
-from pathlib import Path
-import re
-import sqlite3
-import threading
-import time
-from difflib import SequenceMatcher
-
-import librosa
-import numpy as np
-import pandas as pd
-import torch
-from fastapi import FastAPI, File, UploadFile
-from pydantic import BaseModel
-from fastapi.responses import JSONResponse
-from rapidfuzz import fuzz
-from transformers import WhisperProcessor, WhisperForConditionalGeneration
-
-
-# =========================================================
-# Paths and settings
-# =========================================================
-
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "quran.db"
-AUDIO_DIR = BASE_DIR / "received_audio"
-AUDIO_DIR.mkdir(exist_ok=True)
-
-LATEST_AUDIO_PATH = AUDIO_DIR / "latest_imam_chunk.wav"
-
-MODEL_ID = "basharalrfooh/whisper-small-quran"
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-SILENCE_RMS_THRESHOLD = 0.003
-MAX_NEW_TOKENS = 35
-
-# Safety limit for word-level Catch-up inside one long ayah.
-# Small gaps are filled from the official Quran text; large jumps keep the
-# original behavior to avoid displaying a long section based on a bad match.
-MAX_WORD_CATCH_UP_GAP = 8
-
-
-# =========================================================
-# Load model once
-# =========================================================
-
-print(f"Loading Quran Whisper model on: {DEVICE}")
-
-processor = WhisperProcessor.from_pretrained(MODEL_ID)
-model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID).to(DEVICE)
-model.eval()
-
-print("Quran Whisper model loaded successfully.")
-
-
-# =========================================================
-# Load Quran database once
-# =========================================================
-
-if not DB_PATH.exists():
-    raise FileNotFoundError(f"Quran database was not found: {DB_PATH}")
-
-with sqlite3.connect(DB_PATH) as conn:
-    quran_df = pd.read_sql_query(
-        """
-        SELECT
-            sora,
-            sora_name_ar,
-            aya_no,
-            aya_text_emlaey,
-            aya_text_tashkil
-        FROM quran
-        ORDER BY sora, aya_no
-        """,
-        conn
-    )
-
-print(f"Total Quran ayahs loaded: {len(quran_df)}")
-
-
-# =========================================================
-# Arabic text helpers
-# =========================================================
-
-def normalize_arabic(text):
-    text = str(text)
-
-    arabic_diacritics = re.compile(r"""
-        ّ | َ | ً | ُ | ٌ | ِ | ٍ | ْ | ـ
-    """, re.VERBOSE)
-
-    text = re.sub(arabic_diacritics, "", text)
-    text = text.replace("أ", "ا")
-    text = text.replace("إ", "ا")
-    text = text.replace("آ", "ا")
-    text = text.replace("ٱ", "ا")
-    text = text.replace("ى", "ي")
-    text = text.replace("ة", "ه")
-
-    text = re.sub(r"[^\u0600-\u06FF\s]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-
-    return text
-
-
-quran_df["normalized_text"] = quran_df["aya_text_emlaey"].apply(normalize_arabic)
-
-
-def contains_basmala(text):
-    normalized = normalize_arabic(text)
-
-    basmala_full = normalize_arabic("بسم الله الرحمن الرحيم")
-    basmala_alt = normalize_arabic("بسم الله الرحمان الرحيم")
-
-    return basmala_full in normalized or basmala_alt in normalized
-
-
-def get_basmala_display():
-    return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
-
-
-# =========================================================
-# Quran opening letters (Al-Huruf Al-Muqatta'ah)
-# =========================================================
-
-# All 14 opening-letter forms found at the beginnings of 29 surahs.
-# Some forms belong to one surah only, while others are shared by several
-# surahs. Shared forms are displayed immediately, then the next confirmed
-# ayah resolves the correct surah without guessing.
-QURAN_OPENINGS = {
-    "الم": {
-        "surahs": [2, 3, 29, 30, 31, 32],
-        "display": "الٓمٓ"
-    },
-    "المص": {
-        "surahs": [7],
-        "display": "الٓمٓصٓ"
-    },
-    "الر": {
-        "surahs": [10, 11, 12, 14, 15],
-        "display": "الٓر"
-    },
-    "المر": {
-        "surahs": [13],
-        "display": "الٓمٓر"
-    },
-    "كهيعص": {
-        "surahs": [19],
-        "display": "كٓهيعٓصٓ"
-    },
-    "طه": {
-        "surahs": [20],
-        "display": "طه"
-    },
-    "طسم": {
-        "surahs": [26, 28],
-        "display": "طسٓمٓ"
-    },
-    "طس": {
-        "surahs": [27],
-        "display": "طسٓ"
-    },
-    "يس": {
-        "surahs": [36],
-        "display": "يسٓ"
-    },
-    "ص": {
-        "surahs": [38],
-        "display": "صٓ"
-    },
-    "حم": {
-        "surahs": [40, 41, 42, 43, 44, 45, 46],
-        "display": "حمٓ"
-    },
-    "ق": {
-        "surahs": [50],
-        "display": "قٓ"
-    },
-    "ن": {
-        "surahs": [68],
-        "display": "نٓ"
-    }
-}
-
-
-# Azure can return either the written letters or their spoken letter names.
-# Every alias is normalized with the same function used by the Quran matcher.
-OPENING_ALIASES_RAW = {
-    "الم": [
-        "الم",
-        "ألف لام ميم",
-        "الف لام ميم"
-    ],
-    "المص": [
-        "المص",
-        "ألف لام ميم صاد",
-        "الف لام ميم صاد",
-        "ألف لام ميم ص",
-        "الف لام ميم ص"
-    ],
-    "الر": [
-        "الر",
-        "ألف لام راء",
-        "الف لام راء",
-        "ألف لام را",
-        "الف لام را"
-    ],
-    "المر": [
-        "المر",
-        "ألف لام ميم راء",
-        "الف لام ميم راء",
-        "ألف لام ميم را",
-        "الف لام ميم را"
-    ],
-    "كهيعص": [
-        "كهيعص",
-        "كاف هاء ياء عين صاد",
-        "كاف ها يا عين صاد",
-        "كاف هاء يا عين صاد"
-    ],
-    "طه": [
-        "طه",
-        "طا ها",
-        "طا هاء",
-        "طاء ها",
-        "طاء هاء",
-        "طاها"
-    ],
-    "طسم": [
-        "طسم",
-        "طا سين ميم",
-        "طاء سين ميم"
-    ],
-    "طس": [
-        "طس",
-        "طا سين",
-        "طاء سين"
-    ],
-    "يس": [
-        "يس",
-        "يا سين",
-        "ياء سين",
-        "ياسين"
-    ],
-    "ص": [
-        "ص",
-        "صاد"
-    ],
-    "حم": [
-        "حم",
-        "حا ميم",
-        "حاء ميم"
-    ],
-    "حم عسق": [
-        "حم عسق",
-        "حا ميم عسق",
-        "حاء ميم عسق",
-        "حا ميم عين سين قاف",
-        "حاء ميم عين سين قاف"
-    ],
-    "عسق": [
-        "عسق",
-        "عين سين قاف"
-    ],
-    "ق": [
-        "ق",
-        "قاف"
-    ],
-    "ن": [
-        "ن",
-        "نون"
-    ]
-}
-
-
-OPENING_ALIAS_MAP = {}
-
-for canonical_opening, aliases in OPENING_ALIASES_RAW.items():
-    for alias in aliases:
-        OPENING_ALIAS_MAP[
-            normalize_arabic(alias)
-        ] = canonical_opening
-
-
-def detect_quran_opening(text):
-    """Returns a canonical opening-letter form for an exact alias match."""
-    normalized = normalize_arabic(text)
-    return OPENING_ALIAS_MAP.get(normalized)
-
-
-def is_reliable_chunk_text(text, min_words=2):
-    normalized = normalize_arabic(text)
-    words = normalized.split()
-
-    if len(words) < min_words:
-        return False
-
-    if len(normalized) < 8:
-        return False
-
-    return True
-
-
-def clean_display_text_for_recitation(display_text, transcribed_text):
-    original_display_text = str(display_text).strip()
-
-    # إذا التقط المودل البسملة كاملة، نعرض النص الرسمي مباشرة
-    if contains_basmala(transcribed_text):
-        return get_basmala_display()
-
-    cleaned_text = original_display_text.replace(
-        "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
-        ""
-    ).strip()
-
-    cleaned_text = cleaned_text.replace(
-        "بسم الله الرحمن الرحيم",
-        ""
-    ).strip()
-
-    # إذا كانت الآية نفسها هي البسملة، لا نرجع نصًا فارغًا
-    if not cleaned_text:
-        normalized_original = normalize_arabic(
-            original_display_text
-        )
-
-        normalized_basmala = normalize_arabic(
-            "بسم الله الرحمن الرحيم"
-        )
-
-        if normalized_original == normalized_basmala:
-            return get_basmala_display()
-
-    return cleaned_text
-
-
-# =========================================================
-# Quran matching
-# =========================================================
-
-def locate_verse_from_db(transcribed_text, min_score=85):
-    normalized_input = normalize_arabic(transcribed_text)
-    input_words = normalized_input.split()
-    input_word_set = set(input_words)
-
-    candidates = []
-
-    for _, row in quran_df.iterrows():
-        ayah_text = row["normalized_text"]
-        ayah_words = ayah_text.split()
-        ayah_word_set = set(ayah_words)
-
-        overlap_words = input_word_set.intersection(ayah_word_set)
-        overlap_count = len(overlap_words)
-
-        if len(ayah_words) <= 2 and len(input_words) > 3:
-            continue
-
-        if len(input_words) > 2 and overlap_count < 2:
-            continue
-
-        partial_score = fuzz.partial_ratio(normalized_input, ayah_text)
-        token_score = fuzz.token_set_ratio(normalized_input, ayah_text)
-        final_score = (partial_score * 0.6) + (token_score * 0.4)
-
-        candidates.append({
-            "surah": int(row["sora"]),
-            "surah_name": row["sora_name_ar"],
-            "ayah": int(row["aya_no"]),
-            "score": round(final_score, 2),
-            "partial_score": round(partial_score, 2),
-            "token_score": round(token_score, 2),
-            "overlap_count": overlap_count,
-            "plain_text": row["aya_text_emlaey"],
-            "display_text": row["aya_text_tashkil"]
-        })
-
-    if not candidates:
-        return {
-            "status": "NO_CANDIDATES",
-            "best_match": None,
-            "top_candidates": []
-        }
-
-    candidates = sorted(
-        candidates,
-        key=lambda item: item["score"],
-        reverse=True
-    )
-
-    best = candidates[0]
-    status = (
-        "MATCH_FOUND"
-        if best["score"] >= min_score
-        else "NO_CONFIDENT_MATCH"
-    )
-
-    return {
-        "status": status,
-        "best_match": best,
-        "top_candidates": candidates[:10]
-    }
-
-
-def find_exact_short_ayah_candidates(chunk_text, max_words=3):
-    normalized_chunk = normalize_arabic(chunk_text)
-    chunk_words = normalized_chunk.split()
-
-    if len(chunk_words) > max_words:
-        return []
-
-    matches = []
-
-    for _, row in quran_df.iterrows():
-        ayah_norm = row["normalized_text"]
-        ayah_words = ayah_norm.split()
-
-        if len(ayah_words) <= max_words and normalized_chunk == ayah_norm:
-            matches.append({
-                "surah": int(row["sora"]),
-                "surah_name": row["sora_name_ar"],
-                "ayah": int(row["aya_no"]),
-                "score": 100.0,
-                "overlap_count": len(chunk_words),
-                "plain_text": row["aya_text_emlaey"],
-                "display_text": row["aya_text_tashkil"]
-            })
-
-    return matches
-
-
-def get_display_phrase(
-    chunk_text,
-    official_display_text,
-    max_words=10,
-    min_words=4,
-    min_match_words=2
-):
-    official_words = official_display_text.split()
-    official_norm_words = [
-        normalize_arabic(word)
-        for word in official_words
-    ]
-
-    chunk_norm_words = normalize_arabic(chunk_text).split()
-
-    if not official_words:
-        return official_display_text
-
-    if len(official_words) <= max_words:
-        return official_display_text
-
-    if not chunk_norm_words:
-        return official_display_text
-
-    matcher = SequenceMatcher(
-        None,
-        official_norm_words,
-        chunk_norm_words
-    )
-
-    match = matcher.find_longest_match(
-        0,
-        len(official_norm_words),
-        0,
-        len(chunk_norm_words)
-    )
-
-    if match.size < min_match_words:
-        return official_display_text
-
-    start = match.a
-    end = match.a + match.size
-
-    while (end - start) < min_words:
-        if end < len(official_words):
-            end += 1
-        elif start > 0:
-            start -= 1
-        else:
-            break
-
-    if (end - start) > max_words:
-        end = start + max_words
-
-    return " ".join(official_words[start:end])
-
-
-def get_display_phrase_with_span(
-    chunk_text,
-    official_display_text,
-    max_words=10,
-    min_words=4,
-    min_match_words=2
-):
-    """
-    Builds the same display phrase as get_display_phrase, while also returning
-    the displayed word range inside the official ayah.
-
-    The returned indexes are used only for long-ayah word catch-up. If a safe
-    word span cannot be identified, both indexes are returned as None so the
-    existing display behavior remains unchanged.
-    """
-    official_words = official_display_text.split()
-    official_norm_words = [
-        normalize_arabic(word)
-        for word in official_words
-    ]
-
-    chunk_norm_words = normalize_arabic(chunk_text).split()
-
-    if not official_words or not chunk_norm_words:
-        return official_display_text, None, None
-
-    matcher = SequenceMatcher(
-        None,
-        official_norm_words,
-        chunk_norm_words
-    )
-
-    match = matcher.find_longest_match(
-        0,
-        len(official_norm_words),
-        0,
-        len(chunk_norm_words)
-    )
-
-    if match.size < min_match_words:
-        return official_display_text, None, None
-
-    start = match.a
-    end = match.a + match.size
-
-    while (end - start) < min_words:
-        if end < len(official_words):
-            end += 1
-        elif start > 0:
-            start -= 1
-        else:
-            break
-
-    if (end - start) > max_words:
-        end = start + max_words
-
-    display_phrase = " ".join(official_words[start:end])
-
-    return display_phrase, start, end
-
-
-
-# =========================================================
-# Catch-up
-# =========================================================
-
-def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
-    """
-    Returns the official Quran text for every missing ayah after the last
-    displayed ayah and through the newly detected ayah.
-    """
-    rows = quran_df[
-        (quran_df["sora"] == surah)
-        & (quran_df["aya_no"] > from_ayah)
-        & (quran_df["aya_no"] <= to_ayah)
-    ].sort_values("aya_no")
-
-    messages = []
-
-    for _, row in rows.iterrows():
-        messages.append({
-            "mode": "QURAN",
-            "surah": int(row["sora"]),
-            "surah_name": row["sora_name_ar"],
-            "ayah": int(row["aya_no"]),
-            "text": row["aya_text_tashkil"],
-            "decision": "CATCH_UP_DISPLAY",
-            "safety": "SAFE_TO_DISPLAY"
-        })
-
-    return messages
-
-
-# =========================================================
-# Sequential tracker
-# =========================================================
-
-class SequentialTracker:
-    def __init__(self, max_forward_jump=1, resync_score=98):
-        self.last_surah = None
-        self.last_ayah = None
-        self.last_display_text = None
-
-        # Tracks the end of the last displayed word range inside a long ayah.
-        # It is not used for short ayahs or for ayah-to-ayah Catch-up.
-        self.last_word_end_index = None
-
-        # Shared opening letters such as الم, الر, طسم, and حم do not
-        # identify one surah by themselves. Keep their candidate surahs
-        # until the next confirmed ayah resolves the correct one.
-        self.pending_opening = None
-        self.pending_candidate_surahs = []
-
-        self.max_forward_jump = max_forward_jump
-        self.resync_score = resync_score
-
-    def reset(self):
-        self.last_surah = None
-        self.last_ayah = None
-        self.last_display_text = None
-        self.last_word_end_index = None
-        self.pending_opening = None
-        self.pending_candidate_surahs = []
-
-    def set_pending_opening(self, opening, candidate_surahs):
-        self.pending_opening = opening
-        self.pending_candidate_surahs = list(candidate_surahs)
-
-    def clear_pending_opening(self):
-        self.pending_opening = None
-        self.pending_candidate_surahs = []
-
-    def get_last_ayah_in_surah(self, surah):
-        rows = quran_df[quran_df["sora"] == surah]
-
-        if rows.empty:
-            return None
-
-        return int(rows["aya_no"].max())
-
-    def is_current_surah_finished(self):
-        if self.last_surah is None or self.last_ayah is None:
-            return False
-
-        final_ayah = self.get_last_ayah_in_surah(self.last_surah)
-
-        if final_ayah is None:
-            return False
-
-        return self.last_ayah >= final_ayah
-
-    def check_transition(self, best_match, safety_decision, display_text):
-        if safety_decision != "SAFE_TO_DISPLAY":
-            return {
-                "tracker_decision": "KEEP_LAST_CONFIRMED",
-                "reason": "Safety gate rejected the match",
-                "display_text": self.last_display_text
-            }
-
-        current_surah = best_match["surah"]
-        current_ayah = best_match["ayah"]
-        current_score = best_match["score"]
-
-        # A previously displayed shared opening (for example الم or حم)
-        # is resolved only when a safe ayah from one of its candidate
-        # surahs is confirmed. This avoids guessing the surah too early.
-        if (
-            self.pending_candidate_surahs
-            and current_surah in self.pending_candidate_surahs
-            and current_score >= 85
-        ):
-            pending_opening = self.pending_opening
-
-            self.last_surah = current_surah
-            self.last_ayah = current_ayah
-            self.last_display_text = display_text
-            self.last_word_end_index = None
-            self.clear_pending_opening()
-
-            return {
-                "tracker_decision":
-                    "ACCEPT_PENDING_OPENING_SURAH",
-                "reason": (
-                    f"Opening {pending_opening} resolved "
-                    f"to surah {current_surah}"
-                ),
-                "display_text": display_text
-            }
-
-        if self.last_surah is None:
-            self.last_surah = current_surah
-            self.last_ayah = current_ayah
-            self.last_display_text = display_text
-            self.last_word_end_index = None
-            self.clear_pending_opening()
-
-            return {
-                "tracker_decision": "ACCEPT_FIRST_MATCH",
-                "reason": "First confirmed ayah, surah locked",
-                "display_text": display_text
-            }
-
-        if current_surah != self.last_surah:
-            # بعد انتهاء السورة السابقة، نسمح للإمام أن يبدأ
-            # من أي آية مؤكدة في السورة الجديدة، وليس فقط الآية الأولى.
-            #
-            # لا نعوض الآيات التي تسبق أول آية مؤكدة؛ لأن الإمام
-            # قد يكون بدأ فعلًا من منتصف السورة.
-            if (
-                self.is_current_surah_finished()
-                and current_score >= 90
-            ):
-                previous_surah = self.last_surah
-
-                self.last_surah = current_surah
-                self.last_ayah = current_ayah
-                self.last_display_text = display_text
-                self.last_word_end_index = None
-                self.clear_pending_opening()
-
-                return {
-                    "tracker_decision":
-                        "ACCEPT_NEW_SURAH_FROM_ANY_AYAH",
-                    "reason": (
-                        "New surah accepted after finishing "
-                        f"surah {previous_surah}, starting from "
-                        f"ayah {current_ayah}"
-                    ),
-                    "display_text": display_text
-                }
-
-            return {
-                "tracker_decision": "KEEP_LAST_CONFIRMED",
-                "reason": (
-                    "Unexpected surah change rejected: "
-                    f"{self.last_surah} -> {current_surah}"
-                ),
-                "display_text": self.last_display_text
-            }
-
-        ayah_diff = current_ayah - self.last_ayah
-
-        if ayah_diff == 0:
-            self.last_display_text = display_text
-
-            return {
-                "tracker_decision": "ACCEPT_REPEAT",
-                "reason": "Same ayah repeated or overlapping chunk",
-                "display_text": display_text
-            }
-
-        if 1 <= ayah_diff <= self.max_forward_jump:
-            self.last_ayah = current_ayah
-            self.last_display_text = display_text
-            self.last_word_end_index = None
-
-            return {
-                "tracker_decision": "ACCEPT_FORWARD",
-                "reason": f"Moved forward by {ayah_diff} ayah(s)",
-                "display_text": display_text
-            }
-
-        # إذا رجع الإمام لآية سابقة لتصحيح القراءة،
-        # نقبل الرجوع إذا كانت المطابقة قوية.
-        if ayah_diff < 0:
-            backward_distance = abs(ayah_diff)
-
-            if (
-                (
-                    backward_distance <= 5
-                    and current_score >= 90
-                )
-                or current_score >= 98
-            ):
-                self.last_ayah = current_ayah
-                self.last_display_text = display_text
-                self.last_word_end_index = None
-
-                return {
-                    "tracker_decision":
-                        "ACCEPT_BACKWARD_REPEAT",
-                    "reason": (
-                        "Imam repeated a previous ayah. "
-                        f"Moved backward by "
-                        f"{backward_distance} ayah(s)"
-                    ),
-                    "display_text": display_text
-                }
-
-            return {
-                "tracker_decision":
-                    "KEEP_LAST_CONFIRMED",
-                "reason": (
-                    "Backward jump rejected because "
-                    f"confidence was too low. "
-                    f"Distance={backward_distance}, "
-                    f"score={current_score}"
-                ),
-                "display_text": self.last_display_text
-            }
-
-        if ayah_diff > self.max_forward_jump:
-            return {
-                "tracker_decision":
-                    "KEEP_LAST_CONFIRMED",
-                "reason": (
-                    "Forward jump rejected. Expected ayah "
-                    f"{self.last_ayah + 1}, "
-                    f"but got ayah {current_ayah}"
-                ),
-                "display_text": self.last_display_text
-            }
-
-        return {
-            "tracker_decision":
-                "KEEP_LAST_CONFIRMED",
-            "reason":
-                "Transition rejected; not updating yet",
-            "display_text": self.last_display_text
-        }
-
-
-tracker = SequentialTracker(max_forward_jump=1, resync_score=98)
-
-
-def process_quran_opening(chunk_text):
-    """
-    Handles all Quran opening-letter forms before the normal short-text gate.
-
-    Returns None when the text is not an exact opening-letter alias. Otherwise
-    it returns one or more SAFE_TO_DISPLAY messages.
-    """
-    canonical_opening = detect_quran_opening(chunk_text)
-
-    if canonical_opening is None:
-        return None
-
-    # Surah Ash-Shura can arrive as one Azure result: "حم عسق".
-    if canonical_opening == "حم عسق":
-        tracker.last_surah = 42
-        tracker.last_ayah = 2
-        tracker.last_display_text = "عٓسٓقٓ"
-        tracker.last_word_end_index = None
-        tracker.clear_pending_opening()
-
-        return [
-            {
-                "mode": "QURAN",
-                "surah": 42,
-                "surah_name": "الشورى",
-                "ayah": 1,
-                "text": "حمٓ",
-                "decision": "OPENING_LETTERS_CONFIRMED",
-                "safety": "SAFE_TO_DISPLAY",
-                "score": 100.0,
-                "transcription": chunk_text
-            },
-            {
-                "mode": "QURAN",
-                "surah": 42,
-                "surah_name": "الشورى",
-                "ayah": 2,
-                "text": "عٓسٓقٓ",
-                "decision": "OPENING_LETTERS_CONFIRMED",
-                "safety": "SAFE_TO_DISPLAY",
-                "score": 100.0,
-                "transcription": chunk_text
-            }
-        ]
-
-    # Azure may split Ash-Shura into two results: "حم" then "عسق".
-    if canonical_opening == "عسق":
-        if (
-            tracker.pending_opening != "حم"
-            or 42 not in tracker.pending_candidate_surahs
-        ):
-            return None
-
-        tracker.last_surah = 42
-        tracker.last_ayah = 2
-        tracker.last_display_text = "عٓسٓقٓ"
-        tracker.last_word_end_index = None
-        tracker.clear_pending_opening()
-
-        return [{
-            "mode": "QURAN",
-            "surah": 42,
-            "surah_name": "الشورى",
-            "ayah": 2,
-            "text": "عٓسٓقٓ",
-            "decision": "OPENING_LETTERS_CONFIRMED",
-            "safety": "SAFE_TO_DISPLAY",
-            "score": 100.0,
-            "transcription": chunk_text
-        }]
-
-    opening_info = QURAN_OPENINGS.get(canonical_opening)
-
-    if opening_info is None:
-        return None
-
-    candidate_surahs = opening_info["surahs"]
-    display_text = opening_info["display"]
-
-    # Shared opening letters are safe to display, but the server does not
-    # guess which surah is being recited. The next confirmed ayah resolves it.
-    if len(candidate_surahs) > 1:
-        tracker.set_pending_opening(
-            canonical_opening,
-            candidate_surahs
-        )
-
-        return [{
-            "mode": "QURAN",
-            "surah": None,
-            "ayah": 1,
-            "text": display_text,
-            "decision": "OPENING_LETTERS_PENDING_SURAH",
-            "safety": "SAFE_TO_DISPLAY",
-            "score": 100.0,
-            "transcription": chunk_text
-        }]
-
-    # A unique opening identifies its surah immediately.
-    confirmed_surah = candidate_surahs[0]
-
-    tracker.last_surah = confirmed_surah
-    tracker.last_ayah = 1
-    tracker.last_display_text = display_text
-    tracker.last_word_end_index = None
-    tracker.clear_pending_opening()
-
-    surah_rows = quran_df[
-        quran_df["sora"] == confirmed_surah
-    ]
-
-    surah_name = (
-        surah_rows.iloc[0]["sora_name_ar"]
-        if not surah_rows.empty
-        else None
-    )
-
-    return [{
-        "mode": "QURAN",
-        "surah": confirmed_surah,
-        "surah_name": surah_name,
-        "ayah": 1,
-        "text": display_text,
-        "decision": "OPENING_LETTERS_CONFIRMED",
-        "safety": "SAFE_TO_DISPLAY",
-        "score": 100.0,
-        "transcription": chunk_text
-    }]
-
-
-def select_current_ayah(
-    locator_result,
-    min_score=90,
-    locked_surah_min_score=80
-):
-    if locator_result["status"] == "NO_CANDIDATES":
-        return None
-
-    candidates = locator_result["top_candidates"]
-
-    if not candidates:
-        return None
-
-    # When shared opening letters are pending, prefer only their candidate
-    # surahs before considering the previously locked surah.
-    if tracker.pending_candidate_surahs:
-        pending_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate["surah"]
-            in tracker.pending_candidate_surahs
-        ]
-
-        if pending_candidates:
-            pending_candidates = sorted(
-                pending_candidates,
-                key=lambda item: (
-                    item["score"],
-                    item["overlap_count"]
-                ),
-                reverse=True
-            )
-
-            best_pending = pending_candidates[0]
-
-            if best_pending["score"] >= 85:
-                return best_pending
-
-    if tracker.last_surah is not None:
-        locked_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate["surah"] == tracker.last_surah
-        ]
-
-        if locked_candidates:
-            locked_candidates = sorted(
-                locked_candidates,
-                key=lambda item: (
-                    item["score"],
-                    item["overlap_count"]
-                ),
-                reverse=True
-            )
-
-            best_locked = locked_candidates[0]
-
-            if best_locked["score"] >= locked_surah_min_score:
-                return best_locked
-
-    best_candidate = candidates[0]
-
-    if best_candidate["score"] >= min_score:
-        return best_candidate
-
-    return best_candidate
-
-
-def contextual_safety_gate(
-    selected_match,
-    strict_score=90,
-    context_score=85,
-    resync_score=98
-):
-    if selected_match is None:
-        return {
-            "decision": "DO_NOT_DISPLAY",
-            "reason": "No selected match",
-            "best_score": 0
-        }
-
-    score = selected_match["score"]
-    surah = selected_match["surah"]
-    ayah = selected_match["ayah"]
-
-    if score >= strict_score:
-        return {
-            "decision": "SAFE_TO_DISPLAY",
-            "reason": "High confidence match",
-            "best_score": score
-        }
-
-    # Shared opening letters provide safe context for one of their candidate
-    # surahs even when the score is slightly below the strict first-match
-    # threshold.
-    if (
-        tracker.pending_candidate_surahs
-        and surah in tracker.pending_candidate_surahs
-        and score >= context_score
-    ):
-        return {
-            "decision": "SAFE_TO_DISPLAY",
-            "reason": (
-                "Match confirmed by pending Quran "
-                "opening letters"
-            ),
-            "best_score": score
-        }
-
-    if tracker.last_surah is None:
-        return {
-            "decision": "DO_NOT_DISPLAY",
-            "reason": "First match needs high confidence",
-            "best_score": score
-        }
-
-    if surah == tracker.last_surah:
-        ayah_diff = ayah - tracker.last_ayah
-
-        if (
-            0 <= ayah_diff <= tracker.max_forward_jump
-            and score >= context_score
-        ):
-            return {
-                "decision": "SAFE_TO_DISPLAY",
-                "reason": (
-                    "Contextual safe match: same surah and "
-                    f"logical movement, score={score}"
-                ),
-                "best_score": score
-            }
-
-        if (
-            ayah_diff > tracker.max_forward_jump
-            and score >= resync_score
-        ):
-            return {
-                "decision": "SAFE_TO_DISPLAY",
-                "reason": (
-                    "Resync accepted with very high confidence, "
-                    f"score={score}"
-                ),
-                "best_score": score
-            }
-
-    return {
-        "decision": "DO_NOT_DISPLAY",
-        "reason": (
-            "Low confidence or unsafe transition, "
-            f"score={score}"
-        ),
-        "best_score": score
-    }
-
-
-def build_quran_json(
-    selected_match,
-    final_display,
-    safety_decision,
-    tracker_decision
-):
-    if selected_match is None:
-        return {
-            "mode": "QURAN",
-            "surah": None,
-            "ayah": None,
-            "text": final_display,
-            "decision": tracker_decision,
-            "safety": safety_decision
-        }
-
-    return {
-        "mode": "QURAN",
-        "surah": selected_match["surah"],
-        "surah_name": selected_match["surah_name"],
-        "ayah": selected_match["ayah"],
-        "text": final_display,
-        "decision": tracker_decision,
-        "safety": safety_decision
-    }
-
-
-# =========================================================
-# Whisper transcription
-# =========================================================
-
-def transcribe_quran_audio(audio_path):
-    audio, _ = librosa.load(
-        audio_path,
-        sr=16000,
-        mono=True
-    )
-
-    if len(audio) == 0:
-        raise ValueError("Audio file is empty.")
-
-    rms = float(np.sqrt(np.mean(np.square(audio))))
-
-    if rms < SILENCE_RMS_THRESHOLD:
-        return "", rms
-
-    inputs = processor(
-        audio,
-        sampling_rate=16000,
-        return_tensors="pt",
-        return_attention_mask=True
-    )
-
-    input_features = inputs.input_features.to(DEVICE)
-    attention_mask = inputs.attention_mask.to(DEVICE)
-
-    with torch.inference_mode():
-        predicted_ids = model.generate(
-            input_features,
-            attention_mask=attention_mask,
-            language="ar",
-            task="transcribe",
-            max_new_tokens=MAX_NEW_TOKENS,
-            num_beams=1,
-            do_sample=False,
-            repetition_penalty=1.15,
-            no_repeat_ngram_size=3
-        )
-
-    transcription = processor.batch_decode(
-        predicted_ids,
-        skip_special_tokens=True
-    )[0].strip()
-
-    return transcription, rms
-
-
-# =========================================================
-# Process one live chunk using the Colab pipeline
-# =========================================================
-
-def process_chunk_text(chunk_text):
-    """
-    Processes one transcription and always returns a list of display messages.
-
-    Usually the list contains one message. During Catch-up, it contains every
-    missing ayah in order, ending with the newly detected ayah.
-    """
-
-    # 1. Basmala
-    if contains_basmala(chunk_text):
-        return [{
-            "mode": "QURAN",
-            "surah": None,
-            "ayah": None,
-            "text": get_basmala_display(),
-            "decision": "BASMALA_DISPLAY",
-            "safety": "SAFE_TO_DISPLAY"
-        }]
-
-    # 2. Quran opening letters
-    opening_messages = process_quran_opening(
-        chunk_text
-    )
-
-    if opening_messages is not None:
-        return opening_messages
-
-    # 3. Very short ayahs
-    short_matches = find_exact_short_ayah_candidates(
-        chunk_text,
-        max_words=3
-    )
-
-    if len(short_matches) == 1:
-        selected = short_matches[0]
-
-        display_phrase = clean_display_text_for_recitation(
-            selected["display_text"],
-            chunk_text
-        )
-
-        previous_surah = tracker.last_surah
-        previous_ayah = tracker.last_ayah
-
-        tracker_result = tracker.check_transition(
-            selected,
-            "SAFE_TO_DISPLAY",
-            display_phrase
-        )
-
-        tracker_decision = tracker_result["tracker_decision"]
-
-        # إذا قفزنا أكثر من آية داخل السورة نفسها،
-        # نرسل الآيات الفائتة بالترتيب.
-        if (
-            previous_surah is not None
-            and previous_ayah is not None
-            and selected["surah"] == previous_surah
-            and selected["ayah"] > previous_ayah + 1
-        ):
-            catch_up_messages = get_missing_ayahs_for_display(
-                surah=selected["surah"],
-                from_ayah=previous_ayah,
-                to_ayah=selected["ayah"]
-            )
-
-            if catch_up_messages:
-                tracker.last_surah = selected["surah"]
-                tracker.last_ayah = selected["ayah"]
-                tracker.last_display_text = catch_up_messages[-1]["text"]
-                tracker.last_word_end_index = len(
-                    selected["display_text"].split()
-                )
-
-                for message in catch_up_messages:
-                    message["score"] = selected["score"]
-                    message["transcription"] = chunk_text
-
-                return catch_up_messages
-
-        # إذا المتتبع رفض الانتقال، لا نعرض النص القديم مرة ثانية.
-        final_safety = (
-            "DO_NOT_DISPLAY"
-            if tracker_decision == "KEEP_LAST_CONFIRMED"
-            else "SAFE_TO_DISPLAY"
-        )
-
-        message = build_quran_json(
-            selected,
-            tracker_result["display_text"],
-            final_safety,
-            tracker_decision
-        )
-
-        message["score"] = selected["score"]
-        message["transcription"] = chunk_text
-
-        return [message]
-
-    if len(short_matches) > 1:
-        return [{
-            "mode": "QURAN",
-            "surah": None,
-            "ayah": None,
-            "text": short_matches[0]["display_text"],
-            "decision": "AMBIGUOUS_SHORT_AYAH_DISPLAY",
-            "safety": "SAFE_TO_DISPLAY"
-        }]
-
-    # 4. Unreliable text
-    if not is_reliable_chunk_text(chunk_text, min_words=2):
-        return [{
-            "mode": "QURAN",
-            "surah": tracker.last_surah,
-            "ayah": tracker.last_ayah,
-            "text": tracker.last_display_text,
-            "decision": "SKIPPED_UNRELIABLE_TEXT",
-            "safety": "DO_NOT_DISPLAY"
-        }]
-
-    # 5. Database matching
-    locator_result = locate_verse_from_db(
-        chunk_text,
-        min_score=85
-    )
-
-    selected = select_current_ayah(
-        locator_result,
-        min_score=90,
-        locked_surah_min_score=80
-    )
-
-    if selected is None:
-        return [{
-            "mode": "QURAN",
-            "surah": tracker.last_surah,
-            "ayah": tracker.last_ayah,
-            "text": tracker.last_display_text,
-            "decision": "NO_CANDIDATES_KEEP_LAST",
-            "safety": "DO_NOT_DISPLAY"
-        }]
-
-    # 6. Safety gate and display phrase
-    safety_result = contextual_safety_gate(
-        selected,
-        strict_score=90,
-        context_score=85,
-        resync_score=98
-    )
-
-    clean_display = clean_display_text_for_recitation(
-        selected["display_text"],
-        chunk_text
-    )
-
-    official_words = clean_display.split()
-    official_word_count = len(official_words)
-    is_long_ayah = official_word_count > 10
-
-    # نحفظ حالة المتتبع قبل تحديثها
-    previous_surah = tracker.last_surah
-    previous_ayah = tracker.last_ayah
-    previous_word_end = tracker.last_word_end_index
-
-    display_start = None
-    display_end = None
-
-    # هل هذه أول مرة ندخل هذه الآية بشكل طبيعي للأمام؟
-    #
-    # نعم في الحالات التالية:
-    # 1) أول آية مؤكدة بعد بدء الجلسة.
-    # 2) الانتقال إلى سورة جديدة.
-    # 3) الانتقال إلى آية لاحقة داخل نفس السورة.
-    #
-    # أما الرجوع لآية سابقة أو إعادة نفس الآية،
-    # فلا نجبر العرض أن يبدأ من أول الآية.
-    is_new_forward_ayah = (
-        previous_surah is None
-        or selected["surah"] != previous_surah
-        or (
-            selected["surah"] == previous_surah
-            and previous_ayah is not None
-            and selected["ayah"] > previous_ayah
-        )
-    )
-
-    # Word-level tracking is intentionally limited to long ayahs only.
-    # Short ayahs keep using the exact original behavior.
-    if is_long_ayah:
-        (
-            matched_phrase,
-            matched_start,
-            matched_end
-        ) = get_display_phrase_with_span(
-            chunk_text,
-            clean_display,
-            max_words=10
-        )
-
-        if is_new_forward_ayah:
-            # أول مرة ندخل آية جديدة:
-            # نبدأ دائمًا من أول كلمة في الآية،
-            # ثم نكمل إلى نهاية الجزء الذي التقطه Azure.
-            display_start = 0
-
-            if matched_end is not None:
-                display_end = min(
-                    matched_end,
-                    len(official_words)
-                )
-            else:
-                # احتياط إذا لم نقدر نحدد موضع الكلام بدقة
-                display_end = min(
-                    10,
-                    len(official_words)
-                )
-
-            display_phrase = " ".join(
-                official_words[
-                    display_start:display_end
-                ]
-            )
-        else:
-            # نفس الآية أو رجوع لآية سابقة:
-            # نحافظ على مكان الإعادة الحقيقي.
-            display_phrase = matched_phrase
-            display_start = matched_start
-            display_end = matched_end
-
-    else:
-        display_phrase = get_display_phrase(
-            chunk_text,
-            clean_display,
-            max_words=10
-        )
-
-    word_catch_up = False
-
-    # Apply word Catch-up only when all safety conditions are met:
-    # 1) Python accepted the match as safe.
-    # 2) We are still in the exact same surah and ayah.
-    # 3) The ayah is long and both word ranges are known.
-    # 4) The new recognized section starts after the last displayed word,
-    #    meaning there is a real missing gap to fill.
-    if (
-        safety_result["decision"] == "SAFE_TO_DISPLAY"
-        and is_long_ayah
-        and previous_surah == selected["surah"]
-        and previous_ayah == selected["ayah"]
-        and previous_word_end is not None
-        and display_start is not None
-        and display_end is not None
-        and display_start > previous_word_end
-        and (
-            display_start - previous_word_end
-        ) <= MAX_WORD_CATCH_UP_GAP
-        and display_end > previous_word_end
-    ):
-        catch_up_start = min(
-            previous_word_end,
-            len(official_words)
-        )
-
-        catch_up_end = min(
-            display_end,
-            len(official_words)
-        )
-
-        if catch_up_end > catch_up_start:
-            display_phrase = " ".join(
-                official_words[catch_up_start:catch_up_end]
-            )
-            word_catch_up = True
-
-    tracker_result = tracker.check_transition(
-        selected,
-        safety_result["decision"],
-        display_phrase
-    )
-
-    # 7. Catch-up:
-    # When a safe result jumps forward within the same surah, return every
-    # missing ayah in order, including the newly detected ayah.
-    if (
-        safety_result["decision"] == "SAFE_TO_DISPLAY"
-        and previous_surah is not None
-        and previous_ayah is not None
-        and selected["surah"] == previous_surah
-        and selected["ayah"] > previous_ayah + 1
-    ):
-        catch_up_messages = get_missing_ayahs_for_display(
-            surah=selected["surah"],
-            from_ayah=previous_ayah,
-            to_ayah=selected["ayah"]
-        )
-
-        if catch_up_messages:
-            tracker.last_surah = selected["surah"]
-            tracker.last_ayah = selected["ayah"]
-            tracker.last_display_text = catch_up_messages[-1]["text"]
-            tracker.last_word_end_index = len(
-                selected["display_text"].split()
-            )
-
-            for message in catch_up_messages:
-                message["score"] = selected["score"]
-                message["transcription"] = chunk_text
-
-            return catch_up_messages
-
-    # Normal single-message output
-    final_safety = (
-        "DO_NOT_DISPLAY"
-        if tracker_result["tracker_decision"] == "KEEP_LAST_CONFIRMED"
-        else safety_result["decision"]
-    )
-
-    # Save word progress only for a safe, confidently located section of a
-    # long ayah. Short ayahs and rejected results are untouched.
-    if (
-        final_safety == "SAFE_TO_DISPLAY"
-        and is_long_ayah
-        and display_end is not None
-    ):
-        if (
-            previous_surah == selected["surah"]
-            and previous_ayah == selected["ayah"]
-        ):
-            tracker.last_word_end_index = max(
-                previous_word_end or 0,
-                display_end
-            )
-        else:
-            tracker.last_word_end_index = display_end
-
-    message = build_quran_json(
-        selected,
-        tracker_result["display_text"],
-        final_safety,
-        tracker_result["tracker_decision"]
-    )
-
-    if word_catch_up and final_safety == "SAFE_TO_DISPLAY":
-        message["decision"] = "WORD_CATCH_UP_DISPLAY"
-
-    message["score"] = selected["score"]
-    message["transcription"] = chunk_text
-
-    return [message]
-
-
-# =========================================================
-# FastAPI server
-# =========================================================
-
-app = FastAPI(
-    title="Quran Recognition Server",
-    version="2.0.0"
+using Microsoft.CognitiveServices.Speech;
+using System;
+using System.Threading.Tasks;
+using UnityEngine;
+using UnityEngine.Networking;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+/// <summary>
+/// Handles real-time Arabic speech recognition using Azure Cognitive Services.
+/// Manages microphone input, connection state, error recovery, and display output.
+/// </summary>
+public class ImamSTT : MonoBehaviour
+{
+
+    [Header("Azure Configuration")]
+    public string subscriptionKey = "YOUR_KEY";
+    public string region = "YOUR_REGION";
+
+    [Header("Supabase Realtime Broadcast")]
+    public string supabaseUrl = "https://oiffeqmclxydfohpsgmj.supabase.co";
+    public string apiKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9pZmZlcW1jbHh5ZGZvaHBzZ21qIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzMyOTQ4NzIsImV4cCI6MjA4ODg3MDg3Mn0.1fz6UL7CQmse1F2HcIAhXdKoimxMBvwBOuxH6uxjWrg";
+    public string mosqueId = "mosque1";
+
+    [Header("Display Component")]
+    public ArabicDisplay arabicDisplay;
+
+    [Header("State Management")]
+    public PrayerStateManager stateManager;
+
+    [Header("Realtime WebSocket Sender")]
+    public ImamRealtimeBroadcaster realtimeBroadcaster;
+
+    [Header("Python Quran Text Matching")]
+    public string pythonMatchUrl =
+    "https://lahdat-noor-team-lahdat-noor-quran-server.hf.space/match-text";
+
+    public string pythonResetUrl =
+        "https://lahdat-noor-team-lahdat-noor-quran-server.hf.space/reset-session";
+
+    private string NormalizePrayerCommand(
+    string text
 )
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "";
+        }
 
-model_lock = threading.Lock()
+        string normalized =
+            text.Trim()
+                .Replace("أ", "ا")
+                .Replace("إ", "ا")
+                .Replace("آ", "ا")
+                .Replace("ٱ", "ا");
+
+        normalized = Regex.Replace(
+            normalized,
+            @"[\u064B-\u065F\u0670]",
+            ""
+        );
+
+        normalized = Regex.Replace(
+            normalized,
+            @"[^\u0600-\u06FF\s]",
+            " "
+        );
+
+        normalized = Regex.Replace(
+            normalized,
+            @"\s+",
+            " "
+        ).Trim();
+
+        return normalized;
+    }
+
+    private IEnumerator ResetPythonSession()
+    {
+        using (UnityWebRequest request =
+            UnityWebRequest.PostWwwForm(
+                pythonResetUrl,
+                ""
+            ))
+        {
+            yield return request.SendWebRequest();
+
+            if (
+                request.result ==
+                UnityWebRequest.Result.Success
+            )
+            {
+                Debug.Log(
+                    "Python Quran session reset successfully."
+                );
+            }
+            else
+            {
+                Debug.LogError(
+                    "Python reset error: " +
+                    request.error
+                );
+            }
+        }
+    }
+
+    private SpeechRecognizer recognizer;
+    private bool isListening = false;
+    private bool isInitializing = false;
+    private string partialText = "";
+    private string recognizedText = "";
+    private string lastPartialText = "";
+    private string errorMessage = "";
+    private bool wasErrorActive = false; // لمتابعة حالة الخطأ لضمان استمرار ظهورها
+    private readonly ConcurrentQueue<string> pythonTextQueue =
+    new ConcurrentQueue<string>();
+
+    // يمنع تشغيل أكثر من طلب Python في نفس الوقت
+    private bool isProcessingPythonQueue = false;
+    // هل يوجد طلب لتصفير Python عند بداية ركعة جديدة؟
+    private bool pythonResetRequested = false;
+
+    // يمنع تشغيل أكثر من Reset في نفس الوقت
+    private bool isResettingPythonSession = false;
+
+    // يميز نتائج الركعة الحالية عن النتائج القديمة
+    private int pythonSessionGeneration = 0;
+
+    [Header("Quran Ordered Display")]
+    [Tooltip("أقصى عدد كلمات تظهر في الشاشة الواحدة")]
+    [SerializeField] private int maxWordsPerQuranPage = 12;
+
+    [Tooltip("مدة القراءة التقريبية لكل كلمة")]
+    [SerializeField] private float secondsPerQuranWord = 0.35f;
+
+    [Tooltip("أقل مدة تبقى فيها صفحة القرآن")]
+    [SerializeField] private float minimumQuranPageSeconds = 1.5f;
+
+    [Tooltip("أقصى مدة تبقى فيها صفحة القرآن")]
+    [SerializeField] private float maximumQuranPageSeconds = 4f;
+    public string CurrentPartialText => partialText;
+
+    [Serializable]
+    private class PythonMatchMessage
+    {
+        public string mode;
+        public int surah;
+        public int ayah;
+        public string text;
+        public string decision;
+        public string safety;
+        public float score;
+        public string transcription;
+    }
+
+    [Serializable]
+    private class PythonMatchResponse
+    {
+        public bool success;
+        public string received_text;
+        public PythonMatchMessage result;
+        public PythonMatchMessage[] messages;
+    }
+    private void InitializeRecognizer()
+
+    {
 
 
-@app.get("/")
-def home():
-    return {
-        "success": True,
-        "message": "Quran server is running",
-        "device": DEVICE,
-        "ayahs_loaded": len(quran_df)
+
+
+
+
+        try
+        {
+            // 1. Initialize Speech Configuration with Azure Credentials
+            var config = SpeechConfig.FromSubscription(subscriptionKey, region);
+            config.SpeechRecognitionLanguage = "ar-SA";
+
+            // 2. Configure Silence Timeouts to Handle Imam's Recitation Pauses
+            // These settings prevent the recognizer from terminating the session during natural pauses
+            config.SetProperty(PropertyId.SpeechServiceConnection_InitialSilenceTimeoutMs, "15000");
+            config.SetProperty(PropertyId.SpeechServiceConnection_EndSilenceTimeoutMs, "1500");
+            config.SetProperty(PropertyId.Speech_SegmentationSilenceTimeoutMs, "1500");
+
+            // Wait 3 seconds of end silence before finalizing a result
+            // This helps capture complete Quranic verses without premature cutoff
+            config.SetProperty(
+                PropertyId.SpeechServiceConnection_EndSilenceTimeoutMs,
+                "500"
+            );
+
+            config.SetProperty(
+                PropertyId.Speech_SegmentationSilenceTimeoutMs,
+                "500"
+            );
+
+            // Initialize the recognizer with the specified configuration
+            recognizer = new SpeechRecognizer(config);
+
+            // 3. Enhance Accuracy using Phrase List Grammar
+            // Injecting Quranic vocabulary and common prayer phrases to reduce STT hallucinations
+            var phraseList = PhraseListGrammar.FromRecognizer(recognizer);
+            phraseList.AddPhrase("الله أكبر");
+            phraseList.AddPhrase("استووا");
+            phraseList.AddPhrase("استقيموا");
+            phraseList.AddPhrase("اعتدلوا");
+            phraseList.AddPhrase("بسم الله الرحمن الرحيم");
+            phraseList.AddPhrase("الحمد لله رب العالمين");
+            phraseList.AddPhrase("الرحمن الرحيم");
+            phraseList.AddPhrase("مالك يوم الدين");
+            phraseList.AddPhrase("إياك نعبد وإياك نستعين");
+            phraseList.AddPhrase("اهدنا الصراط المستقيم");
+            phraseList.AddPhrase("صراط الذين أنعمت عليهم");
+            phraseList.AddPhrase("غير المغضوب عليهم ولا الضالين");
+            phraseList.AddPhrase("آمين");
+            phraseList.AddPhrase("سمع الله لمن حمده");
+            phraseList.AddPhrase("ربنا ولك الحمد");
+            phraseList.AddPhrase("السلام عليكم ورحمة الله");
+            string[] quranOpeningPhrases =
+ {
+    "الم",
+    "ألف لام ميم",
+    "الف لام ميم",
+
+    "المص",
+    "ألف لام ميم صاد",
+    "الف لام ميم صاد",
+
+    "الر",
+    "ألف لام راء",
+    "الف لام راء",
+
+    "المر",
+    "ألف لام ميم راء",
+    "الف لام ميم راء",
+
+    "كهيعص",
+    "كاف هاء ياء عين صاد",
+
+    "طه",
+    "طا ها",
+    "طاء هاء",
+
+    "طسم",
+    "طا سين ميم",
+    "طاء سين ميم",
+
+    "طس",
+    "طا سين",
+    "طاء سين",
+
+    "يس",
+    "يا سين",
+    "ياسين",
+
+    "ص",
+    "صاد",
+
+    "حم",
+    "حا ميم",
+    "حاء ميم",
+
+    "حم عسق",
+    "حا ميم عين سين قاف",
+    "حاء ميم عين سين قاف",
+    "عسق",
+    "عين سين قاف",
+
+    "ق",
+    "قاف",
+
+    "ن",
+    "نون"
+};
+
+            foreach (
+                string openingPhrase
+                in quranOpeningPhrases
+            )
+            {
+                phraseList.AddPhrase(
+                    openingPhrase
+                );
+            }
+            phraseList.AddPhrase("ذلك الكتاب لا ريب فيه هدى للمتقين");
+            phraseList.AddPhrase("قل هو الله أحد");
+            phraseList.AddPhrase("قل أعوذ برب الفلق");
+            phraseList.AddPhrase("قل أعوذ برب الناس");
+
+
+
+
+            // 4. Handle Partial/Ongoing Speech (Low Latency Detection)
+            recognizer.Recognizing += (s, e) =>
+            {
+                partialText = e.Result.Text;
+
+                // Triggered continuously as the Imam speaks (before the sentence ends)
+                if (e.Result.Reason == ResultReason.RecognizingSpeech)
+                {
+                    string liveCleanText = PrayerTextNormalizer.Clean(e.Result.Text);
+
+                    if (stateManager != null && !string.IsNullOrEmpty(liveCleanText))
+                    {
+                        // التعديل: نمرر false لأنها قيد النطق (Recognizing)
+                        // Pass partial text immediately for flexible block matching (isFinal: false)
+                        stateManager.ProcessImamSpeech(liveCleanText, false);
+                    }
+                }
+            };
+
+            // 5. Handle Finalized Speech (High Accuracy Detection)
+            recognizer.Recognized += (s, e) =>
+            {
+                // Triggered only when Azure detects a full pause or the end of a sentence
+                if (e.Result.Reason == ResultReason.RecognizedSpeech)
+                {
+                    string rawText = e.Result.Text;
+                    string cleanText = PrayerTextNormalizer.Clean(rawText);
+
+                    Debug.Log("Final Recognized Text: " + cleanText);
+                    partialText = "";
+
+                    if (!string.IsNullOrEmpty(cleanText))
+                    {
+
+                        // إرسال النص النهائي الذي تعرف عليه Azure إلى Python
+                        // Python سيطابق النص مع قاعدة بيانات القرآن بدون معالجة الصوت
+
+                        if (stateManager != null)
+                        {
+                            // نمرر true لأن هذا النص نهائي من Azure
+                            // Pass finalized text to confirm or correct the prayer state
+                            stateManager.ProcessImamSpeech(cleanText, true);
+                        }
+
+                        // حدث Azure قد يعمل خارج الـUnity main thread
+                        // لذلك نضع النص في طابور، وسيتم إرساله من Update
+                        // نرسل إلى Python فقط أثناء تلاوة القرآن
+                        // ولا نرسل التكبيرات أو عبارات الصلاة الأخرى
+                        // عبارات الصلاة ممنوع إرسالها إلى Python
+                        // حتى لا يطابقها على آية قرآنية بالخطأ
+                        string normalizedCommandText =
+    NormalizePrayerCommand(cleanText);
+
+                        bool isPrayerCommand =
+                            normalizedCommandText == "الله اكبر" ||
+                            normalizedCommandText.StartsWith(
+                                "سمع الله لمن حمده"
+                            ) ||
+                            normalizedCommandText.StartsWith(
+                                "ربنا ولك الحمد"
+                            ) ||
+                            normalizedCommandText.StartsWith(
+                                "السلام عليكم"
+                            ) ||
+                            normalizedCommandText == "استووا" ||
+                            normalizedCommandText == "استقيموا" ||
+                            normalizedCommandText == "اعتدلوا" ||
+                            normalizedCommandText == "امين";
+
+                        if (
+     stateManager != null &&
+     (
+         stateManager.CurrentState ==
+             PrayerStateManager.PrayerState.STANDING_RECITATION ||
+         stateManager.WaitingForNextRakahOrSalam
+     ) &&
+     !isPrayerCommand
+ )
+                        {
+                            pythonTextQueue.Enqueue(cleanText);
+                        }
+                        else if (isPrayerCommand)
+                        {
+                            Debug.Log(
+                                "Prayer command blocked from Python: " +
+                                cleanText
+                            );
+                        }
+
+                    }
+                }
+                else if (e.Result.Reason == ResultReason.NoMatch)
+                {
+                    // Handle cases where audio was detected but not recognized as valid speech
+                    Debug.LogWarning("NOMATCH: Speech could not be recognized.");
+                }
+            };
+
+
+            recognizer.Canceled += (s, e) =>
+            {
+                isListening = false;
+                if (e.Reason == CancellationReason.Error)
+                {
+                    Debug.LogError($"Recognition canceled due to error: {e.ErrorDetails}");
+                    // إبلاغ المصلي
+                    string azureError = "{\"action\":\"SHOW_INFO\", \"text\":\"<color=yellow>⚠️ تنبيه: توقفت خدمة التعرف على الصوت مؤقتاً</color>\", \"currentState\":\"ERROR\"}";
+                    SendToRealtimeBroadcast(azureError);
+                }
+            };
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+            recognizer.SessionStopped += (s, e) =>
+            {
+                Debug.Log("Recognition session stopped.");
+                isListening = false;
+            };
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"Failed to initialize Azure: {ex.Message}");
+        }
+    }
+
+    public async void StartListening()
+    {
+        if (isInitializing) return;
+        isInitializing = true;
+        StartCoroutine(ResetPythonSession());
+
+        // --- تعديلك المطلوب: فحص الإنترنت عند البداية ---
+        if (Application.internetReachability == NetworkReachability.NotReachable)
+        {
+            string errorJson = "{\"action\":\"SHOW_INFO\", \"text\":\"<color=red>فشل الاتصال: تأكد من شبكة الإمام</color>\", \"currentState\":\"ERROR\"}";
+            SendToRealtimeBroadcast(errorJson);
+            isInitializing = false;
+            return;
+        }
+
+        // --- تعديلك المطلوب: فحص المايكروفون عند البداية ---
+        if (Microphone.devices.Length == 0)
+        {
+            string micErrorJson = "{\"action\":\"SHOW_INFO\", \"text\":\"<color=red>خطأ: ميكروفون الإمام غير متصل</color>\", \"currentState\":\"ERROR\"}";
+            SendToRealtimeBroadcast(micErrorJson);
+            isInitializing = false;
+            return;
+        }
+
+        if (recognizer != null) { try { recognizer.Dispose(); } catch { } recognizer = null; }
+
+        InitializeRecognizer();
+
+        if (recognizer != null)
+        {
+            try
+            {
+                await recognizer.StartContinuousRecognitionAsync();
+                isListening = true;
+                Debug.Log("Listening started successfully.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"Failed to start: {ex.Message}");
+            }
+        }
+        isInitializing = false;
+    }
+
+    public async Task StopListeningAsync()
+    {
+        errorMessage = "";
+        if (isListening && recognizer != null)
+        {
+            await recognizer.StopContinuousRecognitionAsync();
+            isListening = false;
+            Debug.Log("Listening stopped successfully.");
+        }
+    }
+
+    void Update()
+    {
+        // تشغيل مسار Python واحد فقط حتى لا تتداخل
+        // طلبات القرآن أو تظهر الآيات بترتيب خاطئ
+        // عند بداية ركعة جديدة، Reset له الأولوية
+        if (
+            pythonResetRequested &&
+            !isProcessingPythonQueue &&
+            !isResettingPythonSession
+        )
+        {
+            StartCoroutine(
+                PerformRequestedPythonReset()
+            );
+        }
+
+        // لا نرسل قراءة الركعة الجديدة
+        // إلا بعد انتهاء Reset
+        else if (
+            !pythonResetRequested &&
+            !isResettingPythonSession &&
+            !isProcessingPythonQueue &&
+            !pythonTextQueue.IsEmpty
+        )
+        {
+            StartCoroutine(
+                ProcessPythonQueue()
+            );
+        }
+        if (!Application.isEditor)
+        {
+            bool isNetAvailable = Application.internetReachability != NetworkReachability.NotReachable;
+            bool isMicAvailable = Microphone.devices.Length > 0;
+
+            if (isListening)
+            {
+                if (!isMicAvailable || !isNetAvailable)
+                {
+                    wasErrorActive = true;
+                    if (!isMicAvailable)
+                    {
+                        string micError = "{\"action\":\"SHOW_INFO\", \"text\":\"<color=red>⚠️ تنبيه: تم فصل ميكروفون الإمام</color>\", \"currentState\":\"ERROR\"}";
+                        SendToRealtimeBroadcast(micError);
+                    }
+                    if (!isNetAvailable)
+                    {
+                        string netError = "{\"action\":\"SHOW_INFO\", \"text\":\"<color=red>⚠️ تنبيه: انقطع اتصال الإمام بالشبكة</color>\", \"currentState\":\"ERROR\"}";
+                        SendToRealtimeBroadcast(netError);
+                    }
+                }
+                else if (wasErrorActive)
+                {
+                    // مسح الرسالة فور عودة الاتصال
+                    wasErrorActive = false;
+                    string clearMsg = "{\"action\":\"CLEAR_SCREEN\", \"text\":\"\", \"currentState\":\"NORMAL\"}";
+                    SendToRealtimeBroadcast(clearMsg);
+                }
+            }
+        }
+    }
+
+    async void OnDestroy()
+    {
+        if (recognizer != null)
+        {
+            try
+            {
+                if (isListening) await recognizer.StopContinuousRecognitionAsync();
+                recognizer.Dispose();
+                Debug.Log("Recognizer disposed.");
+            }
+            catch { }
+        }
+    }
+
+    public async void StopListening()
+    {
+        errorMessage = "";
+
+        if (isListening && recognizer != null)
+        {
+            await recognizer.StopContinuousRecognitionAsync();
+            isListening = false;
+            Debug.Log("STT Stopped.");
+        }
+        else
+        {
+            Debug.LogWarning("StopListening called but recognizer was not active.");
+        }
+    }
+    public void SendToRealtimeBroadcast(string jsonOutput)
+    {
+        if (realtimeBroadcaster != null)
+        {
+            // هذا السطر يرسل الـ packet الجاهز إلى سكربت البث الفعلي.
+
+            realtimeBroadcaster.BroadcastPrayerPacket(jsonOutput);
+            Debug.Log("Prayer packet sent from ImamSTT");
+        }
+        else
+        {
+            // يظهر هذا الخطأ إذا ما تم ربط Realtime Broadcaster في الـ Inspector.
+
+            Debug.LogError("Realtime Broadcaster is not assigned in ImamSTT");
+        }
+    }
+    [Serializable]
+    private class TextMatchRequest
+    {
+        public string text;
+    }
+
+    public void RequestPythonResetForNewRakah()
+    {
+        // أي رد قديم من الركعة السابقة يصبح غير صالح
+        pythonSessionGeneration++;
+
+        // حذف نصوص Azure القديمة التي لم تُرسل إلى Python
+        while (
+            pythonTextQueue.TryDequeue(
+                out string ignoredText
+            )
+        )
+        {
+        }
+
+        pythonResetRequested = true;
+
+        Debug.Log(
+            "Python reset requested for new Rakah. " +
+            "Generation: " +
+            pythonSessionGeneration
+        );
+    }
+    private IEnumerator PerformRequestedPythonReset()
+    {
+        if (isResettingPythonSession)
+        {
+            yield break;
+        }
+
+        isResettingPythonSession = true;
+
+        int resetGeneration =
+            pythonSessionGeneration;
+
+        yield return StartCoroutine(
+            ResetPythonSession()
+        );
+
+        // إذا ما جاء طلب أحدث أثناء تنفيذ Reset
+        if (
+            resetGeneration ==
+            pythonSessionGeneration
+        )
+        {
+            pythonResetRequested = false;
+        }
+
+        isResettingPythonSession = false;
+
+        Debug.Log(
+            "Python reset completed for Rakah. " +
+            "Generation: " +
+            resetGeneration
+        );
+    }
+
+    private IEnumerator ProcessPythonQueue()
+    {
+        if (isProcessingPythonQueue)
+        {
+            yield break;
+        }
+
+        isProcessingPythonQueue = true;
+
+        int requestGeneration =
+            pythonSessionGeneration;
+
+        while (
+            !pythonResetRequested &&
+            requestGeneration ==
+                pythonSessionGeneration &&
+            pythonTextQueue.TryDequeue(
+                out string textToSend
+            )
+        )
+        {
+            Debug.Log(
+                "Sending Azure text to Python: " +
+                textToSend
+            );
+
+            yield return StartCoroutine(
+                SendTextToPython(
+                    textToSend,
+                    requestGeneration
+                )
+            );
+        }
+
+        isProcessingPythonQueue = false;
     }
 
 
-@app.post("/reset-session")
-def reset_session():
-    tracker.reset()
+    private List<string> BuildOrderedQuranPages(
+        PythonMatchMessage[] messages
+    )
+    {
+        List<string> pages = new List<string>();
 
-    return {
-        "success": True,
-        "message": "Quran tracker session reset"
+        if (messages == null)
+        {
+            return pages;
+        }
+
+        int safeMaxWords = Mathf.Max(
+            1,
+            maxWordsPerQuranPage
+        );
+
+        string currentPage = "";
+        int currentPageWordCount = 0;
+
+        foreach (PythonMatchMessage message in messages)
+        {
+            if (
+                message == null ||
+                message.safety != "SAFE_TO_DISPLAY" ||
+                string.IsNullOrWhiteSpace(message.text)
+            )
+            {
+                continue;
+            }
+
+            string[] words = message.text.Split(
+                new char[] { ' ' },
+                StringSplitOptions.RemoveEmptyEntries
+            );
+
+            int currentWordIndex = 0;
+
+            while (currentWordIndex < words.Length)
+            {
+                int remainingSpace =
+                    safeMaxWords -
+                    currentPageWordCount;
+
+                // الصفحة الحالية امتلأت
+                if (remainingSpace <= 0)
+                {
+                    if (
+                        !string.IsNullOrWhiteSpace(
+                            currentPage
+                        )
+                    )
+                    {
+                        pages.Add(currentPage);
+                    }
+
+                    currentPage = "";
+                    currentPageWordCount = 0;
+                    remainingSpace = safeMaxWords;
+                }
+
+                int wordsToTake = Mathf.Min(
+                    remainingSpace,
+                    words.Length - currentWordIndex
+                );
+
+                string pagePart = string.Join(
+                    " ",
+                    words,
+                    currentWordIndex,
+                    wordsToTake
+                );
+
+                if (
+                    string.IsNullOrWhiteSpace(
+                        currentPage
+                    )
+                )
+                {
+                    currentPage = pagePart;
+                }
+                else
+                {
+                    // نفصل الآيات أو أجزاء النص بسطر
+                    currentPage += " " + pagePart;
+                }
+
+                currentPageWordCount += wordsToTake;
+                currentWordIndex += wordsToTake;
+
+                if (
+                    currentPageWordCount >=
+                    safeMaxWords
+                )
+                {
+                    pages.Add(currentPage);
+
+                    currentPage = "";
+                    currentPageWordCount = 0;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(currentPage))
+        {
+            pages.Add(currentPage);
+        }
+
+        return pages;
     }
-class TextMatchRequest(BaseModel):
-    text: str
 
 
-@app.post("/match-text")
-def match_text(request: TextMatchRequest):
-    try:
-        received_text = request.text.strip()
-
-        if not received_text:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Received text is empty"
-                }
-            )
-
-        messages = process_chunk_text(
-            received_text
-        )
-
-        # احتياط لو الدالة رجعت رسالة واحدة بدل قائمة
-        if isinstance(messages, dict):
-            messages = [messages]
-
-        result = messages[-1] if messages else None
-
-        response = {
-            "success": True,
-            "received_text": received_text,
-            "result": result,
-            "messages": messages
+    private float GetQuranPageDisplaySeconds(
+        string pageText
+    )
+    {
+        if (string.IsNullOrWhiteSpace(pageText))
+        {
+            return minimumQuranPageSeconds;
         }
 
-        print("\n" + "-" * 60)
-        print("Received Azure text:", received_text)
-        print("Result:", result)
-        print("Messages count:", len(messages))
-        print("-" * 60 + "\n")
+        string[] words = pageText.Split(
+            new char[] { ' ', '\n' },
+            StringSplitOptions.RemoveEmptyEntries
+        );
 
-        return response
+        float calculatedSeconds =
+            words.Length *
+            secondsPerQuranWord;
 
-    except Exception as error:
-        print("Text matching error:", error)
+        return Mathf.Clamp(
+            calculatedSeconds,
+            minimumQuranPageSeconds,
+            maximumQuranPageSeconds
+        );
+    }
 
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
+
+    private IEnumerator SendTextToPython(string text, int requestGeneration)
+    {
+        TextMatchRequest requestData = new TextMatchRequest
+        {
+            text = text
+        };
+
+        string json = JsonUtility.ToJson(requestData);
+        byte[] bodyRaw = System.Text.Encoding.UTF8.GetBytes(json);
+
+        using (UnityWebRequest request = new UnityWebRequest(
+            pythonMatchUrl,
+            UnityWebRequest.kHttpVerbPOST
+        ))
+        {
+            request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+            request.downloadHandler = new DownloadHandlerBuffer();
+
+            request.SetRequestHeader(
+                "Content-Type",
+                "application/json; charset=utf-8"
+            );
+
+            yield return request.SendWebRequest();
+            // لو بدأت ركعة جديدة أثناء انتظار الرد، نتجاهل الرد القديم
+            if (
+                requestGeneration !=
+                    pythonSessionGeneration ||
+                pythonResetRequested
+            )
+            {
+                yield break;
             }
-        )
 
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+                string responseJson =
+                    request.downloadHandler.text;
 
-@app.post("/upload-audio")
-async def upload_audio(audio: UploadFile = File(...)):
-    request_start = time.perf_counter()
+                Debug.Log(
+                    "Python Match Response: " +
+                    responseJson
+                );
 
-    try:
-        audio_bytes = await audio.read()
+                PythonMatchResponse pythonResponse =
+                    JsonUtility.FromJson<PythonMatchResponse>(
+                        responseJson
+                    );
 
-        if not audio_bytes:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Received audio file is empty"
+                if (
+                    pythonResponse != null &&
+                    pythonResponse.success &&
+                    pythonResponse.messages != null
+                )
+                {
+                    List<string> orderedPages =
+                        BuildOrderedQuranPages(
+                            pythonResponse.messages
+                        );
+
+                    foreach (string pageText in orderedPages)
+                    {
+                        if (
+    requestGeneration !=
+        pythonSessionGeneration ||
+    pythonResetRequested
+)
+                        {
+                            yield break;
+                        }
+                        if (stateManager != null)
+                        {
+                            stateManager.DisplayPythonQuranText(
+                                pageText
+                            );
+                        }
+
+                        float displaySeconds =
+                            GetQuranPageDisplaySeconds(
+                                pageText
+                            );
+
+                        Debug.Log(
+                            "Quran page displayed for " +
+                            displaySeconds +
+                            " seconds: " +
+                            pageText
+                        );
+
+                        yield return new WaitForSeconds(
+                            displaySeconds
+                        );
+                    }
                 }
-            )
-
-        with open(LATEST_AUDIO_PATH, "wb") as audio_file:
-            audio_file.write(audio_bytes)
-
-        with model_lock:
-            inference_start = time.perf_counter()
-
-            transcription, rms = transcribe_quran_audio(
-                LATEST_AUDIO_PATH
-            )
-
-            inference_seconds = (
-                time.perf_counter() - inference_start
-            )
-
-            if not transcription:
-                messages = [{
-                    "mode": "QURAN",
-                    "surah": tracker.last_surah,
-                    "ayah": tracker.last_ayah,
-                    "text": tracker.last_display_text,
-                    "decision": "SILENCE_OR_LOW_AUDIO",
-                    "safety": "DO_NOT_DISPLAY"
-                }]
-            else:
-                messages = process_chunk_text(transcription)
-
-            # Compatibility field: Unity can keep reading result for now.
-            # During Catch-up, result is the final ayah and messages contains
-            # the complete ordered sequence.
-            result = messages[-1] if messages else None
-
-        total_seconds = time.perf_counter() - request_start
-
-        response = {
-            "success": True,
-            "filename": audio.filename,
-            "size_bytes": len(audio_bytes),
-            "audio_rms": round(rms, 6),
-            "transcription": transcription,
-            "inference_seconds": round(inference_seconds, 2),
-            "total_seconds": round(total_seconds, 2),
-            "result": result,
-            "messages": messages
-        }
-
-        print("\n" + "-" * 60)
-        print(f"Received: {audio.filename}")
-        print(f"Size: {len(audio_bytes)} bytes")
-        print(f"Audio RMS: {rms:.6f}")
-        print(f"Transcription: {transcription}")
-        print(f"Result: {result}")
-        print(f"Messages count: {len(messages)}")
-        if len(messages) > 1:
-            print("Catch-up messages:")
-            for message in messages:
-                print(message)
-        print(f"Inference time: {inference_seconds:.2f} seconds")
-        print("-" * 60 + "\n")
-
-        return response
-
-    except Exception as error:
-        print(f"Audio processing error: {error}")
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
+                else
+                {
+                    Debug.LogWarning(
+                        "Python response was empty " +
+                        "or contained no messages."
+                    );
+                }
             }
-        )
+            else
+            {
+                Debug.LogError(
+                    "Python Match Error: " +
+                    request.error
+                );
+
+                Debug.LogError(
+                    request.downloadHandler.text
+                );
+            }
+        }
+    }
+}
