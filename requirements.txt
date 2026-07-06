@@ -11,3 +11,4 @@ transformers
 sentencepiece
 safetensors
 huggingface_hub
+onnxruntime
