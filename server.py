@@ -2,13 +2,14 @@
 # VERIFIED SERVER BUILD
 # FastConformer -> original process_chunk_text / SequentialTracker
 # Required live route: POST /quran-fastconformer-window
-# Build: FC_ORIGINAL_LOGIC_V4
+# Build: FC_DIRECT_OLD_LOGIC_V5
 # =========================================================
 
 from pathlib import Path
 import re
 import sqlite3
 import threading
+import wave
 import time
 from difflib import SequenceMatcher
 
@@ -114,6 +115,35 @@ def contains_basmala(text):
 
 def get_basmala_display():
     return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
+
+
+def looks_like_basmala(text):
+    """
+    Accepts small FastConformer spelling errors such as:
+    "بم الله الرحمن الرحيم".
+
+    This does not choose an ayah. It only canonicalizes the known Basmala
+    phrase before the original matcher receives it.
+    """
+    normalized = normalize_arabic(text)
+    target = normalize_arabic("بسم الله الرحمن الرحيم")
+    words = normalized.split()
+
+    if "الله" not in words:
+        return False
+
+    has_rahman_family = any(
+        word.startswith("الرحم")
+        for word in words
+    )
+
+    if not has_rahman_family:
+        return False
+
+    return (
+        fuzz.ratio(normalized, target) >= 78
+        or fuzz.token_set_ratio(normalized, target) >= 86
+    )
 
 
 # =========================================================
@@ -327,6 +357,9 @@ def clean_display_text_for_recitation(display_text, transcribed_text):
 
         if normalized_original == normalized_basmala:
             return get_basmala_display()
+
+    if not cleaned_text:
+        return get_basmala_display()
 
     return cleaned_text
 
@@ -1582,7 +1615,7 @@ def process_chunk_text(chunk_text):
     """
 
     # 1. Basmala
-    if contains_basmala(chunk_text):
+    if contains_basmala(chunk_text) or looks_like_basmala(chunk_text):
         return [{
             "mode": "QURAN",
             "surah": None,
@@ -1927,169 +1960,56 @@ def process_chunk_text(chunk_text):
 
 
 # =========================================================
-# Rolling FastConformer text bridge
+# Direct FastConformer -> original matcher bridge
 # =========================================================
 
-class RollingFastConformerTextBridge:
+class DirectFastConformerTextBridge:
     """
-    Converts overlapping FastConformer window transcripts into one new text
-    chunk at a time. It never selects a surah or ayah. The only Quran matcher
-    remains process_chunk_text() and its existing SequentialTracker.
+    FastConformer only converts audio to text.
+
+    Every non-empty, non-identical transcript is passed directly to the
+    original process_chunk_text() and SequentialTracker. No second Quran
+    tracker and no stability gate are used here.
     """
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.previous_words = []
-        self.pending_words = []
-        self.unchanged_windows = 0
-        self.recovery_words = []
-        self.recovery_count = 0
-
-    @staticmethod
-    def _suffix_prefix_overlap(left_words, right_words):
-        maximum = min(len(left_words), len(right_words))
-
-        for size in range(maximum, 0, -1):
-            if left_words[-size:] == right_words[:size]:
-                return size
-
-        return 0
-
-    @staticmethod
-    def _append_without_duplicate(target_words, new_words):
-        if not new_words:
-            return
-
-        overlap = RollingFastConformerTextBridge._suffix_prefix_overlap(
-            target_words,
-            new_words,
-        )
-        target_words.extend(new_words[overlap:])
+        self.last_normalized = ""
 
     def update(self, transcription):
         normalized = normalize_arabic(transcription)
-        current_words = normalized.split()
 
-        if not current_words:
+        if not normalized:
             return {
                 "new_text": None,
                 "reason": "EMPTY_TRANSCRIPTION",
-                "pending_text": " ".join(self.pending_words),
+                "pending_text": "",
             }
 
-        new_words = []
-        reason = "NO_NEW_WORDS"
-
-        if not self.previous_words:
-            new_words = current_words
-            reason = "FIRST_WINDOW"
-        else:
-            overlap = self._suffix_prefix_overlap(
-                self.previous_words,
-                current_words,
-            )
-
-            if overlap > 0:
-                new_words = current_words[overlap:]
-                reason = "ROLLING_OVERLAP"
-                self.recovery_words = []
-                self.recovery_count = 0
-            elif current_words == self.previous_words:
-                reason = "UNCHANGED_WINDOW"
-            elif (
-                len(current_words) <= len(self.previous_words)
-                and " ".join(current_words)
-                in " ".join(self.previous_words)
-            ):
-                reason = "WINDOW_MOVED_INSIDE_PREVIOUS"
-            else:
-                matcher = SequenceMatcher(
-                    None,
-                    self.previous_words,
-                    current_words,
-                )
-                match = matcher.find_longest_match(
-                    0,
-                    len(self.previous_words),
-                    0,
-                    len(current_words),
-                )
-
-                if match.size >= 2:
-                    new_words = current_words[
-                        match.b + match.size:
-                    ]
-                    reason = "COMMON_BLOCK_OVERLAP"
-                    self.recovery_words = []
-                    self.recovery_count = 0
-                else:
-                    # Do not trust one unrelated rolling window. If the same
-                    # replacement transcript appears twice, accept it as a
-                    # stable recovery chunk and let the old tracker judge it.
-                    if current_words == self.recovery_words:
-                        self.recovery_count += 1
-                    else:
-                        self.recovery_words = current_words
-                        self.recovery_count = 1
-
-                    if self.recovery_count >= 2:
-                        new_words = current_words
-                        reason = "STABLE_RECOVERY_WINDOW"
-                        self.recovery_words = []
-                        self.recovery_count = 0
-                    else:
-                        reason = "UNSTABLE_REPLACEMENT_WINDOW"
-
-        self.previous_words = current_words
-
-        if new_words:
-            self._append_without_duplicate(
-                self.pending_words,
-                new_words,
-            )
-            self.unchanged_windows = 0
-        else:
-            self.unchanged_windows += 1
-
-        pending_text = " ".join(self.pending_words).strip()
-        pending_word_count = len(self.pending_words)
-
-        should_emit = False
-
-        if pending_text:
-            if contains_basmala(pending_text):
-                should_emit = True
-            elif detect_quran_opening(pending_text) is not None:
-                should_emit = True
-            elif pending_word_count >= 3:
-                should_emit = True
-            elif (
-                pending_word_count >= 2
-                and self.unchanged_windows >= 1
-            ):
-                should_emit = True
-
-        if not should_emit:
+        if normalized == self.last_normalized:
             return {
                 "new_text": None,
-                "reason": reason,
-                "pending_text": pending_text,
+                "reason": "EXACT_REPEAT",
+                "pending_text": "",
             }
 
-        emitted_text = pending_text
-        self.pending_words = []
-        self.unchanged_windows = 0
+        self.last_normalized = normalized
+
+        if looks_like_basmala(normalized):
+            normalized = normalize_arabic(
+                "بسم الله الرحمن الرحيم"
+            )
 
         return {
-            "new_text": emitted_text,
-            "reason": reason,
+            "new_text": normalized,
+            "reason": "DIRECT_TO_ORIGINAL_MATCHER",
             "pending_text": "",
         }
 
 
-fastconformer_text_bridge = RollingFastConformerTextBridge()
+fastconformer_text_bridge = DirectFastConformerTextBridge()
 
 
 # =========================================================
@@ -2105,18 +2025,76 @@ model_lock = threading.Lock()
 
 
 
+_fastconformer_warm_lock = threading.Lock()
+_fastconformer_inference_warmed = False
+
+
+def ensure_fastconformer_warmed():
+    """
+    Load the ONNX model and run one tiny real inference before Unity starts
+    the broadcast. This prevents the first Quran result from waiting for the
+    model's one-time initialization.
+    """
+    global _fastconformer_inference_warmed
+
+    quran_asr.load()
+
+    if _fastconformer_inference_warmed:
+        return
+
+    with _fastconformer_warm_lock:
+        if _fastconformer_inference_warmed:
+            return
+
+        warm_path = AUDIO_DIR / "_fastconformer_warmup.wav"
+        sample_rate = 16000
+        frame_count = sample_rate
+
+        with wave.open(str(warm_path), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+
+            # Low-amplitude deterministic signal, used only to initialize
+            # the ONNX execution path. Its transcription is discarded.
+            frames = bytearray()
+            for index in range(frame_count):
+                value = 500 if (index // 80) % 2 == 0 else -500
+                frames.extend(int(value).to_bytes(
+                    2,
+                    byteorder="little",
+                    signed=True
+                ))
+
+            wav_file.writeframes(bytes(frames))
+
+        try:
+            quran_asr.transcribe_file(warm_path)
+        finally:
+            warm_path.unlink(missing_ok=True)
+
+        _fastconformer_inference_warmed = True
+
+
 @app.get("/quran-asr-status")
 def quran_asr_status():
-    """Load FastConformer after the web server is already healthy."""
+    """Load and fully warm FastConformer before the prayer broadcast."""
     try:
-        quran_asr.load()
+        started = time.perf_counter()
+        ensure_fastconformer_warmed()
+
         return {
             "success": True,
-            "message": "FastConformer Quran ASR loaded successfully",
+            "message": "FastConformer loaded and inference warmed",
+            "server_version": "FC_DIRECT_OLD_LOGIC_V5",
+            "warmup_seconds": round(
+                time.perf_counter() - started,
+                3
+            ),
             **quran_asr.status(),
         }
     except Exception as error:
-        print("FastConformer load error:", error)
+        print("FastConformer load/warmup error:", error)
         return JSONResponse(
             status_code=500,
             content={
@@ -2131,7 +2109,7 @@ def home():
     return {
         "success": True,
         "message": "Quran server is running",
-        "server_version": "FC_ORIGINAL_LOGIC_V4",
+        "server_version": "FC_DIRECT_OLD_LOGIC_V5",
         "live_endpoint": "/quran-fastconformer-window",
         "device": DEVICE,
         "audio_model": "Muno459/fastconformer-quran",
@@ -2243,6 +2221,8 @@ async def quran_fastconformer_window(
 
         temp_audio_path.write_bytes(audio_bytes)
 
+        ensure_fastconformer_warmed()
+
         with model_lock:
             asr_result = quran_asr.transcribe_file(
                 temp_audio_path
@@ -2266,7 +2246,7 @@ async def quran_fastconformer_window(
                     "surah": tracker.last_surah,
                     "ayah": tracker.last_ayah,
                     "text": None,
-                    "decision": "WAITING_FOR_NEW_STABLE_TEXT",
+                    "decision": "NO_NEW_FASTCONFORMER_TEXT",
                     "safety": "DO_NOT_DISPLAY",
                     "transcription": transcription,
                 }]
