@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 from rapidfuzz import fuzz
 from transformers import WhisperProcessor, WhisperForConditionalGeneration
-
+from quran_asr_onnx import quran_asr
 
 # =========================================================
 # Paths and settings
@@ -1987,7 +1987,30 @@ def home():
         "ayahs_loaded": len(quran_df)
     }
 
+@app.get("/quran-asr-status")
+def quran_asr_status():
+    try:
+        # أول طلب يحمل مودل FastConformer،
+        # والطلبات التالية تستخدم النسخة المحملة.
+        quran_asr.load()
 
+        return {
+            "success": True,
+            "message": "FastConformer Quran ASR loaded successfully",
+            **quran_asr.status()
+        }
+
+    except Exception as error:
+        print("FastConformer load error:", error)
+
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "error": str(error)
+            }
+        )
+        
 @app.post("/reset-session")
 def reset_session():
     tracker.reset()
