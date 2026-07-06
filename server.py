@@ -1,166 +1,95 @@
-# Add this import near the top of the server file:
-import uuid
+runtime error
+Exit code: 1. Reason: Traceback (most recent call last):
+  File "/usr/local/bin/uvicorn", line 6, in <module>
+    sys.exit(main())
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1569, in __call__
+    return self.main(*args, **kwargs)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1490, in main
+    rv = self.invoke(ctx)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1353, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 907, in invoke
+    return callback(*args, **kwargs)
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/main.py", line 440, in main
+    run(
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/main.py", line 609, in run
+    config.load_app()
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/config.py", line 427, in load_app
+    return import_from_string(self.app)
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/importer.py", line 19, in import_from_string
+    module = importlib.import_module(module_str)
+  File "/usr/local/lib/python3.10/importlib/__init__.py", line 126, in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+  File "<frozen importlib._bootstrap>", line 1050, in _gcd_import
+  File "<frozen importlib._bootstrap>", line 1027, in _find_and_load
+  File "<frozen importlib._bootstrap>", line 1006, in _find_and_load_unlocked
+  File "<frozen importlib._bootstrap>", line 688, in _load_unlocked
+  File "<frozen importlib._bootstrap_external>", line 883, in exec_module
+  File "<frozen importlib._bootstrap>", line 241, in _call_with_frames_removed
+  File "/app/server.py", line 75, in <module>
+    @app.post("/upload-audio")
+NameError: name 'app' is not defined
+Container logs:
 
+===== Application Startup at 2026-07-06 17:23:01 =====
 
-# Replace transcribe_quran_audio with this version.
-# It checks silence using the original level, then applies bounded gain so
-# quiet recitation is not sent to Whisper at an extremely low amplitude.
-def transcribe_quran_audio(audio_path):
-    audio, _ = librosa.load(
-        audio_path,
-        sr=16000,
-        mono=True
-    )
-
-    if len(audio) == 0:
-        raise ValueError("Audio file is empty.")
-
-    original_rms = float(
-        np.sqrt(np.mean(np.square(audio)))
-    )
-
-    if original_rms < SILENCE_RMS_THRESHOLD:
-        return "", original_rms
-
-    # Bounded normalization for quiet live microphone/playback audio.
-    # Do not use unlimited peak normalization because it can amplify noise.
-    target_rms = 0.05
-    max_gain = 8.0
-    gain = min(
-        max_gain,
-        target_rms / max(original_rms, 1e-8)
-    )
-
-    audio = np.clip(
-        audio * gain,
-        -0.98,
-        0.98
-    )
-
-    inputs = processor(
-        audio,
-        sampling_rate=16000,
-        return_tensors="pt",
-        return_attention_mask=True
-    )
-
-    input_features = inputs.input_features.to(DEVICE)
-    attention_mask = inputs.attention_mask.to(DEVICE)
-
-    with torch.inference_mode():
-        predicted_ids = model.generate(
-            input_features,
-            attention_mask=attention_mask,
-            language="ar",
-            task="transcribe",
-            max_new_tokens=MAX_NEW_TOKENS,
-            num_beams=1,
-            do_sample=False,
-            repetition_penalty=1.15,
-            no_repeat_ngram_size=3
-        )
-
-    transcription = processor.batch_decode(
-        predicted_ids,
-        skip_special_tokens=True
-    )[0].strip()
-
-    return transcription, original_rms
-
-
-# Replace the /upload-audio endpoint with this version.
-# The important change is a UNIQUE temporary WAV path per request.
-# The old shared latest_imam_chunk.wav can be overwritten by another live
-# request before the queued request reaches model_lock.
-@app.post("/upload-audio")
-async def upload_audio(audio: UploadFile = File(...)):
-    request_start = time.perf_counter()
-    temp_audio_path = (
-        AUDIO_DIR /
-        f"imam_chunk_{uuid.uuid4().hex}.wav"
-    )
-
-    try:
-        audio_bytes = await audio.read()
-
-        if not audio_bytes:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Received audio file is empty"
-                }
-            )
-
-        with open(temp_audio_path, "wb") as audio_file:
-            audio_file.write(audio_bytes)
-
-        with model_lock:
-            inference_start = time.perf_counter()
-
-            transcription, rms = transcribe_quran_audio(
-                temp_audio_path
-            )
-
-            inference_seconds = (
-                time.perf_counter() - inference_start
-            )
-
-            if not transcription:
-                messages = [{
-                    "mode": "QURAN",
-                    "surah": tracker.last_surah,
-                    "ayah": tracker.last_ayah,
-                    "text": tracker.last_display_text,
-                    "decision": "SILENCE_OR_LOW_AUDIO",
-                    "safety": "DO_NOT_DISPLAY"
-                }]
-            else:
-                messages = process_chunk_text(
-                    transcription
-                )
-
-            result = messages[-1] if messages else None
-
-        total_seconds = (
-            time.perf_counter() - request_start
-        )
-
-        return {
-            "success": True,
-            "filename": audio.filename,
-            "size_bytes": len(audio_bytes),
-            "audio_rms": round(rms, 6),
-            "transcription": transcription,
-            "inference_seconds": round(
-                inference_seconds,
-                2
-            ),
-            "total_seconds": round(
-                total_seconds,
-                2
-            ),
-            "result": result,
-            "messages": messages
-        }
-
-    except Exception as error:
-        print(f"Audio processing error: {error}")
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
-            }
-        )
-
-    finally:
-        try:
-            if temp_audio_path.exists():
-                temp_audio_path.unlink()
-        except Exception as cleanup_error:
-            print(
-                "Temporary audio cleanup error:",
-                cleanup_error
-            )
+Traceback (most recent call last):
+  File "/usr/local/bin/uvicorn", line 6, in <module>
+    sys.exit(main())
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1569, in __call__
+    return self.main(*args, **kwargs)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1490, in main
+    rv = self.invoke(ctx)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1353, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 907, in invoke
+    return callback(*args, **kwargs)
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/main.py", line 440, in main
+    run(
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/main.py", line 609, in run
+    config.load_app()
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/config.py", line 427, in load_app
+    return import_from_string(self.app)
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/importer.py", line 19, in import_from_string
+    module = importlib.import_module(module_str)
+  File "/usr/local/lib/python3.10/importlib/__init__.py", line 126, in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+  File "<frozen importlib._bootstrap>", line 1050, in _gcd_import
+  File "<frozen importlib._bootstrap>", line 1027, in _find_and_load
+  File "<frozen importlib._bootstrap>", line 1006, in _find_and_load_unlocked
+  File "<frozen importlib._bootstrap>", line 688, in _load_unlocked
+  File "<frozen importlib._bootstrap_external>", line 883, in exec_module
+  File "<frozen importlib._bootstrap>", line 241, in _call_with_frames_removed
+  File "/app/server.py", line 75, in <module>
+    @app.post("/upload-audio")
+NameError: name 'app' is not defined
+Traceback (most recent call last):
+  File "/usr/local/bin/uvicorn", line 6, in <module>
+    sys.exit(main())
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1569, in __call__
+    return self.main(*args, **kwargs)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1490, in main
+    rv = self.invoke(ctx)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 1353, in invoke
+    return ctx.invoke(self.callback, **ctx.params)
+  File "/usr/local/lib/python3.10/site-packages/click/core.py", line 907, in invoke
+    return callback(*args, **kwargs)
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/main.py", line 440, in main
+    run(
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/main.py", line 609, in run
+    config.load_app()
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/config.py", line 427, in load_app
+    return import_from_string(self.app)
+  File "/usr/local/lib/python3.10/site-packages/uvicorn/importer.py", line 19, in import_from_string
+    module = importlib.import_module(module_str)
+  File "/usr/local/lib/python3.10/importlib/__init__.py", line 126, in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+  File "<frozen importlib._bootstrap>", line 1050, in _gcd_import
+  File "<frozen importlib._bootstrap>", line 1027, in _find_and_load
+  File "<frozen importlib._bootstrap>", line 1006, in _find_and_load_unlocked
+  File "<frozen importlib._bootstrap>", line 688, in _load_unlocked
+  File "<frozen importlib._bootstrap_external>", line 883, in exec_module
+  File "<frozen importlib._bootstrap>", line 241, in _call_with_frames_removed
+  File "/app/server.py", line 75, in <module>
+    @app.post("/upload-audio")
+NameError: name 'app' is not defined
