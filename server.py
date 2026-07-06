@@ -2,7 +2,7 @@
 # VERIFIED SERVER BUILD
 # FastConformer -> original process_chunk_text / SequentialTracker
 # Required live route: POST /quran-fastconformer-window
-# Build: FC_LOCKED_OLD_LOGIC_V7
+# Build: FC_CONTEXT_ACCUMULATION_V8
 # =========================================================
 
 from pathlib import Path
@@ -12,6 +12,7 @@ import threading
 import wave
 import time
 from difflib import SequenceMatcher
+from collections import defaultdict
 
 import librosa
 import numpy as np
@@ -55,8 +56,16 @@ FATIHA_LAST_AYAH = 7
 # A normal (non-opening-letter) surah start can be accepted immediately only
 # when the transcript is very strong. Otherwise the same surah must be seen
 # again in a later audio window.
-NEW_SURAH_STRONG_SCORE = 96
-NEW_SURAH_CONFIRM_SCORE = 90
+NEW_SURAH_STRONG_SCORE = 97
+NEW_SURAH_CONFIRM_SCORE = 88
+
+# V8 accumulates evidence from several overlapping FastConformer windows.
+# A noisy single window cannot lock a surah, while two different ayahs that
+# support the same surah can confirm it quickly.
+DISCOVERY_MAX_WINDOWS = 6
+DISCOVERY_MIN_SCORE = 82
+DISCOVERY_MIN_MARGIN = 7.0
+DISCOVERY_CONFIRM_POINTS = 34.0
 
 
 # =========================================================
@@ -682,6 +691,224 @@ class SequentialTracker:
         self.new_surah_candidate = None
         self.new_surah_candidate_count = 0
 
+        # Post-Fatiha context accumulated across overlapping ASR windows.
+        # Each entry represents one window and keeps only the best candidate
+        # for each surah, so one noisy window cannot vote repeatedly.
+        self.discovery_window_id = 0
+        self.discovery_history = []
+        self.discovery_last_summary = {}
+
+    def clear_new_surah_discovery(self):
+        self.new_surah_candidate = None
+        self.new_surah_candidate_count = 0
+        self.discovery_window_id = 0
+        self.discovery_history = []
+        self.discovery_last_summary = {}
+
+    def get_discovery_summary(self):
+        return self.discovery_last_summary
+
+    def consider_new_surah_evidence(
+        self,
+        locator_result,
+        chunk_text,
+        unique_exact_short=False
+    ):
+        """
+        Return a confirmed candidate only after strong immediate evidence or
+        accumulated evidence from multiple windows. The accumulated path
+        requires different ayahs from the same surah, preventing a repeated
+        noisy fragment from locking the tracker.
+        """
+        if self.phase != WAITING_FOR_NEXT_SURAH:
+            return None
+
+        candidates = list(
+            (locator_result or {}).get("top_candidates") or []
+        )
+        if not candidates:
+            return None
+
+        words = normalize_arabic(chunk_text).split()
+        best = candidates[0]
+
+        if int(best["surah"]) == self.last_surah:
+            candidates = [
+                candidate for candidate in candidates
+                if int(candidate["surah"]) != self.last_surah
+            ]
+            if not candidates:
+                return None
+            best = candidates[0]
+
+        if unique_exact_short:
+            confirmed = dict(best)
+            confirmed["_discovery_start_ayah"] = int(best["ayah"])
+            confirmed["_discovery_windows"] = 1
+            confirmed["_discovery_distinct_ayahs"] = 1
+            self.clear_new_surah_discovery()
+            return confirmed
+
+        best_score = float(best.get("score", 0))
+        best_overlap = int(best.get("overlap_count", 0))
+
+        different_surah_scores = [
+            float(candidate.get("score", 0))
+            for candidate in candidates[1:]
+            if int(candidate["surah"]) != int(best["surah"])
+        ]
+        runner_score = max(different_surah_scores) if different_surah_scores else 0.0
+        immediate_margin = best_score - runner_score
+
+        strong_immediate = (
+            best_score >= NEW_SURAH_STRONG_SCORE
+            and len(words) >= 4
+            and best_overlap >= 3
+            and immediate_margin >= 6.0
+        )
+
+        if strong_immediate:
+            prior_ayahs = []
+            prior_windows = 0
+            for window in self.discovery_history:
+                prior = window["candidates"].get(int(best["surah"]))
+                if prior is not None:
+                    prior_ayahs.append(int(prior["ayah"]))
+                    prior_windows += 1
+
+            confirmed = dict(best)
+            confirmed["_discovery_start_ayah"] = min(
+                prior_ayahs + [int(best["ayah"])]
+            )
+            confirmed["_discovery_windows"] = prior_windows + 1
+            confirmed["_discovery_distinct_ayahs"] = len(
+                set(prior_ayahs + [int(best["ayah"])])
+            )
+            self.clear_new_surah_discovery()
+            return confirmed
+
+        # Two-word fragments such as "تنزيل الكتاب" are useful as weak
+        # history but can never confirm a surah by themselves.
+        if len(words) < 2:
+            return None
+
+        best_per_surah = {}
+        for candidate in candidates:
+            surah = int(candidate["surah"])
+            if surah == self.last_surah:
+                continue
+
+            score = float(candidate.get("score", 0))
+            overlap = int(candidate.get("overlap_count", 0))
+            required_score = (
+                90 if len(words) == 2 else DISCOVERY_MIN_SCORE
+            )
+            if score < required_score or overlap < 2:
+                continue
+
+            previous = best_per_surah.get(surah)
+            if previous is None or (score, overlap) > (
+                float(previous.get("score", 0)),
+                int(previous.get("overlap_count", 0)),
+            ):
+                best_per_surah[surah] = dict(candidate)
+
+        if not best_per_surah:
+            return None
+
+        self.discovery_window_id += 1
+        self.discovery_history.append({
+            "window_id": self.discovery_window_id,
+            "text": normalize_arabic(chunk_text),
+            "candidates": best_per_surah,
+        })
+        self.discovery_history = self.discovery_history[-DISCOVERY_MAX_WINDOWS:]
+
+        aggregate = defaultdict(lambda: {
+            "points": 0.0,
+            "windows": set(),
+            "ayahs": set(),
+            "best_candidate": None,
+            "latest_candidate": None,
+        })
+
+        current_window_candidates = best_per_surah
+        for window in self.discovery_history:
+            for surah, candidate in window["candidates"].items():
+                score = float(candidate.get("score", 0))
+                overlap = int(candidate.get("overlap_count", 0))
+                points = max(0.0, score - 80.0) * 1.2 + overlap * 3.0
+
+                if (
+                    self.pending_candidate_surahs
+                    and surah in self.pending_candidate_surahs
+                ):
+                    points += 3.0
+
+                item = aggregate[surah]
+                item["points"] += points
+                item["windows"].add(window["window_id"])
+                item["ayahs"].add(int(candidate["ayah"]))
+                item["latest_candidate"] = candidate
+
+                previous_best = item["best_candidate"]
+                if previous_best is None or (
+                    score, overlap
+                ) > (
+                    float(previous_best.get("score", 0)),
+                    int(previous_best.get("overlap_count", 0)),
+                ):
+                    item["best_candidate"] = candidate
+
+        ranked = sorted(
+            aggregate.items(),
+            key=lambda pair: (
+                pair[1]["points"],
+                len(pair[1]["ayahs"]),
+                len(pair[1]["windows"]),
+            ),
+            reverse=True,
+        )
+
+        self.discovery_last_summary = {
+            str(surah): {
+                "points": round(data["points"], 2),
+                "windows": len(data["windows"]),
+                "ayahs": sorted(data["ayahs"]),
+            }
+            for surah, data in ranked[:5]
+        }
+
+        if not ranked:
+            return None
+
+        winner_surah, winner = ranked[0]
+        runner_points = ranked[1][1]["points"] if len(ranked) > 1 else 0.0
+        winner_margin = winner["points"] - runner_points
+
+        confirmed = (
+            len(words) >= 3
+            and len(winner["windows"]) >= 2
+            and len(winner["ayahs"]) >= 2
+            and winner["points"] >= DISCOVERY_CONFIRM_POINTS
+            and winner_margin >= DISCOVERY_MIN_MARGIN
+        )
+
+        if not confirmed:
+            return None
+
+        chosen = current_window_candidates.get(winner_surah)
+        if chosen is None:
+            chosen = winner["latest_candidate"] or winner["best_candidate"]
+
+        result = dict(chosen)
+        result["_discovery_start_ayah"] = min(winner["ayahs"])
+        result["_discovery_windows"] = len(winner["windows"])
+        result["_discovery_distinct_ayahs"] = len(winner["ayahs"])
+        result["_discovery_points"] = round(winner["points"], 2)
+        self.clear_new_surah_discovery()
+        return result
+
     def current_allowed_surahs(self):
         if self.phase == FATIHA_LOCKED:
             return [FATIHA_SURAH]
@@ -700,8 +927,7 @@ class SequentialTracker:
         self.pending_opening = opening
         self.pending_candidate_surahs = list(candidate_surahs)
         self.pending_opening_display = display_text
-        self.new_surah_candidate = None
-        self.new_surah_candidate_count = 0
+        self.clear_new_surah_discovery()
 
     def clear_pending_opening(self):
         self.pending_opening = None
@@ -716,8 +942,7 @@ class SequentialTracker:
         self.last_display_text = display_text
         self.last_word_end_index = None
         self.clear_pending_opening()
-        self.new_surah_candidate = None
-        self.new_surah_candidate_count = 0
+        self.clear_new_surah_discovery()
 
     def _update_phase_after_accept(self):
         if (
@@ -727,8 +952,7 @@ class SequentialTracker:
         ):
             self.phase = WAITING_FOR_NEXT_SURAH
             self.locked_surah = None
-            self.new_surah_candidate = None
-            self.new_surah_candidate_count = 0
+            self.clear_new_surah_discovery()
             return
 
         if (
@@ -739,8 +963,7 @@ class SequentialTracker:
             # confirmed new surah to start after the current one finishes.
             self.phase = WAITING_FOR_NEXT_SURAH
             self.locked_surah = None
-            self.new_surah_candidate = None
-            self.new_surah_candidate_count = 0
+            self.clear_new_surah_discovery()
 
     def consider_new_surah_candidate(
         self,
@@ -748,54 +971,16 @@ class SequentialTracker:
         chunk_text,
         unique_exact_short=False
     ):
-        """
-        Confirm a new surah without letting a two-word noisy fragment break
-        the current lock. Known Quran opening letters use their own path.
-        """
-        if self.phase != WAITING_FOR_NEXT_SURAH:
-            return False
-
-        current_surah = int(best_match["surah"])
-
-        if current_surah == self.last_surah:
-            return False
-
-        if (
-            self.pending_candidate_surahs
-            and current_surah in self.pending_candidate_surahs
-        ):
-            return best_match["score"] >= 85
-
-        words = normalize_arabic(chunk_text).split()
-        overlap_count = int(best_match.get("overlap_count", 0))
-        score = float(best_match.get("score", 0))
-
-        if unique_exact_short:
-            return True
-
-        strong_immediate = (
-            score >= NEW_SURAH_STRONG_SCORE
-            and len(words) >= 3
-            and overlap_count >= 3
-        )
-
-        if strong_immediate:
-            self.new_surah_candidate = None
-            self.new_surah_candidate_count = 0
-            return True
-
-        if self.new_surah_candidate == current_surah:
-            self.new_surah_candidate_count += 1
-        else:
-            self.new_surah_candidate = current_surah
-            self.new_surah_candidate_count = 1
-
-        return (
-            self.new_surah_candidate_count >= 2
-            and score >= NEW_SURAH_CONFIRM_SCORE
-            and len(words) >= 3
-            and overlap_count >= 2
-        )
+        locator_result = {
+            "top_candidates": [best_match],
+            "best_match": best_match,
+            "status": "MATCH_FOUND",
+        }
+        return self.consider_new_surah_evidence(
+            locator_result,
+            chunk_text,
+            unique_exact_short=unique_exact_short,
+        ) is not None
 
     def get_last_ayah_in_surah(self, surah):
         rows = quran_df[quran_df["sora"] == surah]
@@ -859,6 +1044,7 @@ class SequentialTracker:
             self.pending_candidate_surahs
             and current_surah in self.pending_candidate_surahs
             and current_score >= 85
+            and best_match.get("_new_surah_confirmed")
         ):
             pending_opening = self.pending_opening
             self.lock_new_surah(
@@ -1177,6 +1363,20 @@ def contextual_safety_gate(
         return {
             "decision": "SAFE_TO_DISPLAY",
             "reason": "High confidence match",
+            "best_score": score
+        }
+
+    # V8 may confirm a new surah from several different audio windows.
+    # The final current window can be imperfect, so accumulated confirmation
+    # is allowed at the discovery floor instead of requiring one 90+ result.
+    if (
+        selected_match.get("_new_surah_confirmed")
+        and score >= DISCOVERY_MIN_SCORE
+        and overlap_count >= 2
+    ):
+        return {
+            "decision": "SAFE_TO_DISPLAY",
+            "reason": "New surah confirmed by accumulated window context",
             "best_score": score
         }
 
@@ -1774,6 +1974,32 @@ def get_fatiha_bootstrap_messages(to_ayah, transcription):
     return messages
 
 
+def get_new_surah_discovery_messages(
+    surah,
+    from_ayah,
+    to_ayah,
+    transcription
+):
+    """Return the ordered ayahs supported by accumulated discovery."""
+    rows = quran_df[
+        (quran_df["sora"] == int(surah))
+        & (quran_df["aya_no"] >= int(from_ayah))
+        & (quran_df["aya_no"] <= int(to_ayah))
+    ].sort_values("aya_no")
+
+    return [{
+        "mode": "QURAN",
+        "surah": int(row["sora"]),
+        "surah_name": row["sora_name_ar"],
+        "ayah": int(row["aya_no"]),
+        "text": row["aya_text_tashkil"],
+        "decision": "NEW_SURAH_CONTEXT_CATCH_UP",
+        "safety": "SAFE_TO_DISPLAY",
+        "score": 100.0,
+        "transcription": transcription,
+    } for _, row in rows.iterrows()]
+
+
 # =========================================================
 # Process one live chunk using the existing matching pipeline
 # =========================================================
@@ -1795,8 +2021,7 @@ def process_chunk_text(chunk_text):
             # hypothesis heard before it (for example a hallucinated "حم"
             # from "آمين") is stale and must not constrain the next surah.
             tracker.clear_pending_opening()
-            tracker.new_surah_candidate = None
-            tracker.new_surah_candidate_count = 0
+            tracker.clear_new_surah_discovery()
 
         return [{
             "mode": "QURAN",
@@ -1967,15 +2192,26 @@ def process_chunk_text(chunk_text):
     # 5. Database matching
     locator_result = locate_verse_from_db(
         chunk_text,
-        min_score=85,
+        min_score=82 if tracker.phase == WAITING_FOR_NEXT_SURAH else 85,
         allowed_surahs=tracker.current_allowed_surahs()
     )
 
-    selected = select_current_ayah(
-        locator_result,
-        min_score=90,
-        locked_surah_min_score=80
-    )
+    selected = None
+    if tracker.phase == WAITING_FOR_NEXT_SURAH:
+        selected = tracker.consider_new_surah_evidence(
+            locator_result,
+            chunk_text,
+            unique_exact_short=False,
+        )
+        if selected is not None:
+            selected = dict(selected)
+            selected["_new_surah_confirmed"] = True
+    else:
+        selected = select_current_ayah(
+            locator_result,
+            min_score=90,
+            locked_surah_min_score=80
+        )
 
     if selected is None:
         return [{
@@ -1983,8 +2219,14 @@ def process_chunk_text(chunk_text):
             "surah": tracker.last_surah,
             "ayah": tracker.last_ayah,
             "text": tracker.last_display_text,
-            "decision": "NO_CANDIDATES_KEEP_LAST",
-            "safety": "DO_NOT_DISPLAY"
+            "decision": (
+                "WAITING_NEW_SURAH_CONTEXT"
+                if tracker.phase == WAITING_FOR_NEXT_SURAH
+                else "NO_CANDIDATES_KEEP_LAST"
+            ),
+            "safety": "DO_NOT_DISPLAY",
+            "discovery": tracker.get_discovery_summary(),
+            "transcription": chunk_text,
         }]
 
     pending_opening_before = tracker.pending_opening
@@ -1994,32 +2236,6 @@ def process_chunk_text(chunk_text):
         selected,
         chunk_text
     )
-
-    if (
-        tracker.phase == WAITING_FOR_NEXT_SURAH
-        and selected["surah"] != tracker.last_surah
-        and not tracker.pending_candidate_surahs
-    ):
-        if not tracker.consider_new_surah_candidate(
-            selected,
-            chunk_text,
-            unique_exact_short=False
-        ):
-            return [{
-                "mode": "QURAN",
-                "surah": tracker.last_surah,
-                "ayah": tracker.last_ayah,
-                "text": None,
-                "decision": "WAITING_NEW_SURAH_CONFIRMATION",
-                "safety": "DO_NOT_DISPLAY",
-                "candidate_surah": selected["surah"],
-                "candidate_ayah": selected["ayah"],
-                "candidate_score": selected["score"],
-                "transcription": chunk_text
-            }]
-
-        selected = dict(selected)
-        selected["_new_surah_confirmed"] = True
 
     # 6. Safety gate and display phrase
     safety_result = contextual_safety_gate(
@@ -2176,6 +2392,36 @@ def process_chunk_text(chunk_text):
             )
             return bootstrap_messages
 
+    if tracker_result["tracker_decision"] in (
+        "ACCEPT_NEW_SURAH_CONFIRMED",
+        "ACCEPT_PENDING_OPENING_SURAH",
+    ):
+        discovery_start = int(
+            selected.get("_discovery_start_ayah", selected["ayah"])
+        )
+        if pending_opening_before:
+            discovery_start = max(2, discovery_start)
+
+        if selected["ayah"] > discovery_start:
+            discovery_messages = get_new_surah_discovery_messages(
+                selected["surah"],
+                discovery_start,
+                selected["ayah"],
+                chunk_text,
+            )
+            if discovery_messages:
+                messages = discovery_messages
+                if tracker_result["tracker_decision"] == "ACCEPT_PENDING_OPENING_SURAH":
+                    messages = prepend_confirmed_opening_if_needed(
+                        messages,
+                        pending_opening_before,
+                        pending_opening_display_before,
+                        selected["surah"],
+                        chunk_text,
+                    )
+                tracker.last_display_text = messages[-1]["text"]
+                return messages
+
     # 7. Catch-up:
     # When a safe result jumps forward within the same surah, return every
     # missing ayah in order, including the newly detected ayah.
@@ -2317,7 +2563,7 @@ fastconformer_text_bridge = DirectFastConformerTextBridge()
 
 app = FastAPI(
     title="Quran Recognition Server",
-    version="2.1.0"
+    version="2.2.0"
 )
 
 model_lock = threading.Lock()
@@ -2385,7 +2631,7 @@ def quran_asr_status():
         return {
             "success": True,
             "message": "FastConformer loaded and inference warmed",
-            "server_version": "FC_LOCKED_OLD_LOGIC_V7",
+            "server_version": "FC_CONTEXT_ACCUMULATION_V8",
             "warmup_seconds": round(
                 time.perf_counter() - started,
                 3
@@ -2408,7 +2654,7 @@ def home():
     return {
         "success": True,
         "message": "Quran server is running",
-        "server_version": "FC_LOCKED_OLD_LOGIC_V7",
+        "server_version": "FC_CONTEXT_ACCUMULATION_V8",
         "live_endpoint": "/quran-fastconformer-window",
         "device": DEVICE,
         "audio_model": "Muno459/fastconformer-quran",
@@ -2587,6 +2833,7 @@ async def quran_fastconformer_window(
                 "pending_opening": tracker.pending_opening,
                 "pending_opening_display": tracker.pending_opening_display,
                 "pending_candidate_surahs": tracker.pending_candidate_surahs,
+                "discovery": tracker.get_discovery_summary(),
             },
         }
 
