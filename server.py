@@ -2011,92 +2011,6 @@ def quran_asr_status():
             }
         )
 
-        @app.post("/quran-asr-transcribe")
-async def quran_asr_transcribe(
-    audio: UploadFile = File(...)
-):
-    request_start = time.perf_counter()
-
-    temp_audio_path = (
-        AUDIO_DIR
-        / f"fastconformer_test_{time.time_ns()}.wav"
-    )
-
-    try:
-        audio_bytes = await audio.read()
-
-        if not audio_bytes:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Received audio file is empty"
-                }
-            )
-
-        with open(temp_audio_path, "wb") as audio_file:
-            audio_file.write(audio_bytes)
-
-        result = quran_asr.transcribe_file(
-            temp_audio_path
-        )
-
-        total_seconds = (
-            time.perf_counter() - request_start
-        )
-
-        response = {
-            "success": True,
-            "filename": audio.filename,
-            "size_bytes": len(audio_bytes),
-            "transcription": result["text"],
-            "audio_rms": round(result["rms"], 6),
-            "audio_seconds": round(
-                result["audio_seconds"],
-                2
-            ),
-            "inference_seconds": round(
-                result["inference_seconds"],
-                3
-            ),
-            "total_seconds": round(
-                total_seconds,
-                3
-            ),
-            "silence": result["silence"]
-        }
-
-        print("\n" + "=" * 60)
-        print("FastConformer test")
-        print("Filename:", audio.filename)
-        print("Transcription:", result["text"])
-        print(
-            "Inference:",
-            round(result["inference_seconds"], 3),
-            "seconds"
-        )
-        print("=" * 60 + "\n")
-
-        return response
-
-    except Exception as error:
-        print("FastConformer transcription error:", error)
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
-            }
-        )
-
-    finally:
-        try:
-            temp_audio_path.unlink(
-                missing_ok=True
-            )
-        except Exception:
-            pass
         
 @app.post("/reset-session")
 def reset_session():
@@ -2262,3 +2176,92 @@ async def upload_audio(audio: UploadFile = File(...)):
                 "error": str(error)
             }
         )
+@app.post("/quran-asr-transcribe")
+async def quran_asr_transcribe(
+    audio: UploadFile = File(...)
+):
+    request_start = time.perf_counter()
+
+    temp_audio_path = (
+        AUDIO_DIR
+        / f"fastconformer_test_{time.time_ns()}.wav"
+    )
+
+    try:
+        audio_bytes = await audio.read()
+
+        if not audio_bytes:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": "Received audio file is empty"
+                }
+            )
+
+        with open(temp_audio_path, "wb") as audio_file:
+            audio_file.write(audio_bytes)
+
+        result = quran_asr.transcribe_file(
+            temp_audio_path
+        )
+
+        total_seconds = (
+            time.perf_counter() - request_start
+        )
+
+        response = {
+            "success": True,
+            "filename": audio.filename,
+            "size_bytes": len(audio_bytes),
+            "transcription": result["text"],
+            "audio_rms": round(result["rms"], 6),
+            "audio_seconds": round(
+                result["audio_seconds"],
+                2
+            ),
+            "inference_seconds": round(
+                result["inference_seconds"],
+                3
+            ),
+            "total_seconds": round(
+                total_seconds,
+                3
+            ),
+            "silence": result["silence"]
+        }
+
+        print("\n" + "=" * 60)
+        print("FastConformer test")
+        print("Filename:", audio.filename)
+        print("Transcription:", result["text"])
+        print(
+            "Inference:",
+            round(result["inference_seconds"], 3),
+            "seconds"
+        )
+        print("=" * 60 + "\n")
+
+        return response
+
+    except Exception as error:
+        print(
+            "FastConformer transcription error:",
+            error
+        )
+
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "error": str(error)
+            }
+        )
+
+    finally:
+        try:
+            temp_audio_path.unlink(
+                missing_ok=True
+            )
+        except Exception:
+            pass
