@@ -40,20 +40,41 @@ MAX_NEW_TOKENS = 35
 MAX_WORD_CATCH_UP_GAP = 8
 
 # Build marker returned in every response so Unity logs prove which server is live.
-SERVER_BUILD = "safe-order-v3-verified"
+SERVER_BUILD = "live-sync-v4.1-20260707"
 
 
 # =========================================================
-# Load model once
+# Lazy-load the audio model
 # =========================================================
 
-print(f"Loading Quran Whisper model on: {DEVICE}")
+# Unity uses /match-text for live synchronization. Loading Whisper during
+# server startup wastes memory and can slow or restart a small HF Space even
+# though text matching does not use the model. The audio endpoint still works;
+# it loads the model only on its first /upload-audio request.
+processor = None
+model = None
+model_load_lock = threading.Lock()
 
-processor = WhisperProcessor.from_pretrained(MODEL_ID)
-model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID).to(DEVICE)
-model.eval()
 
-print("Quran Whisper model loaded successfully.")
+def ensure_quran_audio_model_loaded():
+    global processor, model
+
+    if processor is not None and model is not None:
+        return
+
+    with model_load_lock:
+        if processor is not None and model is not None:
+            return
+
+        print(f"Loading Quran Whisper model lazily on: {DEVICE}")
+
+        processor = WhisperProcessor.from_pretrained(MODEL_ID)
+        model = WhisperForConditionalGeneration.from_pretrained(
+            MODEL_ID
+        ).to(DEVICE)
+        model.eval()
+
+        print("Quran Whisper model loaded successfully.")
 
 
 # =========================================================
@@ -707,6 +728,50 @@ def get_missing_ayahs_for_display(
         })
 
     return messages
+
+
+def combine_catch_up_messages(
+    messages,
+    transcription,
+    score,
+    decision="CATCH_UP_COMBINED_DISPLAY"
+):
+    """
+    Combines ordered missing/current ayahs into one display message.
+    This preserves Quran order without making Unity show several old screens
+    one after another and fall behind the imam.
+    """
+    safe_messages = [
+        message
+        for message in messages
+        if message and message.get("text")
+    ]
+
+    if not safe_messages:
+        return []
+
+    last_message = safe_messages[-1]
+
+    combined_text = "\n".join(
+        str(message["text"]).strip()
+        for message in safe_messages
+        if str(message["text"]).strip()
+    )
+
+    if not combined_text:
+        return []
+
+    return [{
+        "mode": "QURAN",
+        "surah": last_message.get("surah"),
+        "surah_name": last_message.get("surah_name"),
+        "ayah": last_message.get("ayah"),
+        "text": combined_text,
+        "decision": decision,
+        "safety": "SAFE_TO_DISPLAY",
+        "score": score,
+        "transcription": transcription
+    }]
 
 
 # =========================================================
@@ -1537,6 +1602,52 @@ def _score_preview_candidate(normalized_input, input_words, row):
     }
 
 
+def _get_preview_phrase_from_row(
+    chunk_text,
+    row,
+    max_words=8,
+    min_match_words=2
+):
+    """
+    Extracts the confirmed span using the database's already-normalized plain
+    text, then maps the same indexes to the tashkeel display words.
+    """
+    official_norm_words = str(row["normalized_text"]).split()
+    display_words = str(row["aya_text_tashkil"]).split()
+    chunk_words = normalize_arabic(chunk_text).split()
+
+    if not official_norm_words or not display_words or not chunk_words:
+        return None
+
+    matcher = SequenceMatcher(
+        None,
+        official_norm_words,
+        chunk_words
+    )
+
+    match = matcher.find_longest_match(
+        0,
+        len(official_norm_words),
+        0,
+        len(chunk_words)
+    )
+
+    if match.size < min_match_words:
+        return None
+
+    start = match.a
+    end = min(
+        match.a + match.size,
+        start + max_words,
+        len(display_words)
+    )
+
+    if start >= end:
+        return None
+
+    return " ".join(display_words[start:end])
+
+
 def _preview_opening_message(chunk_text):
     canonical_opening = detect_quran_opening(
         chunk_text
@@ -1629,16 +1740,183 @@ def _preview_opening_message(chunk_text):
     }]
 
 
+def _score_preview_window(
+    normalized_input,
+    input_words,
+    first_row,
+    second_row
+):
+    combined_plain = (
+        str(first_row["aya_text_emlaey"]).strip()
+        + " "
+        + str(second_row["aya_text_emlaey"]).strip()
+    ).strip()
+
+    combined_display = (
+        str(first_row["aya_text_tashkil"]).strip()
+        + " "
+        + str(second_row["aya_text_tashkil"]).strip()
+    ).strip()
+
+    combined_normalized = normalize_arabic(combined_plain)
+    combined_words = combined_normalized.split()
+
+    overlap_count = len(
+        set(input_words).intersection(set(combined_words))
+    )
+
+    partial_score = fuzz.partial_ratio(
+        normalized_input,
+        combined_normalized
+    )
+    token_score = fuzz.token_set_ratio(
+        normalized_input,
+        combined_normalized
+    )
+    ratio_score = fuzz.ratio(
+        normalized_input,
+        combined_normalized
+    )
+
+    final_score = (
+        partial_score * 0.68
+        + token_score * 0.22
+        + ratio_score * 0.10
+    )
+
+    return {
+        "surah": int(second_row["sora"]),
+        "surah_name": second_row["sora_name_ar"],
+        "start_ayah": int(first_row["aya_no"]),
+        "ayah": int(second_row["aya_no"]),
+        "score": round(final_score, 2),
+        "overlap_count": overlap_count,
+        "display_text": combined_display
+    }
+
+
+def _find_cross_ayah_preview(
+    chunk_text,
+    normalized_input,
+    input_words,
+    context_surah,
+    context_ayah
+):
+    """
+    Detects a live Azure partial that crosses an ayah boundary.
+
+    Each ayah is scored independently, then the two confirmed official Quran
+    spans are joined in order. This avoids treating two ayahs as one long ayah
+    and never invents words beyond the last recognized span.
+    """
+    if (
+        context_surah is None
+        or context_ayah is None
+        or len(input_words) < 3
+    ):
+        return None
+
+    rows = quran_df[
+        (quran_df["sora"] == context_surah)
+        & (quran_df["aya_no"] >= context_ayah)
+        & (quran_df["aya_no"] <= context_ayah + 2)
+    ].sort_values("aya_no")
+
+    row_records = [row for _, row in rows.iterrows()]
+    candidates = []
+
+    for index in range(len(row_records) - 1):
+        first_row = row_records[index]
+        second_row = row_records[index + 1]
+
+        first_ayah = int(first_row["aya_no"])
+        second_ayah = int(second_row["aya_no"])
+
+        if second_ayah != first_ayah + 1:
+            continue
+
+        first_score = _score_preview_candidate(
+            normalized_input,
+            input_words,
+            first_row
+        )
+        second_score = _score_preview_candidate(
+            normalized_input,
+            input_words,
+            second_row
+        )
+
+        first_phrase = _get_preview_phrase_from_row(
+            chunk_text,
+            first_row,
+            max_words=8,
+            min_match_words=2
+        )
+        second_phrase = _get_preview_phrase_from_row(
+            chunk_text,
+            second_row,
+            max_words=8,
+            min_match_words=2
+        )
+
+        if not first_phrase or not second_phrase:
+            continue
+
+        if (
+            first_score["score"] < 80
+            or second_score["score"] < 80
+            or first_score["overlap_count"] < 2
+            or second_score["overlap_count"] < 2
+        ):
+            continue
+
+        combined_score = round(
+            (
+                float(first_score["score"])
+                + float(second_score["score"])
+            ) / 2.0,
+            2
+        )
+
+        candidates.append({
+            "surah": int(second_row["sora"]),
+            "surah_name": second_row["sora_name_ar"],
+            "start_ayah": first_ayah,
+            "ayah": second_ayah,
+            "score": combined_score,
+            "overlap_count": (
+                int(first_score["overlap_count"])
+                + int(second_score["overlap_count"])
+            ),
+            "text": (
+                str(first_phrase).strip()
+                + "\n"
+                + str(second_phrase).strip()
+            )
+        })
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda item: (
+            item["ayah"],
+            item["score"],
+            item["overlap_count"]
+        ),
+        reverse=True
+    )
+
+    return candidates[0]
+
 def process_preview_text(chunk_text):
     """
-    Low-latency preview that never mutates the sequential tracker.
+    Fast live preview. It never changes the confirmed sequential tracker.
 
-    Safety rules:
-    - Prayer responses such as repeated "آمين" are never Quran-matched.
-    - With locked context, search only the current ayah and the next ayah.
-    - A partial result can never jump over a missing ayah.
-    - Whole-Quran preview after Al-Fatiha requires very strong evidence.
-    - Long ayahs show only the locally matched phrase, not future words.
+    The search window is deliberately small: current ayah through +2. A +2
+    result is displayed only with strong multi-word evidence and includes the
+    missing ayah first, so order is never reversed. Text spanning the end of
+    one ayah and the start of the next is also supported.
     """
     if is_amin_only(chunk_text):
         return [{
@@ -1654,8 +1932,8 @@ def process_preview_text(chunk_text):
     if contains_basmala(chunk_text):
         return [{
             "mode": "QURAN",
-            "surah": None,
-            "ayah": None,
+            "surah": 1,
+            "ayah": 1,
             "text": get_basmala_display(),
             "decision": "PARTIAL_BASMALA_PREVIEW",
             "safety": "SAFE_TO_DISPLAY",
@@ -1663,16 +1941,12 @@ def process_preview_text(chunk_text):
             "transcription": chunk_text
         }]
 
-    opening_messages = _preview_opening_message(
-        chunk_text
-    )
+    opening_messages = _preview_opening_message(chunk_text)
 
     if opening_messages is not None:
         return opening_messages
 
-    normalized_input = normalize_arabic(
-        chunk_text
-    )
+    normalized_input = normalize_arabic(chunk_text)
     input_words = normalized_input.split()
 
     if len(input_words) < 2 or len(normalized_input) < 6:
@@ -1695,23 +1969,19 @@ def process_preview_text(chunk_text):
             )
             & (quran_df["aya_no"] <= 4)
         ]
-
     elif (
         tracker.last_surah is not None
         and tracker.last_ayah is not None
     ):
         from_ayah = max(1, tracker.last_ayah)
-        to_ayah = tracker.last_ayah + 1
+        to_ayah = tracker.last_ayah + 2
 
         candidate_rows = quran_df[
             (quran_df["sora"] == tracker.last_surah)
             & (quran_df["aya_no"] >= from_ayah)
             & (quran_df["aya_no"] <= to_ayah)
         ]
-
     else:
-        # At prayer start, partial preview is locked to Al-Fatiha ayah 2.
-        # Basmala is handled above, so a partial cannot jump to ayah 3-7.
         candidate_rows = quran_df[
             (quran_df["sora"] == 1)
             & (quran_df["aya_no"] == 2)
@@ -1735,85 +2005,120 @@ def process_preview_text(chunk_text):
     )
 
     selected = None
+    selected_diff = None
 
     for candidate in contextual_candidates:
-        overlap = candidate["overlap_count"]
-        score = candidate["score"]
+        overlap = int(candidate["overlap_count"])
+        score = float(candidate["score"])
         candidate_normalized = normalize_arabic(
             candidate["plain_text"]
         )
-        is_exact_ayah = (
-            normalized_input == candidate_normalized
-        )
+        is_exact_ayah = normalized_input == candidate_normalized
 
         if tracker.last_ayah is None:
             ayah_diff = 0
         else:
-            ayah_diff = (
-                candidate["ayah"] - tracker.last_ayah
-            )
+            ayah_diff = candidate["ayah"] - tracker.last_ayah
 
         if tracker.pending_candidate_surahs:
-            if score >= 90 and overlap >= 2:
+            if score >= 88 and overlap >= 2:
                 selected = candidate
+                selected_diff = ayah_diff
                 break
             continue
 
-        # Current ayah: allow continuation from the middle, but require
-        # strong evidence from at least two Quran words.
         if (
             ayah_diff == 0
-            and score >= 88
+            and score >= 82
             and overlap >= 2
         ):
             selected = candidate
+            selected_diff = ayah_diff
             break
 
-        # At the start of Al-Fatiha, "الحمد لله" is already a
-        # distinctive safe preview and should not wait for a third word.
         if (
             tracker.last_surah == 1
             and tracker.last_ayah == 1
             and candidate["surah"] == 1
             and candidate["ayah"] == 2
             and len(input_words) >= 2
-            and score >= 95
+            and score >= 94
             and overlap >= 2
         ):
             selected = candidate
+            selected_diff = ayah_diff
             break
 
-        # Next ayah: an exact short ayah is safe.
         if (
             ayah_diff == 1
             and is_exact_ayah
-            and score >= 98
+            and score >= 97
         ):
             selected = candidate
+            selected_diff = ayah_diff
             break
 
-        # Normal next ayah requires at least three recognized words.
+        # Sequence context is strong: tolerate Azure word corruption in the
+        # immediately expected ayah instead of waiting for Final.
         if (
             ayah_diff == 1
             and len(input_words) >= 3
-            and score >= 90
+            and score >= 84
             and overlap >= 2
         ):
             selected = candidate
+            selected_diff = ayah_diff
             break
 
-        # Initial Al-Fatiha preview before the first final confirmation.
+        # Strong +2 recovery. It will return the missing ayah first.
         if (
-            tracker.last_surah is None
-            and candidate["surah"] == 1
-            and score >= 95
-            and overlap >= 2
+            ayah_diff == 2
+            and len(input_words) >= 4
+            and score >= 82
+            and overlap >= 4
         ):
             selected = candidate
+            selected_diff = ayah_diff
             break
 
-    # After Al-Fatiha, allow a new-surah preview only with very strong,
-    # multi-word evidence. The final result will still make the real lock.
+    # Handle speech that crosses an ayah boundary, e.g. the tail of ayah 6
+    # followed by the start of ayah 7 in one Azure partial.
+    cross_preview = None
+
+    if (
+        tracker.last_surah is not None
+        and tracker.last_ayah is not None
+    ):
+        cross_preview = _find_cross_ayah_preview(
+            chunk_text,
+            normalized_input,
+            input_words,
+            tracker.last_surah,
+            tracker.last_ayah
+        )
+
+    if (
+        cross_preview is not None
+        and (
+            selected is None
+            or cross_preview["ayah"] > selected["ayah"]
+            or cross_preview["score"]
+                > selected["score"] + 1.5
+        )
+    ):
+        return [{
+            "mode": "QURAN",
+            "surah": cross_preview["surah"],
+            "surah_name": cross_preview["surah_name"],
+            "ayah": cross_preview["ayah"],
+            "text": cross_preview["text"],
+            "decision": "PARTIAL_CROSS_AYAH_PREVIEW",
+            "safety": "SAFE_TO_DISPLAY",
+            "score": cross_preview["score"],
+            "transcription": chunk_text
+        }]
+
+    # After Al-Fatiha, a new-surah preview remains strict.
     if (
         selected is None
         and tracker.last_surah == 1
@@ -1823,18 +2128,17 @@ def process_preview_text(chunk_text):
     ):
         global_result = locate_verse_from_db(
             chunk_text,
-            min_score=97
+            min_score=96
         )
-        global_candidate = global_result.get(
-            "best_match"
-        )
+        global_candidate = global_result.get("best_match")
 
         if (
             global_candidate is not None
-            and global_candidate["score"] >= 97
+            and global_candidate["score"] >= 96
             and global_candidate["overlap_count"] >= 3
         ):
             selected = global_candidate
+            selected_diff = None
 
     if selected is None:
         return [{
@@ -1852,12 +2156,56 @@ def process_preview_text(chunk_text):
         chunk_text
     )
 
-    display_text = get_preview_display_phrase(
-        chunk_text,
-        official_display,
-        max_words=6,
-        min_match_words=2
+    selected_rows = quran_df[
+        (quran_df["sora"] == selected["surah"])
+        & (quran_df["aya_no"] == selected["ayah"])
+    ]
+
+    selected_row = (
+        selected_rows.iloc[0]
+        if not selected_rows.empty
+        else None
     )
+
+    display_text = (
+        _get_preview_phrase_from_row(
+            chunk_text,
+            selected_row,
+            max_words=8,
+            min_match_words=2
+        )
+        if selected_row is not None
+        else get_preview_display_phrase(
+            chunk_text,
+            official_display,
+            max_words=8,
+            min_match_words=2
+        )
+    )
+
+    # For a forward ayah, show from its beginning only through the last Quran
+    # word that the partial has reached. This repairs errors such as Azure
+    # hearing "اعبدوا" instead of "إياك نعبد" without showing future words.
+    if (
+        selected_diff is not None
+        and selected_diff > 0
+    ):
+        (
+            confirmed_phrase,
+            confirmed_start,
+            confirmed_end
+        ) = get_confirmed_display_phrase_with_span(
+            chunk_text,
+            official_display,
+            max_words=12,
+            min_match_words=2
+        )
+
+        if confirmed_end is not None:
+            official_words = official_display.split()
+            display_text = " ".join(
+                official_words[:confirmed_end]
+            )
 
     if not display_text:
         return [{
@@ -1870,6 +2218,27 @@ def process_preview_text(chunk_text):
             "transcription": chunk_text
         }]
 
+    # A strong +2 preview preserves order by displaying each missing ayah
+    # before the current partial. The confirmed tracker still waits for Final.
+    if (
+        selected_diff == 2
+        and tracker.last_surah == selected["surah"]
+        and tracker.last_ayah is not None
+    ):
+        messages = get_missing_ayahs_for_display(
+            surah=selected["surah"],
+            from_ayah=tracker.last_ayah,
+            to_ayah=selected["ayah"],
+            current_display_text=display_text
+        )
+
+        return combine_catch_up_messages(
+            messages,
+            chunk_text,
+            selected["score"],
+            decision="PARTIAL_CATCH_UP_COMBINED"
+        )
+
     return [{
         "mode": "QURAN",
         "surah": selected["surah"],
@@ -1881,7 +2250,6 @@ def process_preview_text(chunk_text):
         "score": selected["score"],
         "transcription": chunk_text
     }]
-
 
 def get_expected_phrases(limit=4):
     """Returns a small rolling phrase list for Azure, never the whole Quran."""
@@ -1932,6 +2300,8 @@ def get_expected_phrases(limit=4):
 # =========================================================
 
 def transcribe_quran_audio(audio_path):
+    ensure_quran_audio_model_loaded()
+
     audio, _ = librosa.load(
         audio_path,
         sr=16000,
@@ -2095,11 +2465,12 @@ def process_chunk_text(chunk_text):
                 )
                 tracker.last_confirmed_at = time.monotonic()
 
-                for message in catch_up_messages:
-                    message["score"] = selected["score"]
-                    message["transcription"] = chunk_text
-
-                return catch_up_messages
+                return combine_catch_up_messages(
+                    catch_up_messages,
+                    chunk_text,
+                    selected["score"],
+                    decision="CATCH_UP_COMBINED_DISPLAY"
+                )
 
         if tracker_decision == "KEEP_LAST_CONFIRMED":
             final_safety = "DO_NOT_DISPLAY"
@@ -2319,11 +2690,12 @@ def process_chunk_text(chunk_text):
             tracker.last_word_end_index = display_end
             tracker.last_confirmed_at = time.monotonic()
 
-            for message in catch_up_messages:
-                message["score"] = selected["score"]
-                message["transcription"] = chunk_text
-
-            return catch_up_messages
+            return combine_catch_up_messages(
+                catch_up_messages,
+                chunk_text,
+                selected["score"],
+                decision="CATCH_UP_COMBINED_DISPLAY"
+            )
 
     if tracker_decision in {
         "KEEP_LAST_CONFIRMED",
@@ -2377,6 +2749,7 @@ def home():
         "success": True,
         "message": "Quran server is running",
         "server_build": SERVER_BUILD,
+        "audio_model_loaded": model is not None,
         "device": DEVICE,
         "ayahs_loaded": len(quran_df)
     }
@@ -2397,6 +2770,8 @@ class TextMatchRequest(BaseModel):
 
 @app.post("/match-text")
 def match_text(request: TextMatchRequest):
+    request_started_at = time.perf_counter()
+
     try:
         received_text = request.text.strip()
 
@@ -2420,7 +2795,7 @@ def match_text(request: TextMatchRequest):
                 )
 
             expected_phrases = get_expected_phrases(
-                limit=4
+                limit=6
             )
 
         # احتياط لو الدالة رجعت رسالة واحدة بدل قائمة
@@ -2429,9 +2804,15 @@ def match_text(request: TextMatchRequest):
 
         result = messages[-1] if messages else None
 
+        server_processing_ms = round(
+            (time.perf_counter() - request_started_at) * 1000,
+            2
+        )
+
         response = {
             "success": True,
             "server_build": SERVER_BUILD,
+            "server_processing_ms": server_processing_ms,
             "received_text": received_text,
             "result": result,
             "messages": messages,
