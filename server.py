@@ -1,3 +1,10 @@
+# =========================================================
+# VERIFIED SERVER BUILD
+# FastConformer -> original process_chunk_text / SequentialTracker
+# Required live route: POST /quran-fastconformer-window
+# Build: FC_ORIGINAL_LOGIC_V4
+# =========================================================
+
 from pathlib import Path
 import re
 import sqlite3
@@ -8,14 +15,12 @@ from difflib import SequenceMatcher
 import librosa
 import numpy as np
 import pandas as pd
-import torch
 from fastapi import FastAPI, File, UploadFile
 from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 from rapidfuzz import fuzz
-from transformers import WhisperProcessor, WhisperForConditionalGeneration
 from quran_asr_onnx import quran_asr
-from rolling_quran_stabilizer import rolling_quran_stabilizer
+
 
 # =========================================================
 # Paths and settings
@@ -28,11 +33,9 @@ AUDIO_DIR.mkdir(exist_ok=True)
 
 LATEST_AUDIO_PATH = AUDIO_DIR / "latest_imam_chunk.wav"
 
-MODEL_ID = "basharalrfooh/whisper-small-quran"
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cpu"
 
 SILENCE_RMS_THRESHOLD = 0.003
-MAX_NEW_TOKENS = 35
 
 # Safety limit for word-level Catch-up inside one long ayah.
 # Small gaps are filled from the official Quran text; large jumps keep the
@@ -41,16 +44,10 @@ MAX_WORD_CATCH_UP_GAP = 8
 
 
 # =========================================================
-# Load model once
+# Load Quran audio model once
 # =========================================================
 
-print(f"Loading Quran Whisper model on: {DEVICE}")
-
-processor = WhisperProcessor.from_pretrained(MODEL_ID)
-model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID).to(DEVICE)
-model.eval()
-
-print("Quran Whisper model loaded successfully.")
+print("FastConformer Quran ASR will load lazily on first status/live request.")
 
 
 # =========================================================
@@ -1563,57 +1560,17 @@ def get_expected_phrases(limit=4):
 
 
 # =========================================================
-# Whisper transcription
+# FastConformer transcription
 # =========================================================
 
 def transcribe_quran_audio(audio_path):
-    audio, _ = librosa.load(
-        audio_path,
-        sr=16000,
-        mono=True
-    )
-
-    if len(audio) == 0:
-        raise ValueError("Audio file is empty.")
-
-    rms = float(np.sqrt(np.mean(np.square(audio))))
-
-    if rms < SILENCE_RMS_THRESHOLD:
-        return "", rms
-
-    inputs = processor(
-        audio,
-        sampling_rate=16000,
-        return_tensors="pt",
-        return_attention_mask=True
-    )
-
-    input_features = inputs.input_features.to(DEVICE)
-    attention_mask = inputs.attention_mask.to(DEVICE)
-
-    with torch.inference_mode():
-        predicted_ids = model.generate(
-            input_features,
-            attention_mask=attention_mask,
-            language="ar",
-            task="transcribe",
-            max_new_tokens=MAX_NEW_TOKENS,
-            num_beams=1,
-            do_sample=False,
-            repetition_penalty=1.15,
-            no_repeat_ngram_size=3
-        )
-
-    transcription = processor.batch_decode(
-        predicted_ids,
-        skip_special_tokens=True
-    )[0].strip()
-
-    return transcription, rms
+    """Convert one completed recitation segment to text only."""
+    result = quran_asr.transcribe_file(audio_path)
+    return result["text"], result["rms"]
 
 
 # =========================================================
-# Process one live chunk using the Colab pipeline
+# Process one live chunk using the existing matching pipeline
 # =========================================================
 
 def process_chunk_text(chunk_text):
@@ -1968,91 +1925,171 @@ def process_chunk_text(chunk_text):
 
 
 
+
 # =========================================================
-# Rolling live-window helpers
+# Rolling FastConformer text bridge
 # =========================================================
 
-def get_live_expected_rows(limit=7):
+class RollingFastConformerTextBridge:
     """
-    Returns only the Quran ayahs that are safe to consider around the
-    tracker's current position. This avoids searching all 6236 ayahs on
-    every one-second live update.
+    Converts overlapping FastConformer window transcripts into one new text
+    chunk at a time. It never selects a surah or ayah. The only Quran matcher
+    remains process_chunk_text() and its existing SequentialTracker.
     """
-    if tracker.pending_candidate_surahs:
-        rows = quran_df[
-            quran_df["sora"].isin(
-                tracker.pending_candidate_surahs
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.previous_words = []
+        self.pending_words = []
+        self.unchanged_windows = 0
+        self.recovery_words = []
+        self.recovery_count = 0
+
+    @staticmethod
+    def _suffix_prefix_overlap(left_words, right_words):
+        maximum = min(len(left_words), len(right_words))
+
+        for size in range(maximum, 0, -1):
+            if left_words[-size:] == right_words[:size]:
+                return size
+
+        return 0
+
+    @staticmethod
+    def _append_without_duplicate(target_words, new_words):
+        if not new_words:
+            return
+
+        overlap = RollingFastConformerTextBridge._suffix_prefix_overlap(
+            target_words,
+            new_words,
+        )
+        target_words.extend(new_words[overlap:])
+
+    def update(self, transcription):
+        normalized = normalize_arabic(transcription)
+        current_words = normalized.split()
+
+        if not current_words:
+            return {
+                "new_text": None,
+                "reason": "EMPTY_TRANSCRIPTION",
+                "pending_text": " ".join(self.pending_words),
+            }
+
+        new_words = []
+        reason = "NO_NEW_WORDS"
+
+        if not self.previous_words:
+            new_words = current_words
+            reason = "FIRST_WINDOW"
+        else:
+            overlap = self._suffix_prefix_overlap(
+                self.previous_words,
+                current_words,
             )
-            & (quran_df["aya_no"] >= 2)
-            & (quran_df["aya_no"] <= 4)
-        ].sort_values(["sora", "aya_no"])
 
-    elif (
-        tracker.last_surah is not None
-        and tracker.last_ayah is not None
-    ):
-        rows = quran_df[
-            (quran_df["sora"] == tracker.last_surah)
-            & (quran_df["aya_no"] > tracker.last_ayah)
-            & (
-                quran_df["aya_no"]
-                <= tracker.last_ayah + limit
+            if overlap > 0:
+                new_words = current_words[overlap:]
+                reason = "ROLLING_OVERLAP"
+                self.recovery_words = []
+                self.recovery_count = 0
+            elif current_words == self.previous_words:
+                reason = "UNCHANGED_WINDOW"
+            elif (
+                len(current_words) <= len(self.previous_words)
+                and " ".join(current_words)
+                in " ".join(self.previous_words)
+            ):
+                reason = "WINDOW_MOVED_INSIDE_PREVIOUS"
+            else:
+                matcher = SequenceMatcher(
+                    None,
+                    self.previous_words,
+                    current_words,
+                )
+                match = matcher.find_longest_match(
+                    0,
+                    len(self.previous_words),
+                    0,
+                    len(current_words),
+                )
+
+                if match.size >= 2:
+                    new_words = current_words[
+                        match.b + match.size:
+                    ]
+                    reason = "COMMON_BLOCK_OVERLAP"
+                    self.recovery_words = []
+                    self.recovery_count = 0
+                else:
+                    # Do not trust one unrelated rolling window. If the same
+                    # replacement transcript appears twice, accept it as a
+                    # stable recovery chunk and let the old tracker judge it.
+                    if current_words == self.recovery_words:
+                        self.recovery_count += 1
+                    else:
+                        self.recovery_words = current_words
+                        self.recovery_count = 1
+
+                    if self.recovery_count >= 2:
+                        new_words = current_words
+                        reason = "STABLE_RECOVERY_WINDOW"
+                        self.recovery_words = []
+                        self.recovery_count = 0
+                    else:
+                        reason = "UNSTABLE_REPLACEMENT_WINDOW"
+
+        self.previous_words = current_words
+
+        if new_words:
+            self._append_without_duplicate(
+                self.pending_words,
+                new_words,
             )
-        ].sort_values("aya_no")
+            self.unchanged_windows = 0
+        else:
+            self.unchanged_windows += 1
 
-    else:
-        # At prayer start, only Al-Fatiha is considered.
-        rows = quran_df[
-            quran_df["sora"] == 1
-        ].sort_values("aya_no")
+        pending_text = " ".join(self.pending_words).strip()
+        pending_word_count = len(self.pending_words)
 
-    return [
-        {
-            "surah": int(row["sora"]),
-            "surah_name": row["sora_name_ar"],
-            "ayah": int(row["aya_no"]),
-            "plain_text": row["aya_text_emlaey"],
-            "display_text": row["aya_text_tashkil"]
+        should_emit = False
+
+        if pending_text:
+            if contains_basmala(pending_text):
+                should_emit = True
+            elif detect_quran_opening(pending_text) is not None:
+                should_emit = True
+            elif pending_word_count >= 3:
+                should_emit = True
+            elif (
+                pending_word_count >= 2
+                and self.unchanged_windows >= 1
+            ):
+                should_emit = True
+
+        if not should_emit:
+            return {
+                "new_text": None,
+                "reason": reason,
+                "pending_text": pending_text,
+            }
+
+        emitted_text = pending_text
+        self.pending_words = []
+        self.unchanged_windows = 0
+
+        return {
+            "new_text": emitted_text,
+            "reason": reason,
+            "pending_text": "",
         }
-        for _, row in rows.iterrows()
-    ]
 
 
-def get_strong_new_surah_candidate(
-    transcription,
-    minimum_score=95,
-    minimum_overlap=2
-):
-    """
-    Strict transition fallback used only near/after the end of Al-Fatiha or
-    after finishing the current surah. Normal live updates never do a global
-    Quran search.
-    """
-    locator_result = locate_verse_from_db(
-        transcription,
-        min_score=minimum_score
-    )
-
-    for candidate in locator_result.get(
-        "top_candidates",
-        []
-    ):
-        if (
-            tracker.last_surah is not None
-            and candidate["surah"] == tracker.last_surah
-        ):
-            continue
-
-        if (
-            candidate["score"] >= minimum_score
-            and candidate.get(
-                "overlap_count",
-                0
-            ) >= minimum_overlap
-        ):
-            return candidate
-
-    return None
+fastconformer_text_bridge = RollingFastConformerTextBridge()
 
 
 # =========================================================
@@ -2067,18 +2104,26 @@ app = FastAPI(
 model_lock = threading.Lock()
 
 
-@app.on_event("startup")
-def warm_fastconformer_on_startup():
-    """
-    Loads FastConformer when the Space starts so the imam's first live
-    window does not wait for the one-time model download/session setup.
-    A failure is logged without preventing the existing server from starting.
-    """
+
+@app.get("/quran-asr-status")
+def quran_asr_status():
+    """Load FastConformer after the web server is already healthy."""
     try:
         quran_asr.load()
-        print("FastConformer Quran ASR warmed successfully.")
+        return {
+            "success": True,
+            "message": "FastConformer Quran ASR loaded successfully",
+            **quran_asr.status(),
+        }
     except Exception as error:
-        print("FastConformer warmup error:", error)
+        print("FastConformer load error:", error)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "error": str(error),
+            },
+        )
 
 
 @app.get("/")
@@ -2086,39 +2131,18 @@ def home():
     return {
         "success": True,
         "message": "Quran server is running",
+        "server_version": "FC_ORIGINAL_LOGIC_V4",
+        "live_endpoint": "/quran-fastconformer-window",
         "device": DEVICE,
+        "audio_model": "Muno459/fastconformer-quran",
         "ayahs_loaded": len(quran_df)
     }
 
-@app.get("/quran-asr-status")
-def quran_asr_status():
-    try:
-        # أول طلب يحمل مودل FastConformer،
-        # والطلبات التالية تستخدم النسخة المحملة.
-        quran_asr.load()
 
-        return {
-            "success": True,
-            "message": "FastConformer Quran ASR loaded successfully",
-            **quran_asr.status()
-        }
-
-    except Exception as error:
-        print("FastConformer load error:", error)
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
-            }
-        )
-
-        
 @app.post("/reset-session")
 def reset_session():
     tracker.reset()
-    rolling_quran_stabilizer.reset()
+    fastconformer_text_bridge.reset()
 
     return {
         "success": True,
@@ -2193,6 +2217,121 @@ def match_text(request: TextMatchRequest):
         )
 
 
+
+
+@app.post("/quran-fastconformer-window")
+async def quran_fastconformer_window(
+    audio: UploadFile = File(...)
+):
+    request_start = time.perf_counter()
+    temp_audio_path = (
+        AUDIO_DIR
+        / f"fastconformer_live_{time.time_ns()}.wav"
+    )
+
+    try:
+        audio_bytes = await audio.read()
+
+        if not audio_bytes:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": "Received audio file is empty",
+                },
+            )
+
+        temp_audio_path.write_bytes(audio_bytes)
+
+        with model_lock:
+            asr_result = quran_asr.transcribe_file(
+                temp_audio_path
+            )
+
+            transcription = asr_result["text"]
+            bridge_result = (
+                fastconformer_text_bridge.update(
+                    transcription
+                )
+            )
+            new_text = bridge_result["new_text"]
+
+            if new_text:
+                # This is the ONLY Quran matching path. It is the exact
+                # original process_chunk_text + SequentialTracker logic.
+                messages = process_chunk_text(new_text)
+            else:
+                messages = [{
+                    "mode": "QURAN",
+                    "surah": tracker.last_surah,
+                    "ayah": tracker.last_ayah,
+                    "text": None,
+                    "decision": "WAITING_FOR_NEW_STABLE_TEXT",
+                    "safety": "DO_NOT_DISPLAY",
+                    "transcription": transcription,
+                }]
+
+            if isinstance(messages, dict):
+                messages = [messages]
+
+            result = messages[-1] if messages else None
+
+        total_seconds = time.perf_counter() - request_start
+
+        response = {
+            "success": True,
+            "filename": audio.filename,
+            "size_bytes": len(audio_bytes),
+            "transcription": transcription,
+            "new_text": new_text,
+            "bridge_reason": bridge_result["reason"],
+            "pending_text": bridge_result["pending_text"],
+            "audio_rms": round(asr_result["rms"], 6),
+            "audio_seconds": round(
+                asr_result["audio_seconds"],
+                2,
+            ),
+            "inference_seconds": round(
+                asr_result["inference_seconds"],
+                3,
+            ),
+            "total_seconds": round(total_seconds, 3),
+            "result": result,
+            "messages": messages,
+            "tracker": {
+                "surah": tracker.last_surah,
+                "ayah": tracker.last_ayah,
+            },
+        }
+
+        print("\n" + "=" * 60)
+        print("FastConformer rolling transcription:", transcription)
+        print("New text for old matcher:", new_text)
+        print("Bridge reason:", bridge_result["reason"])
+        print("Tracker:", tracker.last_surah, tracker.last_ayah)
+        print("Inference:", response["inference_seconds"])
+        print("=" * 60 + "\n")
+
+        return response
+
+    except Exception as error:
+        print("FastConformer rolling bridge error:", error)
+
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "error": str(error),
+            },
+        )
+
+    finally:
+        try:
+            temp_audio_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
     request_start = time.perf_counter()
@@ -2258,7 +2397,7 @@ async def upload_audio(audio: UploadFile = File(...)):
         print(f"Received: {audio.filename}")
         print(f"Size: {len(audio_bytes)} bytes")
         print(f"Audio RMS: {rms:.6f}")
-        print(f"Transcription: {transcription}")
+        print(f"FastConformer transcription: {transcription}")
         print(f"Result: {result}")
         print(f"Messages count: {len(messages)}")
         if len(messages) > 1:
@@ -2280,343 +2419,3 @@ async def upload_audio(audio: UploadFile = File(...)):
                 "error": str(error)
             }
         )
-@app.post("/quran-asr-transcribe")
-async def quran_asr_transcribe(
-    audio: UploadFile = File(...)
-):
-    request_start = time.perf_counter()
-
-    temp_audio_path = (
-        AUDIO_DIR
-        / f"fastconformer_test_{time.time_ns()}.wav"
-    )
-
-    try:
-        audio_bytes = await audio.read()
-
-        if not audio_bytes:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Received audio file is empty"
-                }
-            )
-
-        with open(temp_audio_path, "wb") as audio_file:
-            audio_file.write(audio_bytes)
-
-        result = quran_asr.transcribe_file(
-            temp_audio_path
-        )
-
-        total_seconds = (
-            time.perf_counter() - request_start
-        )
-
-        response = {
-            "success": True,
-            "filename": audio.filename,
-            "size_bytes": len(audio_bytes),
-            "transcription": result["text"],
-            "audio_rms": round(result["rms"], 6),
-            "audio_seconds": round(
-                result["audio_seconds"],
-                2
-            ),
-            "inference_seconds": round(
-                result["inference_seconds"],
-                3
-            ),
-            "total_seconds": round(
-                total_seconds,
-                3
-            ),
-            "silence": result["silence"]
-        }
-
-        print("\n" + "=" * 60)
-        print("FastConformer test")
-        print("Filename:", audio.filename)
-        print("Transcription:", result["text"])
-        print(
-            "Inference:",
-            round(result["inference_seconds"], 3),
-            "seconds"
-        )
-        print("=" * 60 + "\n")
-
-        return response
-
-    except Exception as error:
-        print(
-            "FastConformer transcription error:",
-            error
-        )
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
-            }
-        )
-
-    finally:
-        try:
-            temp_audio_path.unlink(
-                missing_ok=True
-            )
-        except Exception:
-            pass
-
-
-@app.post("/quran-live-window")
-async def quran_live_window(
-    audio: UploadFile = File(...)
-):
-    """
-    Receives one overlapping live audio window (normally the latest 12
-    seconds), transcribes it with FastConformer, stabilizes the expected
-    Quran progress, then reuses the existing tracker and Catch-up logic.
-    """
-    request_start = time.perf_counter()
-
-    temp_path = (
-        AUDIO_DIR
-        / f"live_window_{time.time_ns()}.wav"
-    )
-
-    try:
-        audio_bytes = await audio.read()
-
-        if not audio_bytes:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Received audio file is empty"
-                }
-            )
-
-        with open(temp_path, "wb") as audio_file:
-            audio_file.write(audio_bytes)
-
-        with model_lock:
-            asr_result = quran_asr.transcribe_file(
-                temp_path
-            )
-
-            transcription = asr_result["text"]
-
-            if (
-                asr_result["silence"]
-                or not transcription
-            ):
-                return {
-                    "success": True,
-                    "transcription": "",
-                    "stable": False,
-                    "selected": None,
-                    "candidate_scores": [],
-                    "messages": [],
-                    "result": None,
-                    "silence": True,
-                    "inference_seconds": round(
-                        asr_result[
-                            "inference_seconds"
-                        ],
-                        3
-                    ),
-                    "total_seconds": round(
-                        time.perf_counter()
-                        - request_start,
-                        3
-                    ),
-                    "tracker": {
-                        "surah": tracker.last_surah,
-                        "ayah": tracker.last_ayah
-                    }
-                }
-
-            messages = []
-            stable_result = {
-                "selected": None,
-                "candidates": [],
-                "transcription": transcription
-            }
-
-            # Basmala remains a special safe signal.
-            if contains_basmala(transcription):
-                messages = process_chunk_text(
-                    "بسم الله الرحمن الرحيم"
-                )
-
-                stable_result["selected"] = {
-                    "surah": None,
-                    "ayah": None,
-                    "plain_text":
-                        "بسم الله الرحمن الرحيم",
-                    "score": 100.0,
-                    "hits": 1,
-                    "stable": True
-                }
-
-            else:
-                # Exact Quran opening letters such as حم are handled by the
-                # existing opening-letter logic before normal ayah matching.
-                opening_messages = process_quran_opening(
-                    transcription
-                )
-
-                if opening_messages is not None:
-                    messages = opening_messages
-                    rolling_quran_stabilizer.reset()
-
-                    stable_result["selected"] = {
-                        "surah": (
-                            opening_messages[-1]
-                            .get("surah")
-                        ),
-                        "ayah": (
-                            opening_messages[-1]
-                            .get("ayah")
-                        ),
-                        "plain_text": transcription,
-                        "score": 100.0,
-                        "hits": 1,
-                        "stable": True
-                    }
-
-                else:
-                    expected_rows = get_live_expected_rows(
-                        limit=7
-                    )
-
-                    stable_result = (
-                        rolling_quran_stabilizer
-                        .analyze(
-                            transcription,
-                            expected_rows
-                        )
-                    )
-
-                    selected = stable_result[
-                        "selected"
-                    ]
-
-                    # Strict recovery when Al-Fatiha is nearly complete or
-                    # the current surah has ended and the imam begins another
-                    # surah. This global search runs only during transition.
-                    may_start_new_surah = (
-                        (
-                            tracker.last_surah == 1
-                            and tracker.last_ayah is not None
-                            and tracker.last_ayah >= 6
-                        )
-                        or tracker.is_current_surah_finished()
-                    )
-
-                    if (
-                        selected is None
-                        and may_start_new_surah
-                    ):
-                        new_surah_candidate = (
-                            get_strong_new_surah_candidate(
-                                transcription
-                            )
-                        )
-
-                        if new_surah_candidate is not None:
-                            selected = {
-                                **new_surah_candidate,
-                                "hits": 1,
-                                "stable": True
-                            }
-
-                            stable_result[
-                                "selected"
-                            ] = selected
-
-                    if selected is not None:
-                        # Feed official Quran text to the existing matcher.
-                        # The existing tracker and Catch-up remain responsible
-                        # for ordering and filling missed ayahs.
-                        messages = process_chunk_text(
-                            selected["plain_text"]
-                        )
-
-            if isinstance(messages, dict):
-                messages = [messages]
-
-            safe_messages = [
-                message
-                for message in messages
-                if (
-                    message is not None
-                    and message.get("safety")
-                    == "SAFE_TO_DISPLAY"
-                    and message.get("text")
-                )
-            ]
-
-            result = (
-                safe_messages[-1]
-                if safe_messages
-                else None
-            )
-
-            return {
-                "success": True,
-                "transcription": transcription,
-                "stable": (
-                    stable_result["selected"]
-                    is not None
-                ),
-                "selected": stable_result[
-                    "selected"
-                ],
-                "candidate_scores": stable_result[
-                    "candidates"
-                ],
-                "messages": safe_messages,
-                "result": result,
-                "silence": False,
-                "inference_seconds": round(
-                    asr_result[
-                        "inference_seconds"
-                    ],
-                    3
-                ),
-                "total_seconds": round(
-                    time.perf_counter()
-                    - request_start,
-                    3
-                ),
-                "tracker": {
-                    "surah": tracker.last_surah,
-                    "ayah": tracker.last_ayah
-                }
-            }
-
-    except Exception as error:
-        print(
-            "Quran live window error:",
-            error
-        )
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(error)
-            }
-        )
-
-    finally:
-        try:
-            temp_path.unlink(
-                missing_ok=True
-            )
-        except Exception:
-            pass
