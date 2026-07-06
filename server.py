@@ -2,7 +2,7 @@
 # VERIFIED SERVER BUILD
 # FastConformer -> original process_chunk_text / SequentialTracker
 # Required live route: POST /quran-fastconformer-window
-# Build: FC_DIRECT_OLD_LOGIC_V5
+# Build: FC_LOCKED_OLD_LOGIC_V6
 # =========================================================
 
 from pathlib import Path
@@ -42,6 +42,21 @@ SILENCE_RMS_THRESHOLD = 0.003
 # Small gaps are filled from the official Quran text; large jumps keep the
 # original behavior to avoid displaying a long section based on a bad match.
 MAX_WORD_CATCH_UP_GAP = 8
+
+# Explicit recitation lock states. A new rakah always starts locked to
+# Al-Fatiha. FastConformer text is never allowed to break the active lock.
+FATIHA_LOCKED = "FATIHA_LOCKED"
+WAITING_FOR_NEXT_SURAH = "WAITING_FOR_NEXT_SURAH"
+SURAH_LOCKED = "SURAH_LOCKED"
+
+FATIHA_SURAH = 1
+FATIHA_LAST_AYAH = 7
+
+# A normal (non-opening-letter) surah start can be accepted immediately only
+# when the transcript is very strong. Otherwise the same surah must be seen
+# again in a later audio window.
+NEW_SURAH_STRONG_SCORE = 96
+NEW_SURAH_CONFIRM_SCORE = 90
 
 
 # =========================================================
@@ -368,14 +383,31 @@ def clean_display_text_for_recitation(display_text, transcribed_text):
 # Quran matching
 # =========================================================
 
-def locate_verse_from_db(transcribed_text, min_score=85):
+def locate_verse_from_db(
+    transcribed_text,
+    min_score=85,
+    allowed_surahs=None
+):
+    """
+    Locate the best Quran ayah while respecting the active surah lock.
+
+    allowed_surahs=None means a global search is intentionally allowed
+    (only while waiting to identify a new surah). Any list/set value limits
+    the search before scoring, so an unrelated surah can never win.
+    """
     normalized_input = normalize_arabic(transcribed_text)
     input_words = normalized_input.split()
     input_word_set = set(input_words)
 
+    if allowed_surahs is None:
+        search_rows = quran_df
+    else:
+        allowed_set = {int(surah) for surah in allowed_surahs}
+        search_rows = quran_df[quran_df["sora"].isin(allowed_set)]
+
     candidates = []
 
-    for _, row in quran_df.iterrows():
+    for _, row in search_rows.iterrows():
         ayah_text = row["normalized_text"]
         ayah_words = ayah_text.split()
         ayah_word_set = set(ayah_words)
@@ -431,17 +463,26 @@ def locate_verse_from_db(transcribed_text, min_score=85):
         "top_candidates": candidates[:10]
     }
 
-
-def find_exact_short_ayah_candidates(chunk_text, max_words=3):
+def find_exact_short_ayah_candidates(
+    chunk_text,
+    max_words=3,
+    allowed_surahs=None
+):
     normalized_chunk = normalize_arabic(chunk_text)
     chunk_words = normalized_chunk.split()
 
     if len(chunk_words) > max_words:
         return []
 
+    if allowed_surahs is None:
+        search_rows = quran_df
+    else:
+        allowed_set = {int(surah) for surah in allowed_surahs}
+        search_rows = quran_df[quran_df["sora"].isin(allowed_set)]
+
     matches = []
 
-    for _, row in quran_df.iterrows():
+    for _, row in search_rows.iterrows():
         ayah_norm = row["normalized_text"]
         ayah_words = ayah_norm.split()
 
@@ -457,7 +498,6 @@ def find_exact_short_ayah_candidates(chunk_text, max_words=3):
             })
 
     return matches
-
 
 def get_display_phrase(
     chunk_text,
@@ -615,38 +655,138 @@ def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
 
 class SequentialTracker:
     def __init__(self, max_forward_jump=1, resync_score=98):
-        self.last_surah = None
-        self.last_ayah = None
-        self.last_display_text = None
-
-        # Tracks the end of the last displayed word range inside a long ayah.
-        # It is not used for short ayahs or for ayah-to-ayah Catch-up.
-        self.last_word_end_index = None
-
-        # Shared opening letters such as الم, الر, طسم, and حم do not
-        # identify one surah by themselves. Keep their candidate surahs
-        # until the next confirmed ayah resolves the correct one.
-        self.pending_opening = None
-        self.pending_candidate_surahs = []
-
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
+        self.reset()
 
     def reset(self):
+        # A new rakah always begins locked to Al-Fatiha. last_surah remains
+        # None until the first Fatiha ayah is actually confirmed.
+        self.phase = FATIHA_LOCKED
+        self.locked_surah = FATIHA_SURAH
+
         self.last_surah = None
         self.last_ayah = None
         self.last_display_text = None
         self.last_word_end_index = None
+
         self.pending_opening = None
         self.pending_candidate_surahs = []
+
+        self.new_surah_candidate = None
+        self.new_surah_candidate_count = 0
+
+    def current_allowed_surahs(self):
+        if self.phase == FATIHA_LOCKED:
+            return [FATIHA_SURAH]
+
+        if self.pending_candidate_surahs:
+            return list(self.pending_candidate_surahs)
+
+        if self.phase == SURAH_LOCKED and self.locked_surah is not None:
+            return [self.locked_surah]
+
+        # Global search is allowed only while waiting to identify a new surah.
+        return None
 
     def set_pending_opening(self, opening, candidate_surahs):
         self.pending_opening = opening
         self.pending_candidate_surahs = list(candidate_surahs)
+        self.new_surah_candidate = None
+        self.new_surah_candidate_count = 0
 
     def clear_pending_opening(self):
         self.pending_opening = None
         self.pending_candidate_surahs = []
+
+    def lock_new_surah(self, surah, ayah, display_text):
+        self.phase = SURAH_LOCKED
+        self.locked_surah = int(surah)
+        self.last_surah = int(surah)
+        self.last_ayah = int(ayah)
+        self.last_display_text = display_text
+        self.last_word_end_index = None
+        self.clear_pending_opening()
+        self.new_surah_candidate = None
+        self.new_surah_candidate_count = 0
+
+    def _update_phase_after_accept(self):
+        if (
+            self.last_surah == FATIHA_SURAH
+            and self.last_ayah is not None
+            and self.last_ayah >= FATIHA_LAST_AYAH
+        ):
+            self.phase = WAITING_FOR_NEXT_SURAH
+            self.locked_surah = None
+            self.new_surah_candidate = None
+            self.new_surah_candidate_count = 0
+            return
+
+        if (
+            self.phase == SURAH_LOCKED
+            and self.is_current_surah_finished()
+        ):
+            # Keep the last confirmed position, but allow a separately
+            # confirmed new surah to start after the current one finishes.
+            self.phase = WAITING_FOR_NEXT_SURAH
+            self.locked_surah = None
+            self.new_surah_candidate = None
+            self.new_surah_candidate_count = 0
+
+    def consider_new_surah_candidate(
+        self,
+        best_match,
+        chunk_text,
+        unique_exact_short=False
+    ):
+        """
+        Confirm a new surah without letting a two-word noisy fragment break
+        the current lock. Known Quran opening letters use their own path.
+        """
+        if self.phase != WAITING_FOR_NEXT_SURAH:
+            return False
+
+        current_surah = int(best_match["surah"])
+
+        if current_surah == self.last_surah:
+            return False
+
+        if (
+            self.pending_candidate_surahs
+            and current_surah in self.pending_candidate_surahs
+        ):
+            return best_match["score"] >= 85
+
+        words = normalize_arabic(chunk_text).split()
+        overlap_count = int(best_match.get("overlap_count", 0))
+        score = float(best_match.get("score", 0))
+
+        if unique_exact_short:
+            return True
+
+        strong_immediate = (
+            score >= NEW_SURAH_STRONG_SCORE
+            and len(words) >= 3
+            and overlap_count >= 3
+        )
+
+        if strong_immediate:
+            self.new_surah_candidate = None
+            self.new_surah_candidate_count = 0
+            return True
+
+        if self.new_surah_candidate == current_surah:
+            self.new_surah_candidate_count += 1
+        else:
+            self.new_surah_candidate = current_surah
+            self.new_surah_candidate_count = 1
+
+        return (
+            self.new_surah_candidate_count >= 2
+            and score >= NEW_SURAH_CONFIRM_SCORE
+            and len(words) >= 3
+            and overlap_count >= 2
+        )
 
     def get_last_ayah_in_surah(self, surah):
         rows = quran_df[quran_df["sora"] == surah]
@@ -675,29 +815,51 @@ class SequentialTracker:
                 "display_text": self.last_display_text
             }
 
-        current_surah = best_match["surah"]
-        current_ayah = best_match["ayah"]
-        current_score = best_match["score"]
+        current_surah = int(best_match["surah"])
+        current_ayah = int(best_match["ayah"])
+        current_score = float(best_match["score"])
 
-        # A previously displayed shared opening (for example الم or حم)
-        # is resolved only when a safe ayah from one of its candidate
-        # surahs is confirmed. This avoids guessing the surah too early.
+        # Hard lock: while Fatiha is not complete, no other surah can enter.
+        if (
+            self.phase == FATIHA_LOCKED
+            and current_surah != FATIHA_SURAH
+        ):
+            return {
+                "tracker_decision": "KEEP_LAST_CONFIRMED",
+                "reason": "Fatiha lock rejected another surah",
+                "display_text": self.last_display_text
+            }
+
+        # Hard lock: once the second surah is known, only that surah is valid.
+        if (
+            self.phase == SURAH_LOCKED
+            and self.locked_surah is not None
+            and current_surah != self.locked_surah
+        ):
+            return {
+                "tracker_decision": "KEEP_LAST_CONFIRMED",
+                "reason": (
+                    f"Surah lock rejected {current_surah}; "
+                    f"locked to {self.locked_surah}"
+                ),
+                "display_text": self.last_display_text
+            }
+
+        # Resolve shared opening letters only inside their candidate set.
         if (
             self.pending_candidate_surahs
             and current_surah in self.pending_candidate_surahs
             and current_score >= 85
         ):
             pending_opening = self.pending_opening
-
-            self.last_surah = current_surah
-            self.last_ayah = current_ayah
-            self.last_display_text = display_text
-            self.last_word_end_index = None
-            self.clear_pending_opening()
+            self.lock_new_surah(
+                current_surah,
+                current_ayah,
+                display_text
+            )
 
             return {
-                "tracker_decision":
-                    "ACCEPT_PENDING_OPENING_SURAH",
+                "tracker_decision": "ACCEPT_PENDING_OPENING_SURAH",
                 "reason": (
                     f"Opening {pending_opening} resolved "
                     f"to surah {current_surah}"
@@ -710,70 +872,31 @@ class SequentialTracker:
             self.last_ayah = current_ayah
             self.last_display_text = display_text
             self.last_word_end_index = None
-            self.clear_pending_opening()
+            self._update_phase_after_accept()
 
             return {
                 "tracker_decision": "ACCEPT_FIRST_MATCH",
-                "reason": "First confirmed ayah, surah locked",
+                "reason": "First confirmed ayah inside active lock",
                 "display_text": display_text
             }
 
         if current_surah != self.last_surah:
-            # Recovery مخصوص للصلاة بعد الفاتحة:
-            # أحيانًا Azure يضيّع آخر آية من الفاتحة، فيبقى المتتبع
-            # عند الآية 6 رغم أن الإمام بدأ السورة التالية فعلًا.
-            # إذا كنا وصلنا قرب نهاية الفاتحة وجاءت مطابقة شديدة القوة
-            # من سورة أخرى، نقبل الانتقال مباشرة بدون انتظار إضافي.
             if (
-                self.last_surah == 1
-                and self.last_ayah is not None
-                and self.last_ayah >= 6
-                and current_score >= 95
+                self.phase == WAITING_FOR_NEXT_SURAH
+                and best_match.get("_new_surah_confirmed")
             ):
                 previous_surah = self.last_surah
-
-                self.last_surah = current_surah
-                self.last_ayah = current_ayah
-                self.last_display_text = display_text
-                self.last_word_end_index = None
-                self.clear_pending_opening()
-
-                return {
-                    "tracker_decision":
-                        "ACCEPT_NEW_SURAH_AFTER_FATIHA_RECOVERY",
-                    "reason": (
-                        "High-confidence new surah accepted after "
-                        f"near-complete Fatiha. Previous surah "
-                        f"{previous_surah}, starting from ayah "
-                        f"{current_ayah}"
-                    ),
-                    "display_text": display_text
-                }
-
-            # بعد انتهاء السورة السابقة، نسمح للإمام أن يبدأ
-            # من أي آية مؤكدة في السورة الجديدة، وليس فقط الآية الأولى.
-            #
-            # لا نعوض الآيات التي تسبق أول آية مؤكدة؛ لأن الإمام
-            # قد يكون بدأ فعلًا من منتصف السورة.
-            if (
-                self.is_current_surah_finished()
-                and current_score >= 90
-            ):
-                previous_surah = self.last_surah
-
-                self.last_surah = current_surah
-                self.last_ayah = current_ayah
-                self.last_display_text = display_text
-                self.last_word_end_index = None
-                self.clear_pending_opening()
+                self.lock_new_surah(
+                    current_surah,
+                    current_ayah,
+                    display_text
+                )
 
                 return {
-                    "tracker_decision":
-                        "ACCEPT_NEW_SURAH_FROM_ANY_AYAH",
+                    "tracker_decision": "ACCEPT_NEW_SURAH_CONFIRMED",
                     "reason": (
-                        "New surah accepted after finishing "
-                        f"surah {previous_surah}, starting from "
-                        f"ayah {current_ayah}"
+                        f"New surah {current_surah} confirmed after "
+                        f"surah {previous_surah}"
                     ),
                     "display_text": display_text
                 }
@@ -781,7 +904,7 @@ class SequentialTracker:
             return {
                 "tracker_decision": "KEEP_LAST_CONFIRMED",
                 "reason": (
-                    "Unexpected surah change rejected: "
+                    "Unconfirmed surah change rejected: "
                     f"{self.last_surah} -> {current_surah}"
                 ),
                 "display_text": self.last_display_text
@@ -802,6 +925,7 @@ class SequentialTracker:
             self.last_ayah = current_ayah
             self.last_display_text = display_text
             self.last_word_end_index = None
+            self._update_phase_after_accept()
 
             return {
                 "tracker_decision": "ACCEPT_FORWARD",
@@ -809,16 +933,11 @@ class SequentialTracker:
                 "display_text": display_text
             }
 
-        # إذا رجع الإمام لآية سابقة لتصحيح القراءة،
-        # نقبل الرجوع إذا كانت المطابقة قوية.
         if ayah_diff < 0:
             backward_distance = abs(ayah_diff)
 
             if (
-                (
-                    backward_distance <= 5
-                    and current_score >= 90
-                )
+                (backward_distance <= 5 and current_score >= 90)
                 or current_score >= 98
             ):
                 self.last_ayah = current_ayah
@@ -826,45 +945,46 @@ class SequentialTracker:
                 self.last_word_end_index = None
 
                 return {
-                    "tracker_decision":
-                        "ACCEPT_BACKWARD_REPEAT",
+                    "tracker_decision": "ACCEPT_BACKWARD_REPEAT",
                     "reason": (
                         "Imam repeated a previous ayah. "
-                        f"Moved backward by "
-                        f"{backward_distance} ayah(s)"
+                        f"Moved backward by {backward_distance} ayah(s)"
                     ),
                     "display_text": display_text
                 }
 
             return {
-                "tracker_decision":
-                    "KEEP_LAST_CONFIRMED",
+                "tracker_decision": "KEEP_LAST_CONFIRMED",
                 "reason": (
-                    "Backward jump rejected because "
-                    f"confidence was too low. "
-                    f"Distance={backward_distance}, "
-                    f"score={current_score}"
+                    "Backward jump rejected because confidence was too low. "
+                    f"Distance={backward_distance}, score={current_score}"
                 ),
                 "display_text": self.last_display_text
             }
 
-        if ayah_diff > self.max_forward_jump:
+        # Preserve unlimited ayah catch-up inside the already locked surah.
+        # The caller will return every missing ayah in order.
+        if ayah_diff > self.max_forward_jump and current_score >= 90:
+            self.last_ayah = current_ayah
+            self.last_display_text = display_text
+            self.last_word_end_index = None
+            self._update_phase_after_accept()
+
             return {
-                "tracker_decision":
-                    "KEEP_LAST_CONFIRMED",
+                "tracker_decision": "ACCEPT_FORWARD_CATCH_UP",
                 "reason": (
-                    "Forward jump rejected. Expected ayah "
-                    f"{self.last_ayah + 1}, "
-                    f"but got ayah {current_ayah}"
+                    f"Confirmed forward jump by {ayah_diff} ayahs "
+                    "inside the active surah lock"
                 ),
-                "display_text": self.last_display_text
+                "display_text": display_text
             }
 
         return {
-            "tracker_decision":
-                "KEEP_LAST_CONFIRMED",
-            "reason":
-                "Transition rejected; not updating yet",
+            "tracker_decision": "KEEP_LAST_CONFIRMED",
+            "reason": (
+                "Forward jump rejected. Expected ayah "
+                f"{self.last_ayah + 1}, but got ayah {current_ayah}"
+            ),
             "display_text": self.last_display_text
         }
 
@@ -879,6 +999,14 @@ def process_quran_opening(chunk_text):
     Returns None when the text is not an exact opening-letter alias. Otherwise
     it returns one or more SAFE_TO_DISPLAY messages.
     """
+    # Opening letters are considered only after the active surah has been
+    # completed. They can never break the Fatiha or second-surah lock.
+    if (
+        tracker.phase != WAITING_FOR_NEXT_SURAH
+        and not tracker.pending_candidate_surahs
+    ):
+        return None
+
     canonical_opening = detect_quran_opening(chunk_text)
 
     if canonical_opening is None:
@@ -886,11 +1014,7 @@ def process_quran_opening(chunk_text):
 
     # Surah Ash-Shura can arrive as one Azure result: "حم عسق".
     if canonical_opening == "حم عسق":
-        tracker.last_surah = 42
-        tracker.last_ayah = 2
-        tracker.last_display_text = "عٓسٓقٓ"
-        tracker.last_word_end_index = None
-        tracker.clear_pending_opening()
+        tracker.lock_new_surah(42, 2, "عٓسٓقٓ")
 
         return [
             {
@@ -925,11 +1049,7 @@ def process_quran_opening(chunk_text):
         ):
             return None
 
-        tracker.last_surah = 42
-        tracker.last_ayah = 2
-        tracker.last_display_text = "عٓسٓقٓ"
-        tracker.last_word_end_index = None
-        tracker.clear_pending_opening()
+        tracker.lock_new_surah(42, 2, "عٓسٓقٓ")
 
         return [{
             "mode": "QURAN",
@@ -973,11 +1093,11 @@ def process_quran_opening(chunk_text):
     # A unique opening identifies its surah immediately.
     confirmed_surah = candidate_surahs[0]
 
-    tracker.last_surah = confirmed_surah
-    tracker.last_ayah = 1
-    tracker.last_display_text = display_text
-    tracker.last_word_end_index = None
-    tracker.clear_pending_opening()
+    tracker.lock_new_surah(
+        confirmed_surah,
+        1,
+        display_text
+    )
 
     surah_rows = quran_df[
         quran_df["sora"] == confirmed_surah
@@ -1015,60 +1135,53 @@ def select_current_ayah(
     if not candidates:
         return None
 
-    # When shared opening letters are pending, prefer only their candidate
-    # surahs before considering the previously locked surah.
     if tracker.pending_candidate_surahs:
         pending_candidates = [
             candidate
             for candidate in candidates
-            if candidate["surah"]
-            in tracker.pending_candidate_surahs
+            if candidate["surah"] in tracker.pending_candidate_surahs
         ]
 
-        if pending_candidates:
-            pending_candidates = sorted(
-                pending_candidates,
-                key=lambda item: (
-                    item["score"],
-                    item["overlap_count"]
-                ),
-                reverse=True
-            )
+        if not pending_candidates:
+            return None
 
-            best_pending = pending_candidates[0]
+        pending_candidates.sort(
+            key=lambda item: (item["score"], item["overlap_count"]),
+            reverse=True
+        )
 
-            if best_pending["score"] >= 85:
-                return best_pending
+        best_pending = pending_candidates[0]
+        return best_pending if best_pending["score"] >= 85 else None
 
-    if tracker.last_surah is not None:
+    allowed_surahs = tracker.current_allowed_surahs()
+
+    if allowed_surahs is not None:
+        allowed_set = set(allowed_surahs)
         locked_candidates = [
             candidate
             for candidate in candidates
-            if candidate["surah"] == tracker.last_surah
+            if candidate["surah"] in allowed_set
         ]
 
-        if locked_candidates:
-            locked_candidates = sorted(
-                locked_candidates,
-                key=lambda item: (
-                    item["score"],
-                    item["overlap_count"]
-                ),
-                reverse=True
-            )
+        if not locked_candidates:
+            return None
 
-            best_locked = locked_candidates[0]
+        locked_candidates.sort(
+            key=lambda item: (item["score"], item["overlap_count"]),
+            reverse=True
+        )
 
-            if best_locked["score"] >= locked_surah_min_score:
-                return best_locked
+        best_locked = locked_candidates[0]
+        return (
+            best_locked
+            if best_locked["score"] >= locked_surah_min_score
+            else None
+        )
 
+    # We are deliberately waiting for a new surah. Return only a globally
+    # strong candidate; confirmation happens before tracker transition.
     best_candidate = candidates[0]
-
-    if best_candidate["score"] >= min_score:
-        return best_candidate
-
-    return best_candidate
-
+    return best_candidate if best_candidate["score"] >= min_score else None
 
 def contextual_safety_gate(
     selected_match,
@@ -1633,10 +1746,13 @@ def process_chunk_text(chunk_text):
     if opening_messages is not None:
         return opening_messages
 
-    # 3. Very short ayahs
+    # 3. Very short ayahs, restricted to the active lock.
+    allowed_surahs = tracker.current_allowed_surahs()
+
     short_matches = find_exact_short_ayah_candidates(
         chunk_text,
-        max_words=3
+        max_words=3,
+        allowed_surahs=allowed_surahs
     )
 
     if len(short_matches) == 1:
@@ -1650,6 +1766,29 @@ def process_chunk_text(chunk_text):
         previous_surah = tracker.last_surah
         previous_ayah = tracker.last_ayah
 
+        if (
+            tracker.phase == WAITING_FOR_NEXT_SURAH
+            and selected["surah"] != tracker.last_surah
+            and not tracker.pending_candidate_surahs
+        ):
+            if not tracker.consider_new_surah_candidate(
+                selected,
+                chunk_text,
+                unique_exact_short=True
+            ):
+                return [{
+                    "mode": "QURAN",
+                    "surah": tracker.last_surah,
+                    "ayah": tracker.last_ayah,
+                    "text": None,
+                    "decision": "WAITING_NEW_SURAH_CONFIRMATION",
+                    "safety": "DO_NOT_DISPLAY",
+                    "transcription": chunk_text
+                }]
+
+            selected = dict(selected)
+            selected["_new_surah_confirmed"] = True
+
         tracker_result = tracker.check_transition(
             selected,
             "SAFE_TO_DISPLAY",
@@ -1661,7 +1800,8 @@ def process_chunk_text(chunk_text):
         # إذا قفزنا أكثر من آية داخل السورة نفسها،
         # نرسل الآيات الفائتة بالترتيب.
         if (
-            previous_surah is not None
+            tracker_decision == "ACCEPT_FORWARD_CATCH_UP"
+            and previous_surah is not None
             and previous_ayah is not None
             and selected["surah"] == previous_surah
             and selected["ayah"] > previous_ayah + 1
@@ -1673,8 +1813,6 @@ def process_chunk_text(chunk_text):
             )
 
             if catch_up_messages:
-                tracker.last_surah = selected["surah"]
-                tracker.last_ayah = selected["ayah"]
                 tracker.last_display_text = catch_up_messages[-1]["text"]
                 tracker.last_word_end_index = len(
                     selected["display_text"].split()
@@ -1729,7 +1867,8 @@ def process_chunk_text(chunk_text):
     # 5. Database matching
     locator_result = locate_verse_from_db(
         chunk_text,
-        min_score=85
+        min_score=85,
+        allowed_surahs=tracker.current_allowed_surahs()
     )
 
     selected = select_current_ayah(
@@ -1747,6 +1886,32 @@ def process_chunk_text(chunk_text):
             "decision": "NO_CANDIDATES_KEEP_LAST",
             "safety": "DO_NOT_DISPLAY"
         }]
+
+    if (
+        tracker.phase == WAITING_FOR_NEXT_SURAH
+        and selected["surah"] != tracker.last_surah
+        and not tracker.pending_candidate_surahs
+    ):
+        if not tracker.consider_new_surah_candidate(
+            selected,
+            chunk_text,
+            unique_exact_short=False
+        ):
+            return [{
+                "mode": "QURAN",
+                "surah": tracker.last_surah,
+                "ayah": tracker.last_ayah,
+                "text": None,
+                "decision": "WAITING_NEW_SURAH_CONFIRMATION",
+                "safety": "DO_NOT_DISPLAY",
+                "candidate_surah": selected["surah"],
+                "candidate_ayah": selected["ayah"],
+                "candidate_score": selected["score"],
+                "transcription": chunk_text
+            }]
+
+        selected = dict(selected)
+        selected["_new_surah_confirmed"] = True
 
     # 6. Safety gate and display phrase
     safety_result = contextual_safety_gate(
@@ -1890,7 +2055,8 @@ def process_chunk_text(chunk_text):
     # When a safe result jumps forward within the same surah, return every
     # missing ayah in order, including the newly detected ayah.
     if (
-        safety_result["decision"] == "SAFE_TO_DISPLAY"
+        tracker_result["tracker_decision"] == "ACCEPT_FORWARD_CATCH_UP"
+        and safety_result["decision"] == "SAFE_TO_DISPLAY"
         and previous_surah is not None
         and previous_ayah is not None
         and selected["surah"] == previous_surah
@@ -1903,8 +2069,6 @@ def process_chunk_text(chunk_text):
         )
 
         if catch_up_messages:
-            tracker.last_surah = selected["surah"]
-            tracker.last_ayah = selected["ayah"]
             tracker.last_display_text = catch_up_messages[-1]["text"]
             tracker.last_word_end_index = len(
                 selected["display_text"].split()
@@ -2086,7 +2250,7 @@ def quran_asr_status():
         return {
             "success": True,
             "message": "FastConformer loaded and inference warmed",
-            "server_version": "FC_DIRECT_OLD_LOGIC_V5",
+            "server_version": "FC_LOCKED_OLD_LOGIC_V6",
             "warmup_seconds": round(
                 time.perf_counter() - started,
                 3
@@ -2109,7 +2273,7 @@ def home():
     return {
         "success": True,
         "message": "Quran server is running",
-        "server_version": "FC_DIRECT_OLD_LOGIC_V5",
+        "server_version": "FC_LOCKED_OLD_LOGIC_V6",
         "live_endpoint": "/quran-fastconformer-window",
         "device": DEVICE,
         "audio_model": "Muno459/fastconformer-quran",
@@ -2124,7 +2288,9 @@ def reset_session():
 
     return {
         "success": True,
-        "message": "Quran tracker session reset"
+        "message": "Quran tracker reset; Fatiha lock active",
+        "phase": tracker.phase,
+        "locked_surah": tracker.locked_surah
     }
 class TextMatchRequest(BaseModel):
     text: str
@@ -2237,8 +2403,8 @@ async def quran_fastconformer_window(
             new_text = bridge_result["new_text"]
 
             if new_text:
-                # This is the ONLY Quran matching path. It is the exact
-                # original process_chunk_text + SequentialTracker logic.
+                # This is the only Quran matching path. The old display and
+                # catch-up behavior now runs behind an explicit surah lock.
                 messages = process_chunk_text(new_text)
             else:
                 messages = [{
@@ -2279,8 +2445,12 @@ async def quran_fastconformer_window(
             "result": result,
             "messages": messages,
             "tracker": {
+                "phase": tracker.phase,
+                "locked_surah": tracker.locked_surah,
                 "surah": tracker.last_surah,
                 "ayah": tracker.last_ayah,
+                "pending_opening": tracker.pending_opening,
+                "pending_candidate_surahs": tracker.pending_candidate_surahs,
             },
         }
 
@@ -2288,7 +2458,7 @@ async def quran_fastconformer_window(
         print("FastConformer rolling transcription:", transcription)
         print("New text for old matcher:", new_text)
         print("Bridge reason:", bridge_result["reason"])
-        print("Tracker:", tracker.last_surah, tracker.last_ayah)
+        print("Tracker:", tracker.phase, tracker.locked_surah, tracker.last_surah, tracker.last_ayah)
         print("Inference:", response["inference_seconds"])
         print("=" * 60 + "\n")
 
