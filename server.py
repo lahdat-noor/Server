@@ -40,7 +40,7 @@ MAX_NEW_TOKENS = 35
 MAX_WORD_CATCH_UP_GAP = 8
 
 # Build marker returned in every response so Unity logs prove which server is live.
-SERVER_BUILD = "live-sync-v4.1-20260707"
+SERVER_BUILD = "live-sync-v4.2-20260707"
 
 
 # =========================================================
@@ -798,6 +798,14 @@ class SequentialTracker:
         self.pending_opening = None
         self.pending_candidate_surahs = []
 
+        # Live cursor follows strong Partial results without replacing the
+        # confirmed Final cursor. This keeps continuous recitation moving even
+        # when Azure does not emit a Final between every ayah.
+        self.live_surah = 1
+        self.live_ayah = 1
+        self.live_display_text = None
+        self.live_updated_at = 0.0
+
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
 
@@ -810,6 +818,52 @@ class SequentialTracker:
         self.last_confirmed_at = 0.0
         self.pending_opening = None
         self.pending_candidate_surahs = []
+        self.live_surah = 1
+        self.live_ayah = 1
+        self.live_display_text = None
+        self.live_updated_at = 0.0
+
+    def get_preview_context(self):
+        live_is_recent = (
+            self.live_surah is not None
+            and self.live_ayah is not None
+            and (time.monotonic() - self.live_updated_at) <= 5.0
+        )
+
+        live_is_not_behind = (
+            self.last_surah is None
+            or self.last_ayah is None
+            or self.live_surah != self.last_surah
+            or self.live_ayah >= self.last_ayah
+        )
+
+        if live_is_recent and live_is_not_behind:
+            return self.live_surah, self.live_ayah
+
+        return self.last_surah, self.last_ayah
+
+    def set_live_preview(self, surah, ayah, display_text):
+        if surah is None or ayah is None:
+            return
+
+        # Never move the live cursor backwards from the confirmed position.
+        if (
+            self.last_surah == surah
+            and self.last_ayah is not None
+            and ayah < self.last_ayah
+        ):
+            return
+
+        self.live_surah = int(surah)
+        self.live_ayah = int(ayah)
+        self.live_display_text = display_text
+        self.live_updated_at = time.monotonic()
+
+    def sync_live_to_confirmed(self):
+        self.live_surah = self.last_surah
+        self.live_ayah = self.last_ayah
+        self.live_display_text = self.last_display_text
+        self.live_updated_at = time.monotonic()
 
     def set_pending_opening(self, opening, candidate_surahs):
         self.pending_opening = opening
@@ -1862,11 +1916,20 @@ def _find_cross_ayah_preview(
         if not first_phrase or not second_phrase:
             continue
 
+        first_min_overlap = min(
+            3,
+            len(normalize_arabic(first_row["aya_text_emlaey"]).split())
+        )
+        second_min_overlap = min(
+            3,
+            len(normalize_arabic(second_row["aya_text_emlaey"]).split())
+        )
+
         if (
-            first_score["score"] < 80
-            or second_score["score"] < 80
-            or first_score["overlap_count"] < 2
-            or second_score["overlap_count"] < 2
+            first_score["score"] < 72
+            or second_score["score"] < 72
+            or first_score["overlap_count"] < first_min_overlap
+            or second_score["overlap_count"] < second_min_overlap
         ):
             continue
 
@@ -1946,8 +2009,20 @@ def process_preview_text(chunk_text):
     if opening_messages is not None:
         return opening_messages
 
-    normalized_input = normalize_arabic(chunk_text)
-    input_words = normalized_input.split()
+    normalized_full_input = normalize_arabic(chunk_text)
+    full_input_words = normalized_full_input.split()
+
+    # Azure Partials grow while the imam keeps reciting. Match only the newest
+    # words so an old ayah at the beginning of the Partial cannot hold the
+    # server back. The original full transcription is still returned in logs.
+    if len(full_input_words) > 14:
+        input_words = full_input_words[-14:]
+        matching_text = " ".join(input_words)
+        normalized_input = matching_text
+    else:
+        input_words = full_input_words
+        matching_text = chunk_text
+        normalized_input = normalized_full_input
 
     if len(input_words) < 2 or len(normalized_input) < 6:
         return [{
@@ -1961,6 +2036,7 @@ def process_preview_text(chunk_text):
         }]
 
     contextual_candidates = []
+    context_surah, context_ayah = tracker.get_preview_context()
 
     if tracker.pending_candidate_surahs:
         candidate_rows = quran_df[
@@ -1970,14 +2046,14 @@ def process_preview_text(chunk_text):
             & (quran_df["aya_no"] <= 4)
         ]
     elif (
-        tracker.last_surah is not None
-        and tracker.last_ayah is not None
+        context_surah is not None
+        and context_ayah is not None
     ):
-        from_ayah = max(1, tracker.last_ayah)
-        to_ayah = tracker.last_ayah + 2
+        from_ayah = max(1, context_ayah)
+        to_ayah = context_ayah + 2
 
         candidate_rows = quran_df[
-            (quran_df["sora"] == tracker.last_surah)
+            (quran_df["sora"] == context_surah)
             & (quran_df["aya_no"] >= from_ayah)
             & (quran_df["aya_no"] <= to_ayah)
         ]
@@ -2015,10 +2091,10 @@ def process_preview_text(chunk_text):
         )
         is_exact_ayah = normalized_input == candidate_normalized
 
-        if tracker.last_ayah is None:
+        if context_ayah is None:
             ayah_diff = 0
         else:
-            ayah_diff = candidate["ayah"] - tracker.last_ayah
+            ayah_diff = candidate["ayah"] - context_ayah
 
         if tracker.pending_candidate_surahs:
             if score >= 88 and overlap >= 2:
@@ -2086,15 +2162,15 @@ def process_preview_text(chunk_text):
     cross_preview = None
 
     if (
-        tracker.last_surah is not None
-        and tracker.last_ayah is not None
+        context_surah is not None
+        and context_ayah is not None
     ):
         cross_preview = _find_cross_ayah_preview(
-            chunk_text,
+            matching_text,
             normalized_input,
             input_words,
-            tracker.last_surah,
-            tracker.last_ayah
+            context_surah,
+            context_ayah
         )
 
     if (
@@ -2106,6 +2182,12 @@ def process_preview_text(chunk_text):
                 > selected["score"] + 1.5
         )
     ):
+        tracker.set_live_preview(
+            cross_preview["surah"],
+            cross_preview["ayah"],
+            cross_preview["text"].split("\n")[-1]
+        )
+
         return [{
             "mode": "QURAN",
             "surah": cross_preview["surah"],
@@ -2169,14 +2251,14 @@ def process_preview_text(chunk_text):
 
     display_text = (
         _get_preview_phrase_from_row(
-            chunk_text,
+            matching_text,
             selected_row,
             max_words=8,
             min_match_words=2
         )
         if selected_row is not None
         else get_preview_display_phrase(
-            chunk_text,
+            matching_text,
             official_display,
             max_words=8,
             min_match_words=2
@@ -2195,7 +2277,7 @@ def process_preview_text(chunk_text):
             confirmed_start,
             confirmed_end
         ) = get_confirmed_display_phrase_with_span(
-            chunk_text,
+            matching_text,
             official_display,
             max_words=12,
             min_match_words=2
@@ -2222,14 +2304,20 @@ def process_preview_text(chunk_text):
     # before the current partial. The confirmed tracker still waits for Final.
     if (
         selected_diff == 2
-        and tracker.last_surah == selected["surah"]
-        and tracker.last_ayah is not None
+        and context_surah == selected["surah"]
+        and context_ayah is not None
     ):
         messages = get_missing_ayahs_for_display(
             surah=selected["surah"],
-            from_ayah=tracker.last_ayah,
+            from_ayah=context_ayah,
             to_ayah=selected["ayah"],
             current_display_text=display_text
+        )
+
+        tracker.set_live_preview(
+            selected["surah"],
+            selected["ayah"],
+            display_text
         )
 
         return combine_catch_up_messages(
@@ -2238,6 +2326,12 @@ def process_preview_text(chunk_text):
             selected["score"],
             decision="PARTIAL_CATCH_UP_COMBINED"
         )
+
+    tracker.set_live_preview(
+        selected["surah"],
+        selected["ayah"],
+        display_text
+    )
 
     return [{
         "mode": "QURAN",
@@ -2368,6 +2462,81 @@ def transcribe_quran_audio(audio_path):
 # Process one live chunk using the Colab pipeline
 # =========================================================
 
+def confirm_recent_live_preview_from_final(chunk_text):
+    """Advance the confirmed cursor when a recent safe Partial already showed
+    the correct ayah but Azure's Final contains a small word corruption.
+    Nothing is displayed again; this only prevents the tracker from sticking.
+    """
+    if (
+        tracker.live_surah is None
+        or tracker.live_ayah is None
+        or tracker.live_updated_at <= 0
+        or (time.monotonic() - tracker.live_updated_at) > 5.0
+    ):
+        return None
+
+    if (
+        tracker.last_surah == tracker.live_surah
+        and tracker.last_ayah is not None
+        and tracker.live_ayah <= tracker.last_ayah
+    ):
+        return None
+
+    rows = quran_df[
+        (quran_df["sora"] == tracker.live_surah)
+        & (quran_df["aya_no"] == tracker.live_ayah)
+    ]
+
+    if rows.empty:
+        return None
+
+    normalized_input = normalize_arabic(chunk_text)
+    input_words = normalized_input.split()
+
+    if len(input_words) < 3:
+        return None
+
+    candidate = _score_preview_candidate(
+        normalized_input,
+        input_words,
+        rows.iloc[0]
+    )
+
+    forward_distance = (
+        tracker.live_ayah - tracker.last_ayah
+        if tracker.last_surah == tracker.live_surah
+        and tracker.last_ayah is not None
+        else 0
+    )
+
+    if (
+        candidate["score"] < 78
+        or candidate["overlap_count"] < 3
+        or forward_distance > 3
+    ):
+        return None
+
+    tracker.last_surah = tracker.live_surah
+    tracker.last_ayah = tracker.live_ayah
+    tracker.last_display_text = tracker.live_display_text
+    tracker.last_word_end_index = len(
+        (tracker.live_display_text or "").split()
+    ) or None
+    tracker.last_confirmed_at = time.monotonic()
+    tracker.sync_live_to_confirmed()
+
+    return {
+        "mode": "QURAN",
+        "surah": tracker.last_surah,
+        "ayah": tracker.last_ayah,
+        "text": None,
+        "decision": "FINAL_CONFIRMED_FROM_LIVE_PARTIAL",
+        "safety": "DO_NOT_DISPLAY",
+        "score": candidate["score"],
+        "transcription": chunk_text
+    }
+
+
 def process_chunk_text(chunk_text):
     """
     Processes one Final Azure result and returns ordered display messages.
@@ -2464,6 +2633,7 @@ def process_chunk_text(chunk_text):
                     display_phrase.split()
                 )
                 tracker.last_confirmed_at = time.monotonic()
+                tracker.sync_live_to_confirmed()
 
                 return combine_catch_up_messages(
                     catch_up_messages,
@@ -2484,6 +2654,7 @@ def process_chunk_text(chunk_text):
                 display_phrase.split()
             )
             tracker.last_confirmed_at = time.monotonic()
+            tracker.sync_live_to_confirmed()
 
         message = build_quran_json(
             selected,
@@ -2529,6 +2700,13 @@ def process_chunk_text(chunk_text):
     )
 
     if selected is None:
+        live_confirmation = confirm_recent_live_preview_from_final(
+            chunk_text
+        )
+
+        if live_confirmation is not None:
+            return [live_confirmation]
+
         return [{
             "mode": "QURAN",
             "surah": tracker.last_surah,
@@ -2569,6 +2747,13 @@ def process_chunk_text(chunk_text):
         or matched_start is None
         or matched_end is None
     ):
+        live_confirmation = confirm_recent_live_preview_from_final(
+            chunk_text
+        )
+
+        if live_confirmation is not None:
+            return [live_confirmation]
+
         return [{
             "mode": "QURAN",
             "surah": tracker.last_surah,
@@ -2689,6 +2874,7 @@ def process_chunk_text(chunk_text):
             tracker.last_display_text = display_phrase
             tracker.last_word_end_index = display_end
             tracker.last_confirmed_at = time.monotonic()
+            tracker.sync_live_to_confirmed()
 
             return combine_catch_up_messages(
                 catch_up_messages,
@@ -2718,6 +2904,7 @@ def process_chunk_text(chunk_text):
 
         tracker.last_display_text = display_phrase
         tracker.last_confirmed_at = time.monotonic()
+        tracker.sync_live_to_confirmed()
 
     message = build_quran_json(
         selected,
