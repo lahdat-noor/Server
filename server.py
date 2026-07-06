@@ -1383,7 +1383,7 @@ def process_preview_text(chunk_text):
         and tracker.last_ayah is not None
     ):
         from_ayah = max(1, tracker.last_ayah)
-to_ayah = tracker.last_ayah + 1
+        to_ayah = tracker.last_ayah + 3
 
         candidate_rows = quran_df[
             (quran_df["sora"] == tracker.last_surah)
