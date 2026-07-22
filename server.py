@@ -3868,34 +3868,33 @@ def process_chunk_text(chunk_text):
             if tracker_decision == "KEEP_LAST_CONFIRMED"
             else "SAFE_TO_DISPLAY"
         )
-
         message = build_quran_json(
             selected,
             tracker_result["display_text"],
             final_safety,
             tracker_decision
         )
-message["score"] = selected["score"]
-message["transcription"] = chunk_text
 
-# Diagnostic information only.
-# Unity will log these fields, but they must never be displayed
-# directly on the glasses.
-message["overlap_count"] = int(
-    selected.get("overlap_count", 0)
-)
+        message["score"] = selected["score"]
+        message["transcription"] = chunk_text
 
-message["safety_reason"] = safety_result.get(
-    "reason",
-    ""
-)
+        message["overlap_count"] = int(
+            selected.get("overlap_count", 0)
+        )
 
-message["tracker_reason"] = tracker_result.get(
-    "reason",
-    ""
-)
+        message["safety_reason"] = (
+            "Exact short ayah match"
+            if final_safety == "SAFE_TO_DISPLAY"
+            else "Short ayah transition rejected"
+        )
 
-return [message]
+        message["tracker_reason"] = tracker_result.get(
+            "reason",
+            ""
+        )
+
+        return [message]
+
     if len(short_matches) > 1:
         return [{
             "mode": "QURAN",
