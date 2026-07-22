@@ -1972,12 +1972,26 @@ def process_chunk_text(chunk_text):
 
     if word_catch_up and final_safety == "SAFE_TO_DISPLAY":
         message["decision"] = "WORD_CATCH_UP_DISPLAY"
-
     message["score"] = selected["score"]
     message["transcription"] = chunk_text
 
-    return [message]
+    # Diagnostic information only.
+    # These values are logged in Unity and are never shown on the glasses.
+    message["overlap_count"] = int(
+        selected.get("overlap_count", 0)
+    )
 
+    message["safety_reason"] = safety_result.get(
+        "reason",
+        ""
+    )
+
+    message["tracker_reason"] = tracker_result.get(
+        "reason",
+        ""
+    )
+
+    return [message]
 
 # =========================================================
 # FastAPI server
