@@ -123,7 +123,7 @@ def contains_basmala(text):
 
 
 def get_basmala_display():
-    return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
+    return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
 
 
 # =========================================================
@@ -316,7 +316,7 @@ def clean_display_text_for_recitation(display_text, transcribed_text):
         return get_basmala_display()
 
     cleaned_text = original_display_text.replace(
-        "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
+        "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
         ""
     ).strip()
 
@@ -653,8 +653,12 @@ def get_display_phrase_with_span(
 
 def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
     """
-    Returns the official Quran text for every missing ayah after the last
-    displayed ayah and through the newly detected ayah.
+    Returns every missing ayah using official Quran database text.
+
+    Every Catch-up ayah is displayed completely because the system is
+    restoring an ordered ayah gap, not tracking progress inside one long
+    ayah. Also includes the canonical/display split and word-span fields so
+    Catch-up messages carry the same response shape as normal messages.
     """
     rows = quran_df[
         (quran_df["sora"] == surah)
@@ -665,12 +669,24 @@ def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
     messages = []
 
     for _, row in rows.iterrows():
+        official_text = row["aya_text_tashkil"]
+        word_count = len(str(official_text).split())
+
         messages.append({
             "mode": "QURAN",
             "surah": int(row["sora"]),
             "surah_name": row["sora_name_ar"],
             "ayah": int(row["aya_no"]),
-            "text": row["aya_text_tashkil"],
+
+            # Keep Unity compatibility.
+            "text": official_text,
+
+            "display_text": official_text,
+            "canonical_text": official_text,
+            "matched_start_word": 0,
+            "matched_end_word": word_count,
+            "display_mode": "FULL_AYAH",
+
             "decision": "CATCH_UP_DISPLAY",
             "safety": "SAFE_TO_DISPLAY"
         })
@@ -1305,18 +1321,61 @@ def contextual_safety_gate(
         "best_score": score
     }
 
+
 def build_quran_json(
     selected_match,
     final_display,
     safety_decision,
-    tracker_decision
+    tracker_decision,
+    canonical_text=None,
+    matched_start_word=None,
+    matched_end_word=None,
+    display_mode="FULL_AYAH"
 ):
+    """
+    Builds one Quran display message.
+
+    text:
+        Backward-compatible field currently used by Unity. Always equal to
+        display_text.
+
+    display_text:
+        The exact official Quran text that should currently appear on the
+        glasses (may be a partial progressive section for a long ayah).
+
+    canonical_text:
+        The complete official ayah text from quran.db, regardless of how
+        much of it is currently shown in display_text.
+
+    matched_start_word / matched_end_word:
+        Internal word-span information used for tracking only. These
+        indexes are never shown to the worshipper.
+
+    display_mode:
+        "FULL_AYAH" or "PROGRESSIVE_LONG_AYAH".
+    """
+
+    resolved_canonical = (
+        canonical_text
+        if canonical_text is not None
+        else final_display
+    )
+
     if selected_match is None:
         return {
             "mode": "QURAN",
             "surah": None,
             "ayah": None,
+
+            # Keep Unity compatibility.
             "text": final_display,
+
+            "display_text": final_display,
+            "canonical_text": resolved_canonical,
+            "matched_start_word": matched_start_word,
+            "matched_end_word": matched_end_word,
+            "display_mode": display_mode,
+
             "decision": tracker_decision,
             "safety": safety_decision
         }
@@ -1326,7 +1385,16 @@ def build_quran_json(
         "surah": selected_match["surah"],
         "surah_name": selected_match["surah_name"],
         "ayah": selected_match["ayah"],
+
+        # Keep Unity compatibility.
         "text": final_display,
+
+        "display_text": final_display,
+        "canonical_text": resolved_canonical,
+        "matched_start_word": matched_start_word,
+        "matched_end_word": matched_end_word,
+        "display_mode": display_mode,
+
         "decision": tracker_decision,
         "safety": safety_decision
     }
@@ -1872,11 +1940,18 @@ def process_chunk_text(chunk_text):
             if tracker_decision == "KEEP_LAST_CONFIRMED"
             else "SAFE_TO_DISPLAY"
         )
+
         message = build_quran_json(
             selected,
             tracker_result["display_text"],
             final_safety,
-            tracker_decision
+            tracker_decision,
+            canonical_text=selected["display_text"],
+            matched_start_word=0,
+            matched_end_word=len(
+                str(selected["display_text"]).split()
+            ),
+            display_mode="FULL_AYAH"
         )
 
         message["score"] = selected["score"]
@@ -2175,7 +2250,15 @@ def process_chunk_text(chunk_text):
         selected,
         tracker_result["display_text"],
         final_safety,
-        tracker_result["tracker_decision"]
+        tracker_result["tracker_decision"],
+        canonical_text=clean_display,
+        matched_start_word=display_start,
+        matched_end_word=display_end,
+        display_mode=(
+            "PROGRESSIVE_LONG_AYAH"
+            if is_long_ayah
+            else "FULL_AYAH"
+        )
     )
 
     if word_catch_up and final_safety == "SAFE_TO_DISPLAY":
