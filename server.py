@@ -1015,7 +1015,10 @@ def process_quran_opening(chunk_text):
     Handles all Quran opening-letter forms before the normal short-text gate.
 
     Returns None when the text is not an exact opening-letter alias. Otherwise
-    it returns one or more SAFE_TO_DISPLAY messages.
+    it returns one or more SAFE_TO_DISPLAY messages, using the same response
+    contract as normal Quran matches (display_text/canonical_text/word span/
+    display_mode), even though opening letters are always shown complete and
+    at once.
     """
     canonical_opening = detect_quran_opening(chunk_text)
 
@@ -1037,6 +1040,11 @@ def process_quran_opening(chunk_text):
                 "surah_name": "الشورى",
                 "ayah": 1,
                 "text": "حمٓ",
+                "display_text": "حمٓ",
+                "canonical_text": "حمٓ",
+                "matched_start_word": 0,
+                "matched_end_word": len("حمٓ".split()),
+                "display_mode": "FULL_AYAH",
                 "decision": "OPENING_LETTERS_CONFIRMED",
                 "safety": "SAFE_TO_DISPLAY",
                 "score": 100.0,
@@ -1048,6 +1056,11 @@ def process_quran_opening(chunk_text):
                 "surah_name": "الشورى",
                 "ayah": 2,
                 "text": "عٓسٓقٓ",
+                "display_text": "عٓسٓقٓ",
+                "canonical_text": "عٓسٓقٓ",
+                "matched_start_word": 0,
+                "matched_end_word": len("عٓسٓقٓ".split()),
+                "display_mode": "FULL_AYAH",
                 "decision": "OPENING_LETTERS_CONFIRMED",
                 "safety": "SAFE_TO_DISPLAY",
                 "score": 100.0,
@@ -1075,6 +1088,11 @@ def process_quran_opening(chunk_text):
             "surah_name": "الشورى",
             "ayah": 2,
             "text": "عٓسٓقٓ",
+            "display_text": "عٓسٓقٓ",
+            "canonical_text": "عٓسٓقٓ",
+            "matched_start_word": 0,
+            "matched_end_word": len("عٓسٓقٓ".split()),
+            "display_mode": "FULL_AYAH",
             "decision": "OPENING_LETTERS_CONFIRMED",
             "safety": "SAFE_TO_DISPLAY",
             "score": 100.0,
@@ -1102,6 +1120,11 @@ def process_quran_opening(chunk_text):
             "surah": None,
             "ayah": 1,
             "text": display_text,
+            "display_text": display_text,
+            "canonical_text": display_text,
+            "matched_start_word": 0,
+            "matched_end_word": len(str(display_text).split()),
+            "display_mode": "FULL_AYAH",
             "decision": "OPENING_LETTERS_PENDING_SURAH",
             "safety": "SAFE_TO_DISPLAY",
             "score": 100.0,
@@ -1133,6 +1156,11 @@ def process_quran_opening(chunk_text):
         "surah_name": surah_name,
         "ayah": 1,
         "text": display_text,
+        "display_text": display_text,
+        "canonical_text": display_text,
+        "matched_start_word": 0,
+        "matched_end_word": len(str(display_text).split()),
+        "display_mode": "FULL_AYAH",
         "decision": "OPENING_LETTERS_CONFIRMED",
         "safety": "SAFE_TO_DISPLAY",
         "score": 100.0,
@@ -1887,11 +1915,18 @@ def process_chunk_text(chunk_text):
 
     # 1. Basmala
     if contains_basmala(chunk_text):
+        basmala_text = get_basmala_display()
+
         return [{
             "mode": "QURAN",
             "surah": None,
             "ayah": None,
-            "text": get_basmala_display(),
+            "text": basmala_text,
+            "display_text": basmala_text,
+            "canonical_text": basmala_text,
+            "matched_start_word": 0,
+            "matched_end_word": len(str(basmala_text).split()),
+            "display_mode": "FULL_PHRASE",
             "decision": "BASMALA_DISPLAY",
             "safety": "SAFE_TO_DISPLAY"
         }]
