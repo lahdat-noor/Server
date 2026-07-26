@@ -200,6 +200,10 @@ def clean_text_for_quran_word_index(text, surah, ayah):
     if surah == 1 and ayah == 1:
         return original_text
 
+    # Only the first ayah of a surah may contain a database-prefixed basmala.
+    if ayah != 1:
+        return original_text
+
     normalized_text = normalize_arabic(original_text)
     normalized_basmala = normalize_arabic(
         "بسم الله الرحمن الرحيم"
