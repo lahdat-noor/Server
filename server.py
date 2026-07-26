@@ -188,8 +188,215 @@ def split_quran_display_words(text):
     return display_words
 
 
+def clean_text_for_quran_word_index(text, surah, ayah):
+    """
+    Removes a database-prefixed basmala from the first ayah
+    while preserving Al-Fatiha's basmala as ayah 1.
+    """
+
+    original_text = str(text).strip()
+
+    # In Al-Fatiha, the basmala is the actual first ayah.
+    if surah == 1 and ayah == 1:
+        return original_text
+
+    normalized_text = normalize_arabic(original_text)
+    normalized_basmala = normalize_arabic(
+        "بسم الله الرحمن الرحيم"
+    )
+
+    if normalized_text.startswith(normalized_basmala):
+        original_words = original_text.split()
+
+        return " ".join(
+            original_words[4:]
+        ).strip()
+
+    return original_text
+
+
 # =========================================================
-# Quran opening letters (Al-Huruf Al-Muqatta'ah)
+# Continuous Quran Span Locator (EXPERIMENTAL)
+#
+# This section builds a flat, ordered sequence of every Quran word and a
+# trial function that locates a contiguous span across ayah boundaries.
+#
+# It is intentionally NOT wired into locate_verse_from_db,
+# contextual_safety_gate, SequentialTracker, or any display path yet.
+# It exists only so it can be tested on its own, through the isolated
+# /test-continuous-locator endpoint below.
+# =========================================================
+
+def _build_quran_word_sequence():
+    """
+    Builds one flat, ordered list covering every word in the whole Quran.
+
+    Each entry uses the same pause-mark-safe word splitting as the display
+    logic (split_quran_display_words), so a word entry here always matches
+    one unit a worshipper would see on the glasses. word_index restarts at
+    0 for every new ayah.
+    """
+    word_sequence = []
+
+    for _, row in quran_df.iterrows():
+        surah = int(row["sora"])
+        ayah = int(row["aya_no"])
+
+        index_text = clean_text_for_quran_word_index(
+            row["aya_text_emlaey"],
+            surah,
+            ayah
+        )
+
+        ayah_words = split_quran_display_words(
+            index_text
+        )
+
+        for word_index, word in enumerate(ayah_words):
+            word_sequence.append({
+                "word": word,
+                "normalized_word": normalize_arabic(word),
+                "surah": surah,
+                "ayah": ayah,
+                "word_index": word_index
+            })
+
+    return word_sequence
+
+
+def _build_quran_word_position_index(word_sequence):
+    """
+    Maps every normalized Quran word to every global position where it
+    occurs, so a search can jump straight to candidate starting points
+    instead of scanning the whole Quran linearly for every request.
+    """
+    position_index = {}
+
+    for position, entry in enumerate(word_sequence):
+        normalized_word = entry["normalized_word"]
+
+        if not normalized_word:
+            continue
+
+        position_index.setdefault(normalized_word, []).append(position)
+
+    return position_index
+
+
+print("Building continuous Quran word sequence...")
+
+QURAN_WORD_SEQUENCE = _build_quran_word_sequence()
+QURAN_WORD_POSITION_INDEX = _build_quran_word_position_index(
+    QURAN_WORD_SEQUENCE
+)
+
+print(
+    "Continuous Quran word sequence built: "
+    f"{len(QURAN_WORD_SEQUENCE)} words, "
+    f"{len(QURAN_WORD_POSITION_INDEX)} unique word forms"
+)
+
+
+def locate_continuous_quran_span(transcribed_text, min_match_words=2):
+    """
+    Finds the longest contiguous run of Quran words that matches the start
+    of the transcribed text, anchored at every occurrence of its first word.
+
+    This is a trial implementation:
+    - It requires an exact normalized-word match for every matched word
+      (no fuzziness yet).
+    - It always anchors on the FIRST input word and extends forward; it
+      does not yet try shifting the anchor if the first word is itself a
+      transcription error.
+    - It ignores tracker context entirely and always searches the whole
+      Quran, exactly like a cold LOCATING state.
+
+    Returns None when fewer than min_match_words consecutive words match.
+    Otherwise returns the start/end surah, ayah, and in-ayah word index of
+    the matched span, plus how many words matched.
+    """
+    normalized_input = normalize_arabic(transcribed_text)
+    input_words = normalized_input.split()
+
+    if not input_words:
+        return None
+
+    first_word = input_words[0]
+    candidate_start_positions = QURAN_WORD_POSITION_INDEX.get(
+        first_word,
+        []
+    )
+
+    best_match = None
+
+    for start_position in candidate_start_positions:
+        matched_length = 0
+        current_position = start_position
+
+        start_surah = QURAN_WORD_SEQUENCE[
+            start_position
+        ]["surah"]
+
+        for input_word in input_words:
+            if current_position >= len(QURAN_WORD_SEQUENCE):
+                break
+
+            candidate_entry = QURAN_WORD_SEQUENCE[
+                current_position
+            ]
+
+            # A continuous recitation span may cross ayahs,
+            # but it must never cross from one surah to another.
+            if candidate_entry["surah"] != start_surah:
+                break
+
+            candidate_word = candidate_entry[
+                "normalized_word"
+            ]
+
+            if candidate_word != input_word:
+                break
+
+            matched_length += 1
+            current_position += 1
+
+        if matched_length < min_match_words:
+            continue
+
+        if (
+            best_match is None
+            or matched_length > best_match["matched_length"]
+        ):
+            best_match = {
+                "start_position": start_position,
+                "matched_length": matched_length
+            }
+
+    if best_match is None:
+        return None
+
+    start_entry = QURAN_WORD_SEQUENCE[
+        best_match["start_position"]
+    ]
+
+    end_entry = QURAN_WORD_SEQUENCE[
+        best_match["start_position"]
+        + best_match["matched_length"]
+        - 1
+    ]
+
+    return {
+        "start_surah": start_entry["surah"],
+        "start_ayah": start_entry["ayah"],
+        "start_word": start_entry["word_index"],
+        "end_surah": end_entry["surah"],
+        "end_ayah": end_entry["ayah"],
+        "end_word": end_entry["word_index"],
+        "matched_word_count": best_match["matched_length"],
+        "total_input_words": len(input_words)
+    }
+
+
 # =========================================================
 
 # All 14 opening-letter forms found at the beginnings of 29 surahs.
@@ -2468,6 +2675,57 @@ def reset_session():
         "success": True,
         "message": "Quran tracker session reset"
     }
+
+
+class ContinuousLocatorTestRequest(BaseModel):
+    text: str
+    min_match_words: int = 2
+
+
+@app.post("/test-continuous-locator")
+def test_continuous_locator(request: ContinuousLocatorTestRequest):
+    """
+    Isolated test endpoint for the experimental Continuous Span Locator.
+
+    This NEVER touches the tracker, the safety gate, or any display path.
+    It only calls locate_continuous_quran_span directly so it can be
+    verified on its own before being wired into LOCATING/TRACKING.
+    """
+    try:
+        received_text = request.text.strip()
+
+        if not received_text:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": "Received text is empty"
+                }
+            )
+
+        span_result = locate_continuous_quran_span(
+            received_text,
+            min_match_words=request.min_match_words
+        )
+
+        return {
+            "success": True,
+            "received_text": received_text,
+            "span": span_result
+        }
+
+    except Exception as error:
+        print("Continuous locator test error:", error)
+
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "error": str(error)
+            }
+        )
+
+
 class TextMatchRequest(BaseModel):
     text: str
     is_final: bool = True
