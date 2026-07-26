@@ -1928,7 +1928,13 @@ def process_chunk_text(chunk_text):
             "matched_end_word": len(str(basmala_text).split()),
             "display_mode": "FULL_PHRASE",
             "decision": "BASMALA_DISPLAY",
-            "safety": "SAFE_TO_DISPLAY"
+            "safety": "SAFE_TO_DISPLAY",
+            "score": 100.0,
+            "overlap_count": len(
+                normalize_arabic(basmala_text).split()
+            ),
+            "safety_reason": "Exact basmala phrase detected",
+            "tracker_reason": ""
         }]
 
     # 2. Quran opening letters
