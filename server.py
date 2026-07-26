@@ -3,6 +3,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from difflib import SequenceMatcher
 
 import librosa
@@ -90,13 +91,26 @@ print(f"Total Quran ayahs loaded: {len(quran_df)}")
 # =========================================================
 
 def normalize_arabic(text):
+    """
+    Normalizes Arabic for matching only.
+
+    The official Quran display text remains unchanged and fully
+    vocalized. This function removes combining marks such as
+    tashkeel, dagger alif, and other Quranic pronunciation marks.
+    """
+
     text = str(text)
 
-    arabic_diacritics = re.compile(r"""
-        ّ | َ | ً | ُ | ٌ | ِ | ٍ | ْ | ـ
-    """, re.VERBOSE)
+    # Remove all Unicode non-spacing marks:
+    # fatha, kasra, shadda, sukun, dagger alif, Quranic marks, etc.
+    text = "".join(
+        character
+        for character in text
+        if unicodedata.category(character) != "Mn"
+    )
 
-    text = re.sub(arabic_diacritics, "", text)
+    text = text.replace("ـ", "")
+
     text = text.replace("أ", "ا")
     text = text.replace("إ", "ا")
     text = text.replace("آ", "ا")
@@ -104,8 +118,17 @@ def normalize_arabic(text):
     text = text.replace("ى", "ي")
     text = text.replace("ة", "ه")
 
-    text = re.sub(r"[^\u0600-\u06FF\s]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"[^\u0600-\u06FF\s]",
+        " ",
+        text
+    )
+
+    text = re.sub(
+        r"\s+",
+        " ",
+        text
+    ).strip()
 
     return text
 
