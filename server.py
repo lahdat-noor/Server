@@ -308,37 +308,52 @@ def is_reliable_chunk_text(text, min_words=2):
     return True
 
 
-def clean_display_text_for_recitation(display_text, transcribed_text):
+def clean_display_text_for_recitation(
+    display_text,
+    transcribed_text
+):
+    """
+    Removes a database-prefixed basmala when the imam did not
+    recite it in the current chunk.
+
+    Comparison is done using normalized Arabic so differences
+    in diacritics do not prevent detection. The check is purely
+    textual (does the official text actually start with the
+    basmala?), not based on ayah number — this keeps surahs whose
+    first ayah has no basmala (for example At-Tawbah) unaffected.
+    """
+
     original_display_text = str(display_text).strip()
 
-    # إذا التقط المودل البسملة كاملة، نعرض النص الرسمي مباشرة
+    # إذا المودل التقط البسملة فعلًا، نعرضها رسميًا.
     if contains_basmala(transcribed_text):
         return get_basmala_display()
 
-    cleaned_text = original_display_text.replace(
-        "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
-        ""
-    ).strip()
+    normalized_original = normalize_arabic(
+        original_display_text
+    )
+    normalized_basmala = normalize_arabic(
+        "بسم الله الرحمن الرحيم"
+    )
 
-    cleaned_text = cleaned_text.replace(
-        "بسم الله الرحمن الرحيم",
-        ""
-    ).strip()
-
-    # إذا كانت الآية نفسها هي البسملة، لا نرجع نصًا فارغًا
-    if not cleaned_text:
-        normalized_original = normalize_arabic(
-            original_display_text
+    # بعض آيات بداية السور تكون البسملة مضافة في أول النص داخل الداتا بيس.
+    if normalized_original.startswith(normalized_basmala):
+        original_words = original_display_text.split()
+        basmala_word_count = len(
+            "بسم الله الرحمن الرحيم".split()
         )
 
-        normalized_basmala = normalize_arabic(
-            "بسم الله الرحمن الرحيم"
-        )
+        cleaned_text = " ".join(
+            original_words[basmala_word_count:]
+        ).strip()
 
-        if normalized_original == normalized_basmala:
+        # إذا كان النص نفسه هو البسملة فقط، لا نرجع نصًا فارغًا.
+        if not cleaned_text:
             return get_basmala_display()
 
-    return cleaned_text
+        return cleaned_text
+
+    return original_display_text
 
 
 # =========================================================
@@ -1946,10 +1961,10 @@ def process_chunk_text(chunk_text):
             tracker_result["display_text"],
             final_safety,
             tracker_decision,
-            canonical_text=selected["display_text"],
+            canonical_text=display_phrase,
             matched_start_word=0,
             matched_end_word=len(
-                str(selected["display_text"]).split()
+                str(display_phrase).split()
             ),
             display_mode="FULL_AYAH"
         )
@@ -2132,6 +2147,10 @@ def process_chunk_text(chunk_text):
             clean_display,
             max_words=10
         )
+
+        # الآية القصيرة أو المتوسطة تظهر كاملة.
+        display_start = 0
+        display_end = len(official_words)
 
     word_catch_up = False
 
