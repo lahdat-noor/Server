@@ -149,6 +149,45 @@ def get_basmala_display():
     return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
 
 
+def split_quran_display_words(text):
+    """
+    Splits official Quran display text into real Quran words.
+
+    Standalone pause and recitation marks are attached to the
+    previous word instead of being counted as separate words.
+    """
+
+    display_words = []
+    leading_marks = []
+
+    for token in str(text).strip().split():
+        normalized_token = normalize_arabic(token)
+
+        has_letter = any(
+            unicodedata.category(character).startswith("L")
+            for character in normalized_token
+        )
+
+        if has_letter:
+            if leading_marks:
+                token = " ".join(
+                    leading_marks + [token]
+                )
+                leading_marks = []
+
+            display_words.append(token)
+
+        elif display_words:
+            display_words[-1] = (
+                f"{display_words[-1]} {token}"
+            )
+
+        else:
+            leading_marks.append(token)
+
+    return display_words
+
+
 # =========================================================
 # Quran opening letters (Al-Huruf Al-Muqatta'ah)
 # =========================================================
@@ -573,7 +612,9 @@ def get_display_phrase(
     min_words=4,
     min_match_words=2
 ):
-    official_words = official_display_text.split()
+    official_words = split_quran_display_words(
+        official_display_text
+    )
     official_norm_words = [
         normalize_arabic(word)
         for word in official_words
@@ -638,7 +679,9 @@ def get_display_phrase_with_span(
     word span cannot be identified, both indexes are returned as None so the
     existing display behavior remains unchanged.
     """
-    official_words = official_display_text.split()
+    official_words = split_quran_display_words(
+        official_display_text
+    )
     official_norm_words = [
         normalize_arabic(word)
         for word in official_words
@@ -708,7 +751,9 @@ def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
 
     for _, row in rows.iterrows():
         official_text = row["aya_text_tashkil"]
-        word_count = len(str(official_text).split())
+        word_count = len(
+            split_quran_display_words(official_text)
+        )
 
         messages.append({
             "mode": "QURAN",
@@ -2028,7 +2073,7 @@ def process_chunk_text(chunk_text):
             canonical_text=display_phrase,
             matched_start_word=0,
             matched_end_word=len(
-                str(display_phrase).split()
+                split_quran_display_words(display_phrase)
             ),
             display_mode="FULL_AYAH"
         )
@@ -2131,7 +2176,9 @@ def process_chunk_text(chunk_text):
         chunk_text
     )
 
-    official_words = clean_display.split()
+    official_words = split_quran_display_words(
+        clean_display
+    )
     official_word_count = len(official_words)
     is_long_ayah = official_word_count > 10
 
