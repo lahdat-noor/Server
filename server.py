@@ -2873,6 +2873,26 @@ async def upload_audio(audio: UploadFile = File(...)):
                 time.perf_counter() - inference_start
             )
 
+            # Experimental shadow-mode result.
+            # This never changes the tracker, safety gate, or display output.
+            experimental_span = None
+            experimental_span_error = None
+
+            if transcription:
+                try:
+                    experimental_span = locate_continuous_quran_span(
+                        transcription,
+                        min_match_words=2,
+                        max_input_start_shift=2
+                    )
+                except Exception as locator_error:
+                    experimental_span_error = str(locator_error)
+
+                    print(
+                        "Continuous locator shadow-mode error:",
+                        locator_error
+                    )
+
             if not transcription:
                 messages = [{
                     "mode": "QURAN",
@@ -2913,7 +2933,11 @@ async def upload_audio(audio: UploadFile = File(...)):
             "inference_seconds": round(inference_seconds, 2),
             "total_seconds": round(total_seconds, 2),
             "result": result,
-            "messages": messages
+            "messages": messages,
+
+            # Diagnostic only — never displayed on the glasses.
+            "experimental_span": experimental_span,
+            "experimental_span_error": experimental_span_error
         }
 
         print("\n" + "-" * 60)
@@ -2921,6 +2945,14 @@ async def upload_audio(audio: UploadFile = File(...)):
         print(f"Size: {len(audio_bytes)} bytes")
         print(f"Audio RMS: {rms:.6f}")
         print(f"Transcription: {transcription}")
+        print(f"Experimental span: {experimental_span}")
+
+        if experimental_span_error:
+            print(
+                f"Experimental span error: "
+                f"{experimental_span_error}"
+            )
+
         print(f"Result: {result}")
         print(f"Messages count: {len(messages)}")
         if len(messages) > 1:
