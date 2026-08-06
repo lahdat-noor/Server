@@ -301,80 +301,113 @@ print(
 )
 
 
-def locate_continuous_quran_span(transcribed_text, min_match_words=2):
+def locate_continuous_quran_span(
+    transcribed_text,
+    min_match_words=2,
+    max_input_start_shift=2
+):
     """
-    Finds the longest contiguous run of Quran words that matches the start
-    of the transcribed text, anchored at every occurrence of its first word.
+    Finds the longest exact contiguous Quran span.
 
-    This is a trial implementation:
-    - It requires an exact normalized-word match for every matched word
-      (no fuzziness yet).
-    - It always anchors on the FIRST input word and extends forward; it
-      does not yet try shifting the anchor if the first word is itself a
-      transcription error.
-    - It ignores tracker context entirely and always searches the whole
-      Quran, exactly like a cold LOCATING state.
+    The locator may skip up to max_input_start_shift words
+    from the beginning of the transcription. This helps when
+    Whisper misrecognizes the first word of a chunk.
 
-    Returns None when fewer than min_match_words consecutive words match.
-    Otherwise returns the start/end surah, ayah, and in-ayah word index of
-    the matched span, plus how many words matched.
+    This function is still experimental and is not connected
+    to the tracker, safety gate, or display pipeline.
     """
-    normalized_input = normalize_arabic(transcribed_text)
+
+    normalized_input = normalize_arabic(
+        transcribed_text
+    )
     input_words = normalized_input.split()
 
     if not input_words:
         return None
 
-    first_word = input_words[0]
-    candidate_start_positions = QURAN_WORD_POSITION_INDEX.get(
-        first_word,
-        []
-    )
-
     best_match = None
 
-    for start_position in candidate_start_positions:
-        matched_length = 0
-        current_position = start_position
+    maximum_shift = min(
+        max_input_start_shift,
+        len(input_words) - 1
+    )
 
-        start_surah = QURAN_WORD_SEQUENCE[
-            start_position
-        ]["surah"]
+    # Try the original first word, then allow skipping
+    # one or two incorrect words from the beginning.
+    for input_start_index in range(
+        maximum_shift + 1
+    ):
+        anchor_word = input_words[
+            input_start_index
+        ]
 
-        for input_word in input_words:
-            if current_position >= len(QURAN_WORD_SEQUENCE):
-                break
+        candidate_start_positions = (
+            QURAN_WORD_POSITION_INDEX.get(
+                anchor_word,
+                []
+            )
+        )
 
-            candidate_entry = QURAN_WORD_SEQUENCE[
-                current_position
-            ]
+        for start_position in candidate_start_positions:
+            matched_length = 0
+            current_position = start_position
 
-            # A continuous recitation span may cross ayahs,
-            # but it must never cross from one surah to another.
-            if candidate_entry["surah"] != start_surah:
-                break
+            start_surah = QURAN_WORD_SEQUENCE[
+                start_position
+            ]["surah"]
 
-            candidate_word = candidate_entry[
-                "normalized_word"
-            ]
+            for input_word in input_words[
+                input_start_index:
+            ]:
+                if current_position >= len(
+                    QURAN_WORD_SEQUENCE
+                ):
+                    break
 
-            if candidate_word != input_word:
-                break
+                candidate_entry = QURAN_WORD_SEQUENCE[
+                    current_position
+                ]
 
-            matched_length += 1
-            current_position += 1
+                # A span may cross ayahs inside one surah,
+                # but it must never cross into another surah.
+                if (
+                    candidate_entry["surah"]
+                    != start_surah
+                ):
+                    break
 
-        if matched_length < min_match_words:
-            continue
+                candidate_word = candidate_entry[
+                    "normalized_word"
+                ]
 
-        if (
-            best_match is None
-            or matched_length > best_match["matched_length"]
-        ):
-            best_match = {
-                "start_position": start_position,
-                "matched_length": matched_length
-            }
+                if candidate_word != input_word:
+                    break
+
+                matched_length += 1
+                current_position += 1
+
+            if matched_length < min_match_words:
+                continue
+
+            is_better_match = (
+                best_match is None
+                or matched_length
+                > best_match["matched_length"]
+                or (
+                    matched_length
+                    == best_match["matched_length"]
+                    and input_start_index
+                    < best_match["input_start_index"]
+                )
+            )
+
+            if is_better_match:
+                best_match = {
+                    "start_position": start_position,
+                    "matched_length": matched_length,
+                    "input_start_index":
+                        input_start_index
+                }
 
     if best_match is None:
         return None
@@ -393,11 +426,21 @@ def locate_continuous_quran_span(transcribed_text, min_match_words=2):
         "start_surah": start_entry["surah"],
         "start_ayah": start_entry["ayah"],
         "start_word": start_entry["word_index"],
+
         "end_surah": end_entry["surah"],
         "end_ayah": end_entry["ayah"],
         "end_word": end_entry["word_index"],
-        "matched_word_count": best_match["matched_length"],
-        "total_input_words": len(input_words)
+
+        "matched_word_count":
+            best_match["matched_length"],
+
+        "total_input_words": len(input_words),
+
+        "input_start_word":
+            best_match["input_start_index"],
+
+        "skipped_input_words":
+            best_match["input_start_index"]
     }
 
 
