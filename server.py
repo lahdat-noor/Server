@@ -1031,6 +1031,89 @@ def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
     return messages
 
 
+def find_additional_consecutive_ayahs_in_chunk(
+    chunk_text,
+    surah,
+    selected_ayah,
+    max_lookahead=4
+):
+    """
+    Finds only the ayahs that come immediately after the already accepted
+    ayah and are also strongly evidenced inside the same Whisper chunk.
+
+    The search is restricted to the already confirmed surah and stops at the
+    first unsupported ayah. This prevents jumping while allowing one chunk to
+    return multiple consecutive canonical ayahs.
+    """
+    normalized_chunk = normalize_arabic(chunk_text)
+    input_words = normalized_chunk.split()
+    input_word_set = set(input_words)
+
+    if not normalized_chunk or not input_words:
+        return []
+
+    rows = quran_df[
+        (quran_df["sora"] == int(surah))
+        & (quran_df["aya_no"] > int(selected_ayah))
+        & (quran_df["aya_no"] <= int(selected_ayah) + int(max_lookahead))
+    ].sort_values("aya_no")
+
+    confirmed = []
+
+    for _, row in rows.iterrows():
+        ayah_normalized = row["normalized_text"]
+        ayah_words = ayah_normalized.split()
+
+        if not ayah_words:
+            break
+
+        overlap_count = len(
+            input_word_set.intersection(set(ayah_words))
+        )
+
+        exact_phrase_found = ayah_normalized in normalized_chunk
+
+        partial_score = fuzz.partial_ratio(
+            normalized_chunk,
+            ayah_normalized
+        )
+
+        token_score = fuzz.token_set_ratio(
+            normalized_chunk,
+            ayah_normalized
+        )
+
+        # Very short ayahs need all their words to be present. Longer ayahs
+        # may tolerate a small Whisper error, but still require strong fuzzy
+        # evidence and multiple shared Quran words.
+        required_overlap = (
+            len(ayah_words)
+            if len(ayah_words) <= 3
+            else max(2, round(len(ayah_words) * 0.6))
+        )
+
+        strong_fuzzy_match = (
+            partial_score >= 92
+            and token_score >= 85
+            and overlap_count >= required_overlap
+        )
+
+        if not exact_phrase_found and not strong_fuzzy_match:
+            break
+
+        confirmed.append({
+            "surah": int(row["sora"]),
+            "surah_name": row["sora_name_ar"],
+            "ayah": int(row["aya_no"]),
+            "score": round(max(partial_score, token_score), 2),
+            "overlap_count": overlap_count,
+            "plain_text": row["aya_text_emlaey"],
+            "display_text": row["aya_text_tashkil"]
+        })
+
+    return confirmed
+
+
 # =========================================================
 # Sequential tracker
 # =========================================================
@@ -2604,6 +2687,73 @@ def process_chunk_text(chunk_text):
                 )
 
             return catch_up_messages
+
+    # 8. Multi-ayah extraction from the same chunk:
+    # After the first ayah safely locks the surah, inspect only the immediate
+    # next ayahs in that same surah. Return every consecutively evidenced ayah
+    # from the official database and stop at the first unsupported ayah.
+    if (
+        safety_result["decision"] == "SAFE_TO_DISPLAY"
+        and tracker_result["tracker_decision"] !=
+            "KEEP_LAST_CONFIRMED"
+    ):
+        additional_ayahs = find_additional_consecutive_ayahs_in_chunk(
+            chunk_text=chunk_text,
+            surah=selected["surah"],
+            selected_ayah=selected["ayah"],
+            max_lookahead=4
+        )
+
+        if additional_ayahs:
+            final_confirmed_ayah = additional_ayahs[-1]["ayah"]
+
+            first_ayah_to_send = selected["ayah"]
+
+            # Do not resend an ayah that was already displayed by a previous
+            # chunk. Start from the next undisplayed ayah inside the same surah.
+            if (
+                previous_surah == selected["surah"]
+                and previous_ayah is not None
+            ):
+                first_ayah_to_send = max(
+                    first_ayah_to_send,
+                    previous_ayah + 1
+                )
+
+            multi_ayah_messages = get_missing_ayahs_for_display(
+                surah=selected["surah"],
+                from_ayah=first_ayah_to_send - 1,
+                to_ayah=final_confirmed_ayah
+            )
+
+            if multi_ayah_messages:
+                tracker.last_surah = selected["surah"]
+                tracker.last_ayah = final_confirmed_ayah
+                tracker.last_display_text = (
+                    multi_ayah_messages[-1]["text"]
+                )
+                tracker.last_word_end_index = None
+
+                for message in multi_ayah_messages:
+                    message["decision"] = (
+                        "MULTI_AYAH_CHUNK_DISPLAY"
+                    )
+                    message["score"] = selected["score"]
+                    message["transcription"] = chunk_text
+                    message["overlap_count"] = int(
+                        selected.get("overlap_count", 0)
+                    )
+                    message["safety_reason"] = (
+                        "Consecutive ayahs confirmed inside one chunk "
+                        "after the surah was safely locked"
+                    )
+                    message["tracker_reason"] = (
+                        f"Surah {selected['surah']} stayed locked; "
+                        f"advanced in order through ayah "
+                        f"{final_confirmed_ayah}"
+                    )
+
+                return multi_ayah_messages
 
     # Normal single-message output
     final_safety = (
