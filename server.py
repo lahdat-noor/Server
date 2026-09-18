@@ -6,16 +6,17 @@ import time
 import unicodedata
 from difflib import SequenceMatcher
 
-import librosa
 import numpy as np
 import pandas as pd
-import torch
 from fastapi import FastAPI, File, UploadFile
 from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 from rapidfuzz import fuzz
-from transformers import WhisperProcessor, WhisperForConditionalGeneration
 
+# المكتبات الجديدة الخاصة بالنموذج الجديد
+import sherpa_onnx
+import soundfile as sf
+from huggingface_hub import hf_hub_download
 
 # =========================================================
 # Paths and settings
@@ -28,37 +29,42 @@ AUDIO_DIR.mkdir(exist_ok=True)
 
 LATEST_AUDIO_PATH = AUDIO_DIR / "latest_imam_chunk.wav"
 
-MODEL_ID = "basharalrfooh/whisper-small-quran"
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
 SILENCE_RMS_THRESHOLD = 0.003
-MAX_NEW_TOKENS = 35
 
 # Safety limit for word-level Catch-up inside one long ayah.
-# Small gaps are filled from the official Quran text; large jumps keep the
-# original behavior to avoid displaying a long section based on a bad match.
 MAX_WORD_CATCH_UP_GAP = 8
 
 # Safety limit for ayah-to-ayah Catch-up.
-# Only small forward gaps inside an already confirmed surah are filled.
 MAX_AYAH_CATCH_UP_GAP = 3
 
-# A whole-Quran first match needs stronger evidence than a contextual match.
 FIRST_MATCH_MIN_SCORE = 92
 FIRST_MATCH_MIN_OVERLAP = 2
 
 
 # =========================================================
-# Load model once
+# Load FastConformer Model (Sherpa-ONNX)
 # =========================================================
 
-print(f"Loading Quran Whisper model on: {DEVICE}")
+print("Downloading and Loading FastConformer ONNX model...")
 
-processor = WhisperProcessor.from_pretrained(MODEL_ID)
-model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID).to(DEVICE)
-model.eval()
+repo_id = "mohammed/fastconformer-quran-ar-onnx-int8"
 
-print("Quran Whisper model loaded successfully.")
+encoder_path = hf_hub_download(repo_id=repo_id, filename="encoder.int8.onnx")
+decoder_path = hf_hub_download(repo_id=repo_id, filename="decoder.int8.onnx")
+joiner_path = hf_hub_download(repo_id=repo_id, filename="joiner.int8.onnx")
+tokens_path = hf_hub_download(repo_id=repo_id, filename="tokens.txt")
+
+recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+    encoder=encoder_path,
+    decoder=decoder_path,
+    joiner=joiner_path,
+    tokens=tokens_path,
+    sample_rate=16000,
+    feature_dim=80,
+    decoding_method="greedy_search"
+)
+
+print("FastConformer model loaded successfully.")
 
 
 # =========================================================
@@ -91,18 +97,8 @@ print(f"Total Quran ayahs loaded: {len(quran_df)}")
 # =========================================================
 
 def normalize_arabic(text):
-    """
-    Normalizes Arabic for matching only.
-
-    The official Quran display text remains unchanged and fully
-    vocalized. This function removes combining marks such as
-    tashkeel, dagger alif, and other Quranic pronunciation marks.
-    """
-
     text = str(text)
 
-    # Remove all Unicode non-spacing marks:
-    # fatha, kasra, shadda, sukun, dagger alif, Quranic marks, etc.
     text = "".join(
         character
         for character in text
@@ -150,13 +146,6 @@ def get_basmala_display():
 
 
 def split_quran_display_words(text):
-    """
-    Splits official Quran display text into real Quran words.
-
-    Standalone pause and recitation marks are attached to the
-    previous word instead of being counted as separate words.
-    """
-
     display_words = []
     leading_marks = []
 
@@ -189,18 +178,11 @@ def split_quran_display_words(text):
 
 
 def clean_text_for_quran_word_index(text, surah, ayah):
-    """
-    Removes a database-prefixed basmala from the first ayah
-    while preserving Al-Fatiha's basmala as ayah 1.
-    """
-
     original_text = str(text).strip()
 
-    # In Al-Fatiha, the basmala is the actual first ayah.
     if surah == 1 and ayah == 1:
         return original_text
 
-    # Only the first ayah of a surah may contain a database-prefixed basmala.
     if ayah != 1:
         return original_text
 
@@ -221,25 +203,9 @@ def clean_text_for_quran_word_index(text, surah, ayah):
 
 # =========================================================
 # Continuous Quran Span Locator (EXPERIMENTAL)
-#
-# This section builds a flat, ordered sequence of every Quran word and a
-# trial function that locates a contiguous span across ayah boundaries.
-#
-# It is intentionally NOT wired into locate_verse_from_db,
-# contextual_safety_gate, SequentialTracker, or any display path yet.
-# It exists only so it can be tested on its own, through the isolated
-# /test-continuous-locator endpoint below.
 # =========================================================
 
 def _build_quran_word_sequence():
-    """
-    Builds one flat, ordered list covering every word in the whole Quran.
-
-    Each entry uses the same pause-mark-safe word splitting as the display
-    logic (split_quran_display_words), so a word entry here always matches
-    one unit a worshipper would see on the glasses. word_index restarts at
-    0 for every new ayah.
-    """
     word_sequence = []
 
     for _, row in quran_df.iterrows():
@@ -269,11 +235,6 @@ def _build_quran_word_sequence():
 
 
 def _build_quran_word_position_index(word_sequence):
-    """
-    Maps every normalized Quran word to every global position where it
-    occurs, so a search can jump straight to candidate starting points
-    instead of scanning the whole Quran linearly for every request.
-    """
     position_index = {}
 
     for position, entry in enumerate(word_sequence):
@@ -306,17 +267,6 @@ def locate_continuous_quran_span(
     min_match_words=2,
     max_input_start_shift=2
 ):
-    """
-    Finds the longest exact contiguous Quran span.
-
-    The locator may skip up to max_input_start_shift words
-    from the beginning of the transcription. This helps when
-    Whisper misrecognizes the first word of a chunk.
-
-    This function is still experimental and is not connected
-    to the tracker, safety gate, or display pipeline.
-    """
-
     normalized_input = normalize_arabic(
         transcribed_text
     )
@@ -332,8 +282,6 @@ def locate_continuous_quran_span(
         len(input_words) - 1
     )
 
-    # Try the original first word, then allow skipping
-    # one or two incorrect words from the beginning.
     for input_start_index in range(
         maximum_shift + 1
     ):
@@ -368,8 +316,6 @@ def locate_continuous_quran_span(
                     current_position
                 ]
 
-                # A span may cross ayahs inside one surah,
-                # but it must never cross into another surah.
                 if (
                     candidate_entry["surah"]
                     != start_surah
@@ -446,10 +392,6 @@ def locate_continuous_quran_span(
 
 # =========================================================
 
-# All 14 opening-letter forms found at the beginnings of 29 surahs.
-# Some forms belong to one surah only, while others are shared by several
-# surahs. Shared forms are displayed immediately, then the next confirmed
-# ayah resolves the correct surah without guessing.
 QURAN_OPENINGS = {
     "الم": {
         "surahs": [2, 3, 29, 30, 31, 32],
@@ -506,93 +448,22 @@ QURAN_OPENINGS = {
 }
 
 
-# Azure can return either the written letters or their spoken letter names.
-# Every alias is normalized with the same function used by the Quran matcher.
 OPENING_ALIASES_RAW = {
-    "الم": [
-        "الم",
-        "ألف لام ميم",
-        "الف لام ميم"
-    ],
-    "المص": [
-        "المص",
-        "ألف لام ميم صاد",
-        "الف لام ميم صاد",
-        "ألف لام ميم ص",
-        "الف لام ميم ص"
-    ],
-    "الر": [
-        "الر",
-        "ألف لام راء",
-        "الف لام راء",
-        "ألف لام را",
-        "الف لام را"
-    ],
-    "المر": [
-        "المر",
-        "ألف لام ميم راء",
-        "الف لام ميم راء",
-        "ألف لام ميم را",
-        "الف لام ميم را"
-    ],
-    "كهيعص": [
-        "كهيعص",
-        "كاف هاء ياء عين صاد",
-        "كاف ها يا عين صاد",
-        "كاف هاء يا عين صاد"
-    ],
-    "طه": [
-        "طه",
-        "طا ها",
-        "طا هاء",
-        "طاء ها",
-        "طاء هاء",
-        "طاها"
-    ],
-    "طسم": [
-        "طسم",
-        "طا سين ميم",
-        "طاء سين ميم"
-    ],
-    "طس": [
-        "طس",
-        "طا سين",
-        "طاء سين"
-    ],
-    "يس": [
-        "يس",
-        "يا سين",
-        "ياء سين",
-        "ياسين"
-    ],
-    "ص": [
-        "ص",
-        "صاد"
-    ],
-    "حم": [
-        "حم",
-        "حا ميم",
-        "حاء ميم"
-    ],
-    "حم عسق": [
-        "حم عسق",
-        "حا ميم عسق",
-        "حاء ميم عسق",
-        "حا ميم عين سين قاف",
-        "حاء ميم عين سين قاف"
-    ],
-    "عسق": [
-        "عسق",
-        "عين سين قاف"
-    ],
-    "ق": [
-        "ق",
-        "قاف"
-    ],
-    "ن": [
-        "ن",
-        "نون"
-    ]
+    "الم": ["الم", "ألف لام ميم", "الف لام ميم"],
+    "المص": ["المص", "ألف لام ميم صاد", "الف لام ميم صاد", "ألف لام ميم ص", "الف لام ميم ص"],
+    "الر": ["الر", "ألف لام راء", "الف لام راء", "ألف لام را", "الف لام را"],
+    "المر": ["المر", "ألف لام ميم راء", "الف لام ميم راء", "ألف لام ميم را", "الف لام ميم را"],
+    "كهيعص": ["كهيعص", "كاف هاء ياء عين صاد", "كاف ها يا عين صاد", "كاف هاء يا عين صاد"],
+    "طه": ["طه", "طا ها", "طا هاء", "طاء ها", "طاء هاء", "طاها"],
+    "طسم": ["طسم", "طا سين ميم", "طاء سين ميم"],
+    "طس": ["طس", "طا سين", "طاء سين"],
+    "يس": ["يس", "يا سين", "ياء سين", "ياسين"],
+    "ص": ["ص", "صاد"],
+    "حم": ["حم", "حا ميم", "حاء ميم"],
+    "حم عسق": ["حم عسق", "حا ميم عسق", "حاء ميم عسق", "حا ميم عين سين قاف", "حاء ميم عين سين قاف"],
+    "عسق": ["عسق", "عين سين قاف"],
+    "ق": ["ق", "قاف"],
+    "ن": ["ن", "نون"]
 }
 
 
@@ -606,7 +477,6 @@ for canonical_opening, aliases in OPENING_ALIASES_RAW.items():
 
 
 def detect_quran_opening(text):
-    """Returns a canonical opening-letter form for an exact alias match."""
     normalized = normalize_arabic(text)
     return OPENING_ALIAS_MAP.get(normalized)
 
@@ -628,20 +498,8 @@ def clean_display_text_for_recitation(
     display_text,
     transcribed_text
 ):
-    """
-    Removes a database-prefixed basmala when the imam did not
-    recite it in the current chunk.
-
-    Comparison is done using normalized Arabic so differences
-    in diacritics do not prevent detection. The check is purely
-    textual (does the official text actually start with the
-    basmala?), not based on ayah number — this keeps surahs whose
-    first ayah has no basmala (for example At-Tawbah) unaffected.
-    """
-
     original_display_text = str(display_text).strip()
 
-    # إذا المودل التقط البسملة فعلًا، نعرضها رسميًا.
     if contains_basmala(transcribed_text):
         return get_basmala_display()
 
@@ -652,7 +510,6 @@ def clean_display_text_for_recitation(
         "بسم الله الرحمن الرحيم"
     )
 
-    # بعض آيات بداية السور تكون البسملة مضافة في أول النص داخل الداتا بيس.
     if normalized_original.startswith(normalized_basmala):
         original_words = original_display_text.split()
         basmala_word_count = len(
@@ -663,7 +520,6 @@ def clean_display_text_for_recitation(
             original_words[basmala_word_count:]
         ).strip()
 
-        # إذا كان النص نفسه هو البسملة فقط، لا نرجع نصًا فارغًا.
         if not cleaned_text:
             return get_basmala_display()
 
@@ -683,13 +539,6 @@ def locate_verse_from_db(
     min_ayah=None,
     max_ayah=None
 ):
-    """
-    Finds Quran candidates from the official database.
-
-    By default this searches the whole Quran. When the tracker already has
-    context, allowed_surahs/min_ayah/max_ayah restrict the search without
-    changing the scoring formula.
-    """
     normalized_input = normalize_arabic(transcribed_text)
     input_words = normalized_input.split()
     input_word_set = set(input_words)
@@ -712,9 +561,6 @@ def locate_verse_from_db(
         ]
 
     candidates = []
-
-    # Never accept a fuzzy candidate with zero shared Quran words.
-    # Longer transcriptions need at least two shared words.
     required_overlap = 1 if len(input_words) <= 2 else 2
 
     for _, row in candidate_rows.iterrows():
@@ -778,17 +624,6 @@ def locate_verse_from_db(
 
 
 def locate_verse_with_tracker_context(transcribed_text, min_score=85):
-    """
-    Uses the narrowest safe search area available.
-
-    1) Shared opening letters: search only their candidate surahs.
-    2) Confirmed surah: search the current ayah, one previous ayah for
-       repetition, and the next few ayahs for ordered Catch-up.
-    3) No context: search the whole Quran.
-
-    A whole-Quran fallback after a locked surah is allowed only near the end
-    of Al-Fatiha or after the confirmed surah has finished.
-    """
     if tracker.pending_candidate_surahs:
         pending_result = locate_verse_from_db(
             transcribed_text,
@@ -925,14 +760,6 @@ def get_display_phrase_with_span(
     min_words=4,
     min_match_words=2
 ):
-    """
-    Builds the same display phrase as get_display_phrase, while also returning
-    the displayed word range inside the official ayah.
-
-    The returned indexes are used only for long-ayah word catch-up. If a safe
-    word span cannot be identified, both indexes are returned as None so the
-    existing display behavior remains unchanged.
-    """
     official_words = split_quran_display_words(
         official_display_text
     )
@@ -987,14 +814,6 @@ def get_display_phrase_with_span(
 # =========================================================
 
 def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
-    """
-    Returns every missing ayah using official Quran database text.
-
-    Every Catch-up ayah is displayed completely because the system is
-    restoring an ordered ayah gap, not tracking progress inside one long
-    ayah. Also includes the canonical/display split and word-span fields so
-    Catch-up messages carry the same response shape as normal messages.
-    """
     rows = quran_df[
         (quran_df["sora"] == surah)
         & (quran_df["aya_no"] > from_ayah)
@@ -1015,7 +834,6 @@ def get_missing_ayahs_for_display(surah, from_ayah, to_ayah):
             "surah_name": row["sora_name_ar"],
             "ayah": int(row["aya_no"]),
 
-            # Keep Unity compatibility.
             "text": official_text,
 
             "display_text": official_text,
@@ -1037,14 +855,6 @@ def find_additional_consecutive_ayahs_in_chunk(
     selected_ayah,
     max_lookahead=4
 ):
-    """
-    Finds only the ayahs that come immediately after the already accepted
-    ayah and are also strongly evidenced inside the same Whisper chunk.
-
-    The search is restricted to the already confirmed surah and stops at the
-    first unsupported ayah. This prevents jumping while allowing one chunk to
-    return multiple consecutive canonical ayahs.
-    """
     normalized_chunk = normalize_arabic(chunk_text)
     input_words = normalized_chunk.split()
     input_word_set = set(input_words)
@@ -1083,9 +893,6 @@ def find_additional_consecutive_ayahs_in_chunk(
             ayah_normalized
         )
 
-        # Very short ayahs need all their words to be present. Longer ayahs
-        # may tolerate a small Whisper error, but still require strong fuzzy
-        # evidence and multiple shared Quran words.
         required_overlap = (
             len(ayah_words)
             if len(ayah_words) <= 3
@@ -1123,17 +930,9 @@ class SequentialTracker:
         self.last_surah = None
         self.last_ayah = None
         self.last_display_text = None
-
-        # Tracks the end of the last displayed word range inside a long ayah.
-        # It is not used for short ayahs or for ayah-to-ayah Catch-up.
         self.last_word_end_index = None
-
-        # Shared opening letters such as الم, الر, طسم, and حم do not
-        # identify one surah by themselves. Keep their candidate surahs
-        # until the next confirmed ayah resolves the correct one.
         self.pending_opening = None
         self.pending_candidate_surahs = []
-
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
 
@@ -1184,9 +983,6 @@ class SequentialTracker:
         current_ayah = best_match["ayah"]
         current_score = best_match["score"]
 
-        # A previously displayed shared opening (for example الم or حم)
-        # is resolved only when a safe ayah from one of its candidate
-        # surahs is confirmed. This avoids guessing the surah too early.
         if (
             self.pending_candidate_surahs
             and current_surah in self.pending_candidate_surahs
@@ -1224,11 +1020,6 @@ class SequentialTracker:
             }
 
         if current_surah != self.last_surah:
-            # Recovery مخصوص للصلاة بعد الفاتحة:
-            # أحيانًا Azure يضيّع آخر آية من الفاتحة، فيبقى المتتبع
-            # عند الآية 6 رغم أن الإمام بدأ السورة التالية فعلًا.
-            # إذا كنا وصلنا قرب نهاية الفاتحة وجاءت مطابقة شديدة القوة
-            # من سورة أخرى، نقبل الانتقال مباشرة بدون انتظار إضافي.
             if (
                 self.last_surah == 1
                 and self.last_ayah is not None
@@ -1255,11 +1046,6 @@ class SequentialTracker:
                     "display_text": display_text
                 }
 
-            # بعد انتهاء السورة السابقة، نسمح للإمام أن يبدأ
-            # من أي آية مؤكدة في السورة الجديدة، وليس فقط الآية الأولى.
-            #
-            # لا نعوض الآيات التي تسبق أول آية مؤكدة؛ لأن الإمام
-            # قد يكون بدأ فعلًا من منتصف السورة.
             if (
                 self.is_current_surah_finished()
                 and current_score >= 90
@@ -1329,8 +1115,6 @@ class SequentialTracker:
                 "display_text": display_text
             }
 
-        # إذا رجع الإمام لآية سابقة لتصحيح القراءة،
-        # نقبل الرجوع إذا كانت المطابقة قوية.
         if ayah_diff < 0:
             backward_distance = abs(ayah_diff)
 
@@ -1393,21 +1177,11 @@ tracker = SequentialTracker(max_forward_jump=1, resync_score=98)
 
 
 def process_quran_opening(chunk_text):
-    """
-    Handles all Quran opening-letter forms before the normal short-text gate.
-
-    Returns None when the text is not an exact opening-letter alias. Otherwise
-    it returns one or more SAFE_TO_DISPLAY messages, using the same response
-    contract as normal Quran matches (display_text/canonical_text/word span/
-    display_mode), even though opening letters are always shown complete and
-    at once.
-    """
     canonical_opening = detect_quran_opening(chunk_text)
 
     if canonical_opening is None:
         return None
 
-    # Surah Ash-Shura can arrive as one Azure result: "حم عسق".
     if canonical_opening == "حم عسق":
         tracker.last_surah = 42
         tracker.last_ayah = 2
@@ -1450,7 +1224,6 @@ def process_quran_opening(chunk_text):
             }
         ]
 
-    # Azure may split Ash-Shura into two results: "حم" then "عسق".
     if canonical_opening == "عسق":
         if (
             tracker.pending_opening != "حم"
@@ -1489,8 +1262,6 @@ def process_quran_opening(chunk_text):
     candidate_surahs = opening_info["surahs"]
     display_text = opening_info["display"]
 
-    # Shared opening letters are safe to display, but the server does not
-    # guess which surah is being recited. The next confirmed ayah resolves it.
     if len(candidate_surahs) > 1:
         tracker.set_pending_opening(
             canonical_opening,
@@ -1513,7 +1284,6 @@ def process_quran_opening(chunk_text):
             "transcription": chunk_text
         }]
 
-    # A unique opening identifies its surah immediately.
     confirmed_surah = candidate_surahs[0]
 
     tracker.last_surah = confirmed_surah
@@ -1563,8 +1333,6 @@ def select_current_ayah(
     if not candidates:
         return None
 
-    # When shared opening letters are pending, prefer only their candidate
-    # surahs before considering the previously locked surah.
     if tracker.pending_candidate_surahs:
         pending_candidates = [
             candidate
@@ -1638,7 +1406,6 @@ def contextual_safety_gate(
         selected_match.get("overlap_count", 0)
     )
 
-    # Shared opening letters already narrowed the possible surahs.
     if (
         tracker.pending_candidate_surahs
         and surah in tracker.pending_candidate_surahs
@@ -1663,8 +1430,6 @@ def contextual_safety_gate(
             "best_score": score
         }
 
-    # A first whole-Quran match is the riskiest point. It must contain at
-    # least two real shared Quran words and a stronger score.
     if tracker.last_surah is None:
         if (
             score >= FIRST_MATCH_MIN_SCORE
@@ -1747,9 +1512,6 @@ def contextual_safety_gate(
             "best_score": score
         }
 
-    # A possible new-surah match is passed to SequentialTracker only with
-    # strong evidence. The tracker still decides whether the transition is
-    # legal (for example after Al-Fatiha or after finishing a surah).
     if score >= strict_score and overlap_count >= 2:
         return {
             "decision": "SAFE_TO_DISPLAY",
@@ -1780,29 +1542,6 @@ def build_quran_json(
     matched_end_word=None,
     display_mode="FULL_AYAH"
 ):
-    """
-    Builds one Quran display message.
-
-    text:
-        Backward-compatible field currently used by Unity. Always equal to
-        display_text.
-
-    display_text:
-        The exact official Quran text that should currently appear on the
-        glasses (may be a partial progressive section for a long ayah).
-
-    canonical_text:
-        The complete official ayah text from quran.db, regardless of how
-        much of it is currently shown in display_text.
-
-    matched_start_word / matched_end_word:
-        Internal word-span information used for tracking only. These
-        indexes are never shown to the worshipper.
-
-    display_mode:
-        "FULL_AYAH" or "PROGRESSIVE_LONG_AYAH".
-    """
-
     resolved_canonical = (
         canonical_text
         if canonical_text is not None
@@ -1814,16 +1553,12 @@ def build_quran_json(
             "mode": "QURAN",
             "surah": None,
             "ayah": None,
-
-            # Keep Unity compatibility.
             "text": final_display,
-
             "display_text": final_display,
             "canonical_text": resolved_canonical,
             "matched_start_word": matched_start_word,
             "matched_end_word": matched_end_word,
             "display_mode": display_mode,
-
             "decision": tracker_decision,
             "safety": safety_decision
         }
@@ -1833,16 +1568,12 @@ def build_quran_json(
         "surah": selected_match["surah"],
         "surah_name": selected_match["surah_name"],
         "ayah": selected_match["ayah"],
-
-        # Keep Unity compatibility.
         "text": final_display,
-
         "display_text": final_display,
         "canonical_text": resolved_canonical,
         "matched_start_word": matched_start_word,
         "matched_end_word": matched_end_word,
         "display_mode": display_mode,
-
         "decision": tracker_decision,
         "safety": safety_decision
     }
@@ -1985,14 +1716,6 @@ def _preview_opening_message(chunk_text):
 
 
 def process_preview_text(chunk_text):
-    """
-    Matches Azure Recognizing (partial) text with low latency.
-
-    This function NEVER changes the sequential tracker. It first searches the
-    current ayah and the next three ayahs. A whole-Quran search is used only
-    when there is no locked context or when a strong new-surah signal appears
-    near the end of Al-Fatiha.
-    """
     if contains_basmala(chunk_text):
         return [{
             "mode": "QURAN",
@@ -2119,9 +1842,6 @@ def process_preview_text(chunk_text):
             selected = candidate
             break
 
-    # Strong fallback for the first detected ayah or for a new surah after
-    # near-complete Al-Fatiha. This is deliberately strict because the search
-    # spans the whole Quran.
     if selected is None:
         global_result = locate_verse_from_db(
             chunk_text,
@@ -2190,7 +1910,6 @@ def process_preview_text(chunk_text):
 
 
 def get_expected_phrases(limit=4):
-    """Returns a small rolling phrase list for Azure, never the whole Quran."""
     phrases = []
 
     if tracker.pending_candidate_surahs:
@@ -2225,7 +1944,6 @@ def get_expected_phrases(limit=4):
 
         return rows["aya_text_emlaey"].tolist()
 
-    # At prayer start, prime Azure with Al-Fatiha only.
     rows = quran_df[
         quran_df["sora"] == 1
     ].sort_values("aya_no")
@@ -2234,68 +1952,44 @@ def get_expected_phrases(limit=4):
 
 
 # =========================================================
-# Whisper transcription
+# FastConformer transcription logic (Replaced Whisper)
 # =========================================================
 
 def transcribe_quran_audio(audio_path):
-    audio, _ = librosa.load(
-        audio_path,
-        sr=16000,
-        mono=True
-    )
+    """
+    استخراج النص باستخدام نموذج FastConformer عبر مكتبة Sherpa-ONNX.
+    تقوم الدالة أيضاً بحساب مستوى الصوت (RMS) لتجاهل الصمت.
+    """
+    data, samplerate = sf.read(audio_path, dtype='float32')
+    
+    if len(data.shape) > 1:
+        data = data.mean(axis=1)
 
-    if len(audio) == 0:
+    if len(data) == 0:
         raise ValueError("Audio file is empty.")
 
-    rms = float(np.sqrt(np.mean(np.square(audio))))
+    rms = float(np.sqrt(np.mean(np.square(data))))
 
     if rms < SILENCE_RMS_THRESHOLD:
         return "", rms
 
-    inputs = processor(
-        audio,
-        sampling_rate=16000,
-        return_tensors="pt",
-        return_attention_mask=True
-    )
+    stream = recognizer.create_stream()
+    stream.accept_waveform(samplerate, data)
+    stream.input_finished()
 
-    input_features = inputs.input_features.to(DEVICE)
-    attention_mask = inputs.attention_mask.to(DEVICE)
+    while recognizer.is_ready(stream):
+        recognizer.decode_stream(stream)
 
-    with torch.inference_mode():
-        predicted_ids = model.generate(
-            input_features,
-            attention_mask=attention_mask,
-            language="ar",
-            task="transcribe",
-            max_new_tokens=MAX_NEW_TOKENS,
-            num_beams=1,
-            do_sample=False,
-            repetition_penalty=1.15,
-            no_repeat_ngram_size=3
-        )
-
-    transcription = processor.batch_decode(
-        predicted_ids,
-        skip_special_tokens=True
-    )[0].strip()
-
-    return transcription, rms
+    result = recognizer.get_result(stream)
+    
+    return result.text.strip(), rms
 
 
 # =========================================================
-# Process one live chunk using the Colab pipeline
+# Process one live chunk
 # =========================================================
 
 def process_chunk_text(chunk_text):
-    """
-    Processes one transcription and always returns a list of display messages.
-
-    Usually the list contains one message. During Catch-up, it contains every
-    missing ayah in order, ending with the newly detected ayah.
-    """
-
-    # 1. Basmala
     if contains_basmala(chunk_text):
         basmala_text = get_basmala_display()
 
@@ -2319,7 +2013,6 @@ def process_chunk_text(chunk_text):
             "tracker_reason": ""
         }]
 
-    # 2. Quran opening letters
     opening_messages = process_quran_opening(
         chunk_text
     )
@@ -2327,7 +2020,6 @@ def process_chunk_text(chunk_text):
     if opening_messages is not None:
         return opening_messages
 
-    # 3. Very short ayahs
     short_matches = find_exact_short_ayah_candidates(
         chunk_text,
         max_words=3
@@ -2352,8 +2044,6 @@ def process_chunk_text(chunk_text):
 
         tracker_decision = tracker_result["tracker_decision"]
 
-        # إذا قفزنا أكثر من آية داخل السورة نفسها،
-        # نرسل الآيات الفائتة بالترتيب.
         if (
             tracker_decision ==
                 "ACCEPT_FORWARD_GAP_FOR_CATCH_UP"
@@ -2395,7 +2085,6 @@ def process_chunk_text(chunk_text):
 
                 return catch_up_messages
 
-        # إذا المتتبع رفض الانتقال، لا نعرض النص القديم مرة ثانية.
         final_safety = (
             "DO_NOT_DISPLAY"
             if tracker_decision == "KEEP_LAST_CONFIRMED"
@@ -2451,7 +2140,6 @@ def process_chunk_text(chunk_text):
             )
         }], chunk_text)
 
-    # 4. Unreliable text
     if not is_reliable_chunk_text(chunk_text, min_words=2):
         return ensure_message_diagnostics([{
             "mode": "QURAN",
@@ -2471,7 +2159,6 @@ def process_chunk_text(chunk_text):
             )
         }], chunk_text)
 
-    # 5. Database matching
     locator_result = locate_verse_with_tracker_context(
         chunk_text,
         min_score=85
@@ -2500,7 +2187,6 @@ def process_chunk_text(chunk_text):
             )
         }], chunk_text)
 
-    # 6. Safety gate and display phrase
     safety_result = contextual_safety_gate(
         selected,
         strict_score=90,
@@ -2519,7 +2205,6 @@ def process_chunk_text(chunk_text):
     official_word_count = len(official_words)
     is_long_ayah = official_word_count > 10
 
-    # نحفظ حالة المتتبع قبل تحديثها
     previous_surah = tracker.last_surah
     previous_ayah = tracker.last_ayah
     previous_word_end = tracker.last_word_end_index
@@ -2527,15 +2212,6 @@ def process_chunk_text(chunk_text):
     display_start = None
     display_end = None
 
-    # هل هذه أول مرة ندخل هذه الآية بشكل طبيعي للأمام؟
-    #
-    # نعم في الحالات التالية:
-    # 1) أول آية مؤكدة بعد بدء الجلسة.
-    # 2) الانتقال إلى سورة جديدة.
-    # 3) الانتقال إلى آية لاحقة داخل نفس السورة.
-    #
-    # أما الرجوع لآية سابقة أو إعادة نفس الآية،
-    # فلا نجبر العرض أن يبدأ من أول الآية.
     is_new_forward_ayah = (
         previous_surah is None
         or selected["surah"] != previous_surah
@@ -2546,8 +2222,6 @@ def process_chunk_text(chunk_text):
         )
     )
 
-    # Word-level tracking is intentionally limited to long ayahs only.
-    # Short ayahs keep using the exact original behavior.
     if is_long_ayah:
         (
             matched_phrase,
@@ -2560,9 +2234,6 @@ def process_chunk_text(chunk_text):
         )
 
         if is_new_forward_ayah:
-            # أول مرة ندخل آية جديدة:
-            # نبدأ دائمًا من أول كلمة في الآية،
-            # ثم نكمل إلى نهاية الجزء الذي التقطه Azure.
             display_start = 0
 
             if matched_end is not None:
@@ -2571,7 +2242,6 @@ def process_chunk_text(chunk_text):
                     len(official_words)
                 )
             else:
-                # احتياط إذا لم نقدر نحدد موضع الكلام بدقة
                 display_end = min(
                     10,
                     len(official_words)
@@ -2583,8 +2253,6 @@ def process_chunk_text(chunk_text):
                 ]
             )
         else:
-            # نفس الآية أو رجوع لآية سابقة:
-            # نحافظ على مكان الإعادة الحقيقي.
             display_phrase = matched_phrase
             display_start = matched_start
             display_end = matched_end
@@ -2596,18 +2264,11 @@ def process_chunk_text(chunk_text):
             max_words=10
         )
 
-        # الآية القصيرة أو المتوسطة تظهر كاملة.
         display_start = 0
         display_end = len(official_words)
 
     word_catch_up = False
 
-    # Apply word Catch-up only when all safety conditions are met:
-    # 1) Python accepted the match as safe.
-    # 2) We are still in the exact same surah and ayah.
-    # 3) The ayah is long and both word ranges are known.
-    # 4) The new recognized section starts after the last displayed word,
-    #    meaning there is a real missing gap to fill.
     if (
         safety_result["decision"] == "SAFE_TO_DISPLAY"
         and is_long_ayah
@@ -2644,9 +2305,6 @@ def process_chunk_text(chunk_text):
         display_phrase
     )
 
-    # 7. Catch-up:
-    # When a safe result jumps forward within the same surah, return every
-    # missing ayah in order, including the newly detected ayah.
     if (
         safety_result["decision"] == "SAFE_TO_DISPLAY"
         and tracker_result["tracker_decision"] ==
@@ -2688,10 +2346,6 @@ def process_chunk_text(chunk_text):
 
             return catch_up_messages
 
-    # 8. Multi-ayah extraction from the same chunk:
-    # After the first ayah safely locks the surah, inspect only the immediate
-    # next ayahs in that same surah. Return every consecutively evidenced ayah
-    # from the official database and stop at the first unsupported ayah.
     if (
         safety_result["decision"] == "SAFE_TO_DISPLAY"
         and tracker_result["tracker_decision"] !=
@@ -2709,8 +2363,6 @@ def process_chunk_text(chunk_text):
 
             first_ayah_to_send = selected["ayah"]
 
-            # Do not resend an ayah that was already displayed by a previous
-            # chunk. Start from the next undisplayed ayah inside the same surah.
             if (
                 previous_surah == selected["surah"]
                 and previous_ayah is not None
@@ -2755,15 +2407,12 @@ def process_chunk_text(chunk_text):
 
                 return multi_ayah_messages
 
-    # Normal single-message output
     final_safety = (
         "DO_NOT_DISPLAY"
         if tracker_result["tracker_decision"] == "KEEP_LAST_CONFIRMED"
         else safety_result["decision"]
     )
 
-    # Save word progress only for a safe, confidently located section of a
-    # long ayah. Short ayahs and rejected results are untouched.
     if (
         final_safety == "SAFE_TO_DISPLAY"
         and is_long_ayah
@@ -2799,27 +2448,15 @@ def process_chunk_text(chunk_text):
         message["decision"] = "WORD_CATCH_UP_DISPLAY"
     message["score"] = selected["score"]
     message["transcription"] = chunk_text
-
-    # Diagnostic information only.
-    # These values are logged in Unity and are never shown on the glasses.
     message["overlap_count"] = int(
         selected.get("overlap_count", 0)
     )
-
-    message["safety_reason"] = safety_result.get(
-        "reason",
-        ""
-    )
-
-    message["tracker_reason"] = tracker_result.get(
-        "reason",
-        ""
-    )
+    message["safety_reason"] = safety_result.get("reason", "")
+    message["tracker_reason"] = tracker_result.get("reason", "")
 
     return [message]
 
 def ensure_message_diagnostics(messages, transcription):
-    """Adds diagnostic-only fields without changing display decisions."""
     if isinstance(messages, dict):
         messages = [messages]
 
@@ -2858,8 +2495,7 @@ model_lock = threading.Lock()
 def home():
     return {
         "success": True,
-        "message": "Quran server is running",
-        "device": DEVICE,
+        "message": "Quran server is running (FastConformer)",
         "ayahs_loaded": len(quran_df)
     }
 
@@ -2881,13 +2517,6 @@ class ContinuousLocatorTestRequest(BaseModel):
 
 @app.post("/test-continuous-locator")
 def test_continuous_locator(request: ContinuousLocatorTestRequest):
-    """
-    Isolated test endpoint for the experimental Continuous Span Locator.
-
-    This NEVER touches the tracker, the safety gate, or any display path.
-    It only calls locate_continuous_quran_span directly so it can be
-    verified on its own before being wired into LOCATING/TRACKING.
-    """
     try:
         received_text = request.text.strip()
 
@@ -3023,8 +2652,6 @@ async def upload_audio(audio: UploadFile = File(...)):
                 time.perf_counter() - inference_start
             )
 
-            # Experimental shadow-mode result.
-            # This never changes the tracker, safety gate, or display output.
             experimental_span = None
             experimental_span_error = None
 
@@ -3067,9 +2694,6 @@ async def upload_audio(audio: UploadFile = File(...)):
                 transcription
             )
 
-            # Compatibility field: Unity can keep reading result for now.
-            # During Catch-up, result is the final ayah and messages contains
-            # the complete ordered sequence.
             result = messages[-1] if messages else None
 
         total_seconds = time.perf_counter() - request_start
@@ -3085,7 +2709,6 @@ async def upload_audio(audio: UploadFile = File(...)):
             "result": result,
             "messages": messages,
 
-            # Diagnostic only — never displayed on the glasses.
             "experimental_span": experimental_span,
             "experimental_span_error": experimental_span_error
         }
