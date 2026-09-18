@@ -5,3 +5,5 @@ sherpa-onnx
 soundfile
 huggingface_hub
 rapidfuzz
+pandas
+numpy
