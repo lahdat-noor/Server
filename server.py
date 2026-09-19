@@ -1956,25 +1956,31 @@ def get_expected_phrases(limit=4):
 # FastConformer transcription logic (Replaced Whisper)
 # =========================================================
 
+import subprocess
+
 def transcribe_quran_audio(audio_path):
     """
-    قراءة الصوت واستخراج النص بأمان تام بغض النظر عن صيغة الملف المرسل.
+    قراءة الصوت واستخراج النص بأمان تام مع التحويل التلقائي عبر ffmpeg.
     """
+    data = None
+    samplerate = 16000
+
     try:
+        # محاولة القراءة المباشرة أولاً
         data, samplerate = sf.read(audio_path, dtype='float32')
-    except Exception as e:
-        print(f"Soundfile failed, trying fallback loader: {e}")
-        # محاولة بديلة لقراءة الملف إذا لم يكن WAV صريحاً
-        import subprocess
-        import numpy as np
-        
+    except Exception:
+        # إذا فشلت، نقوم بتحويل الملف بـ ffmpeg إلى WAV صريح 16kHz Mono
         output_wav = str(audio_path) + "_fixed.wav"
-        subprocess.run([
-            'ffmpeg', '-y', '-i', str(audio_path),
-            '-ar', '16000', '-ac', '1', output_wav
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        
-        data, samplerate = sf.read(output_wav, dtype='float32')
+        try:
+            subprocess.run([
+                'ffmpeg', '-y', '-i', str(audio_path),
+                '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            
+            data, samplerate = sf.read(output_wav, dtype='float32')
+        except Exception as e:
+            print(f"FFmpeg conversion failed: {e}")
+            raise ValueError(f"Could not decode audio format: {e}")
 
     if len(data.shape) > 1:
         data = data.mean(axis=1)
