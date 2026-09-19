@@ -2487,8 +2487,12 @@ def ensure_message_diagnostics(messages, transcription):
 app = FastAPI(
     title="Quran Recognition Server",
     version="2.0.0"
-)
+) 
 
+@app.get("/live")
+def live_test_page():
+    with open("index.html", "r", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read())
 model_lock = threading.Lock()
 
 
