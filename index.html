@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <title>اختبار التلاوة الحي</title>
+    <style>
+        body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; background: #121212; color: #ffffff;}
+        button { padding: 15px 40px; font-size: 20px; font-weight: bold; cursor: pointer; border-radius: 8px; border: none; margin: 10px; }
+        #startBtn { background-color: #2e7d32; color: white; }
+        #stopBtn { background-color: #c62828; color: white; display: none; }
+        #result { margin-top: 30px; font-size: 28px; padding: 30px; border: 1px solid #333; min-height: 150px; width: 80%; margin-left: auto; margin-right: auto; background: #1e1e1e; border-radius: 12px; line-height: 1.8;}
+        .ayah { color: #4caf50; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <h1>🎙️ اختبار المودل المباشر (FastConformer)</h1>
+    <p>اقرأ القرآن بشكل متصل وسيتم إرسال الصوت تلقائياً كل ثانيتين</p>
+    
+    <button id="startBtn">🔴 ابدأ القراءة</button>
+    <button id="stopBtn">⏹ إيقاف</button>
+    
+    <div id="result">النص سيظهر هنا...<br></div>
+
+    <script>
+        let isRecording = false;
+        let audioContext, mediaStream, processor;
+
+        document.getElementById('startBtn').onclick = async () => {
+            document.getElementById('startBtn').style.display = 'none';
+            document.getElementById('stopBtn').style.display = 'inline-block';
+            document.getElementById('result').innerHTML = "<span style='color:gray;'>جاري الاستماع...</span><br>";
+            isRecording = true;
+
+            // فتح المايكروفون بدقة 16000 هرتز
+            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            const source = audioContext.createMediaStreamSource(mediaStream);
+            
+            processor = audioContext.createScriptProcessor(16384, 1, 1);
+            let buffer = [];
+            
+            processor.onaudioprocess = (e) => {
+                if (!isRecording) return;
+                const channelData = e.inputBuffer.getChannelData(0);
+                buffer.push(new Float32Array(channelData));
+                
+                // تجميع ثانيتين من الصوت ثم إرسالها (لتخفيف الضغط على السيرفر ومحاكاة يونيتي)
+                if (buffer.length >= 2) {
+                    sendAudioChunk(buffer);
+                    buffer = [];
+                }
+            };
+            
+            source.connect(processor);
+            processor.connect(audioContext.destination);
+        };
+
+        document.getElementById('stopBtn').onclick = () => {
+            isRecording = false;
+            document.getElementById('startBtn').style.display = 'inline-block';
+            document.getElementById('stopBtn').style.display = 'none';
+            processor.disconnect();
+            mediaStream.getTracks().forEach(t => t.stop());
+            audioContext.close();
+            // إرسال أمر إعادة تعيين الجلسة للسيرفر
+            fetch('/reset-session', { method: 'POST' });
+        };
+
+        async function sendAudioChunk(buffers) {
+            let length = buffers.reduce((acc, b) => acc + b.length, 0);
+            let flatBuffer = new Float32Array(length);
+            let offset = 0;
+            for (let b of buffers) {
+                flatBuffer.set(b, offset);
+                offset += b.length;
+            }
+
+            // تحويل الصوت إلى صيغة WAV
+            const wavBlob = encodeWAV(flatBuffer, 16000);
+            const formData = new FormData();
+            formData.append("audio", wavBlob, "chunk.wav");
+
+            try {
+                const response = await fetch('/upload-audio', { method: 'POST', body: formData });
+                const data = await response.json();
+                
+                // طباعة النتيجة إذا كانت آمنة للعرض
+                if (data.messages && data.messages.length > 0) {
+                    data.messages.forEach(msg => {
+                        if (msg.safety === "SAFE_TO_DISPLAY" && msg.display_text) {
+                            document.getElementById('result').innerHTML += `<span class="ayah">${msg.display_text}</span> `;
+                        }
+                    });
+                }
+            } catch (e) {
+                console.error("خطأ في الإرسال:", e);
+            }
+        }
+
+        // دالة إنشاء ملف WAV (ضرورية لتوافقية المودل)
+        function encodeWAV(samples, sampleRate) {
+            const buffer = new ArrayBuffer(44 + samples.length * 2);
+            const view = new DataView(buffer);
+            
+            const writeString = (view, offset, string) => {
+                for (let i = 0; i < string.length; i++) view.setUint8(offset + i, string.charCodeAt(i));
+            };
+
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + samples.length * 2, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, samples.length * 2, true);
+
+            let offset = 44;
+            for (let i = 0; i < samples.length; i++, offset += 2) {
+                let s = Math.max(-1, Math.min(1, samples[i]));
+                view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            }
+            return new Blob([view], { type: 'audio/wav' });
+        }
+    </script>
+</body>
+</html>
