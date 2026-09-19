@@ -1959,12 +1959,14 @@ def get_expected_phrases(limit=4):
 def transcribe_quran_audio(audio_path):
     """
     استخراج النص باستخدام نموذج FastConformer عبر مكتبة Sherpa-ONNX.
-    تقوم الدالة أيضاً بحساب مستوى الصوت (RMS) لتجاهل الصمت.
     """
     data, samplerate = sf.read(audio_path, dtype='float32')
     
     if len(data.shape) > 1:
         data = data.mean(axis=1)
+
+    # السطر السحري: ترتيب الذاكرة لمنع انهيار C++ (Exit code 139)
+    data = np.ascontiguousarray(data, dtype=np.float32)
 
     if len(data) == 0:
         raise ValueError("Audio file is empty.")
@@ -1975,7 +1977,8 @@ def transcribe_quran_audio(audio_path):
         return "", rms
 
     stream = recognizer.create_stream()
-    stream.accept_waveform(samplerate, data)
+    # نثبت التردد على 16000 لضمان توافقه التام مع المودل
+    stream.accept_waveform(16000, data)
     stream.input_finished()
 
     while recognizer.is_ready(stream):
