@@ -1958,14 +1958,27 @@ def get_expected_phrases(limit=4):
 
 def transcribe_quran_audio(audio_path):
     """
-    استخراج النص باستخدام نموذج FastConformer عبر مكتبة Sherpa-ONNX.
+    قراءة الصوت واستخراج النص بأمان تام بغض النظر عن صيغة الملف المرسل.
     """
-    data, samplerate = sf.read(audio_path, dtype='float32')
-    
+    try:
+        data, samplerate = sf.read(audio_path, dtype='float32')
+    except Exception as e:
+        print(f"Soundfile failed, trying fallback loader: {e}")
+        # محاولة بديلة لقراءة الملف إذا لم يكن WAV صريحاً
+        import subprocess
+        import numpy as np
+        
+        output_wav = str(audio_path) + "_fixed.wav"
+        subprocess.run([
+            'ffmpeg', '-y', '-i', str(audio_path),
+            '-ar', '16000', '-ac', '1', output_wav
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        
+        data, samplerate = sf.read(output_wav, dtype='float32')
+
     if len(data.shape) > 1:
         data = data.mean(axis=1)
 
-    # السطر السحري: ترتيب الذاكرة لمنع انهيار C++ (Exit code 139)
     data = np.ascontiguousarray(data, dtype=np.float32)
 
     if len(data) == 0:
@@ -1977,7 +1990,6 @@ def transcribe_quran_audio(audio_path):
         return "", rms
 
     stream = recognizer.create_stream()
-    # نثبت التردد على 16000 لضمان توافقه التام مع المودل
     stream.accept_waveform(16000, data)
     stream.input_finished()
 
@@ -1987,7 +1999,6 @@ def transcribe_quran_audio(audio_path):
     result = recognizer.get_result(stream)
     
     return result.text.strip(), rms
-
 
 # =========================================================
 # Process one live chunk
