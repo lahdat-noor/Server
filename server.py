@@ -94,37 +94,25 @@ quran_df["normalized_text"] = quran_df["aya_text_emlaey"].apply(normalize_arabic
 # =========================================================
 
 def transcribe_quran_audio(audio_path):
-    data = None
+    output_wav = str(audio_path) + "_fixed.wav"
     try:
-        data, samplerate = sf.read(audio_path, dtype='float32')
-    except Exception:
-        output_wav = str(audio_path) + "_fixed.wav"
-        try:
-            subprocess.run([
-                'ffmpeg', '-y', '-i', str(audio_path),
-                '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            data, samplerate = sf.read(output_wav, dtype='float32')
-        except Exception as e:
-            raise ValueError(f"Could not decode audio format: {e}")
+        # إجبار التحويل إلى Mono (قناة واحدة) وبتردد 16000 هرتز باستخدام ffmpeg دائماً
+        subprocess.run([
+            'ffmpeg', '-y', '-i', str(audio_path),
+            '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        
+        data, samplerate = sf.read(output_wav, dtype='float32')
+    except Exception as e:
+        raise ValueError(f"Could not process audio format: {e}")
 
-    # التأكد من تحويل الصوت إلى Mono (قناة واحدة) إذا كان Stereo (أكثر من قناة)
-    if len(data.shape) > 1:
-        data = data.mean(axis=1)
-
-    # التأكد من أن الأبعاد مطابقة تماماً لما يتوقعه NeMo (بعد واحد للوقت)
-    # وفحص مستوى الصمت
+    # التحقق من مستوى الصمت بناء على البيانات المعالجة
     rms = float(np.sqrt(np.mean(np.square(data))))
     if rms < SILENCE_RMS_THRESHOLD:
         return "", rms
 
-    # استخدام مسار الملف الصوتي مباشرة للتنفيذ (NeMo يفضل قراءة الملف مباشرة عبر مساره لتفادي مشاكل الـ Tensors)
-    files = [str(audio_path)]
-    
-    # إذا كان الملف تم تعديله عبر ffmpeg إلى Mono نستخدم الملف المعدل
-    if os.path.exists(str(audio_path) + "_fixed.wav"):
-        files = [str(audio_path) + "_fixed.wav"]
-
+    # تمرير الملف المعدل حصرياً لـ NeMo لضمان أنه قناة واحدة (Mono) 100%
+    files = [output_wav]
     transcriptions = recognizer_model.transcribe(files)
     
     text = ""
@@ -133,19 +121,6 @@ def transcribe_quran_audio(audio_path):
         text = res.text if hasattr(res, 'text') else str(res)
 
     return text.strip(), rms
-    # استخدام دالة التفريد (transcribe) الخاصة بـ NeMo
-    # تتطلب مسار الملف الصوتي كقائمة (List)
-    files = [str(audio_path)]
-    transcriptions = recognizer_model.transcribe(files)
-    
-    text = ""
-    if transcriptions and len(transcriptions) > 0:
-        # التعامل مع مخرجات NeMo سواء كانت نصاً مباشراً أو كائناً يحتوي على النص
-        res = transcriptions[0]
-        text = res.text if hasattr(res, 'text') else str(res)
-
-    return text.strip(), rms
-
 # =========================================================
 # FastAPI Endpoints
 # =========================================================
