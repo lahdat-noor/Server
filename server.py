@@ -108,13 +108,31 @@ def transcribe_quran_audio(audio_path):
         except Exception as e:
             raise ValueError(f"Could not decode audio format: {e}")
 
+    # التأكد من تحويل الصوت إلى Mono (قناة واحدة) إذا كان Stereo (أكثر من قناة)
     if len(data.shape) > 1:
         data = data.mean(axis=1)
 
+    # التأكد من أن الأبعاد مطابقة تماماً لما يتوقعه NeMo (بعد واحد للوقت)
+    # وفحص مستوى الصمت
     rms = float(np.sqrt(np.mean(np.square(data))))
     if rms < SILENCE_RMS_THRESHOLD:
         return "", rms
 
+    # استخدام مسار الملف الصوتي مباشرة للتنفيذ (NeMo يفضل قراءة الملف مباشرة عبر مساره لتفادي مشاكل الـ Tensors)
+    files = [str(audio_path)]
+    
+    # إذا كان الملف تم تعديله عبر ffmpeg إلى Mono نستخدم الملف المعدل
+    if os.path.exists(str(audio_path) + "_fixed.wav"):
+        files = [str(audio_path) + "_fixed.wav"]
+
+    transcriptions = recognizer_model.transcribe(files)
+    
+    text = ""
+    if transcriptions and len(transcriptions) > 0:
+        res = transcriptions[0]
+        text = res.text if hasattr(res, 'text') else str(res)
+
+    return text.strip(), rms
     # استخدام دالة التفريد (transcribe) الخاصة بـ NeMo
     # تتطلب مسار الملف الصوتي كقائمة (List)
     files = [str(audio_path)]
