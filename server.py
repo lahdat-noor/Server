@@ -30,25 +30,18 @@ SILENCE_RMS_THRESHOLD = 0.003
 from huggingface_hub import hf_hub_download
 
 # =========================================================
-# Load FastConformer Model via NVIDIA NeMo
+# Load FastConformer Model via NVIDIA NeMo (Official Method)
 # =========================================================
 print("Loading FastConformer Quran model from NVIDIA NeMo...")
 
 try:
-    # تحميل ملف الـ nemo الرئيسي مباشرة متجاوزاً مشاكل الـ YAML
-    model_path = hf_hub_download(
-        repo_id="mohammed/fastconformer-quran-ar",
-        filename="model.nemo"
-    )
-    recognizer_model = nemo_asr.models.EncDecHybridRNNTCTCBPEModel.restore_from(model_path)
+    # استخدام الطريقة الرسمية المباشرة تماماً كما في توثيق Hugging Face
+    recognizer_model = nemo_asr.models.ASRModel.from_pretrained("mohammed/fastconformer-quran-ar")
     recognizer_model.eval()
     print("NeMo model loaded successfully.")
 except Exception as e:
-    # احتياطياً في حال كان اسم الملف مختلفاً قليلاً في المستودع
-    print(f"Direct .nemo load failed ({e}), trying standard ASRModel...")
-    recognizer_model = nemo_asr.models.ASRModel.from_pretrained("mohammed/fastconformer-quran-ar")
-    recognizer_model.eval()
-    print("NeMo model loaded successfully via fallback.")
+    print(f"Error loading model: {e}")
+    raise e
 
 # =========================================================
 # Load Quran database once
