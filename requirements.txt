@@ -1,9 +1,12 @@
 fastapi
 uvicorn
 python-multipart
-sherpa-onnx
 soundfile
 huggingface_hub
 rapidfuzz
 pandas
 numpy
+torch
+nemo_toolkit[asr]
+librosa
+omegaconf
