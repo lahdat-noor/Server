@@ -30,17 +30,26 @@ SILENCE_RMS_THRESHOLD = 0.003
 from huggingface_hub import hf_hub_download
 
 import os
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download
 
 # =========================================================
-# Check downloaded files from Hugging Face
+# Load FastConformer Quran Model Directly
 # =========================================================
-print("Checking model files in cache...")
+print("Loading FastConformer Quran model from exact .nemo file...")
+
 try:
-    cache_dir = snapshot_download(repo_id="mohammed/fastconformer-quran-ar")
-    print("Downloaded files in cache:", os.listdir(cache_dir))
+    # تحميل ملف الموديل النهائي ذو الدقة الأعلى مباشرة من المجلد الفرعي
+    model_path = hf_hub_download(
+        repo_id="mohammed/fastconformer-quran-ar",
+        filename="phase3_full/phase3_full_wer0.0014.nemo"
+    )
+    
+    recognizer_model = nemo_asr.models.ASRModel.restore_from(model_path)
+    recognizer_model.eval()
+    print("NeMo model loaded successfully from exact .nemo file!")
 except Exception as e:
-    print(f"Error checking cache: {e}")
+    print(f"Error loading specific model file: {e}")
+    raise e
 # =========================================================
 # Load Quran database once
 # =========================================================
