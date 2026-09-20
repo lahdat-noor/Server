@@ -29,20 +29,18 @@ SILENCE_RMS_THRESHOLD = 0.003
 
 from huggingface_hub import hf_hub_download
 
-# =========================================================
-# Load FastConformer Model via NVIDIA NeMo (Official Method)
-# =========================================================
-print("Loading FastConformer Quran model from NVIDIA NeMo...")
+import os
+from huggingface_hub import snapshot_download
 
+# =========================================================
+# Check downloaded files from Hugging Face
+# =========================================================
+print("Checking model files in cache...")
 try:
-    # استخدام الطريقة الرسمية المباشرة تماماً كما في توثيق Hugging Face
-    recognizer_model = nemo_asr.models.ASRModel.from_pretrained("mohammed/fastconformer-quran-ar")
-    recognizer_model.eval()
-    print("NeMo model loaded successfully.")
+    cache_dir = snapshot_download(repo_id="mohammed/fastconformer-quran-ar")
+    print("Downloaded files in cache:", os.listdir(cache_dir))
 except Exception as e:
-    print(f"Error loading model: {e}")
-    raise e
-
+    print(f"Error checking cache: {e}")
 # =========================================================
 # Load Quran database once
 # =========================================================
