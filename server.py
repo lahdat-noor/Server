@@ -27,17 +27,28 @@ AUDIO_DIR.mkdir(exist_ok=True)
 LATEST_AUDIO_PATH = AUDIO_DIR / "latest_imam_chunk.wav"
 SILENCE_RMS_THRESHOLD = 0.003
 
+from huggingface_hub import hf_hub_download
+
 # =========================================================
 # Load FastConformer Model via NVIDIA NeMo
 # =========================================================
-
 print("Loading FastConformer Quran model from NVIDIA NeMo...")
 
-# تحميل نموذج NeMo المدرب خصيصاً للقرآن الكريم
-recognizer_model = nemo_asr.models.ASRModel.from_pretrained("mohammed/fastconformer-quran-ar")
-recognizer_model.eval()
-
-print("NeMo model loaded successfully.")
+try:
+    # تحميل ملف الـ nemo الرئيسي مباشرة متجاوزاً مشاكل الـ YAML
+    model_path = hf_hub_download(
+        repo_id="mohammed/fastconformer-quran-ar",
+        filename="model.nemo"
+    )
+    recognizer_model = nemo_asr.models.EncDecHybridRNNTCTCBPEModel.restore_from(model_path)
+    recognizer_model.eval()
+    print("NeMo model loaded successfully.")
+except Exception as e:
+    # احتياطياً في حال كان اسم الملف مختلفاً قليلاً في المستودع
+    print(f"Direct .nemo load failed ({e}), trying standard ASRModel...")
+    recognizer_model = nemo_asr.models.ASRModel.from_pretrained("mohammed/fastconformer-quran-ar")
+    recognizer_model.eval()
+    print("NeMo model loaded successfully via fallback.")
 
 # =========================================================
 # Load Quran database once
