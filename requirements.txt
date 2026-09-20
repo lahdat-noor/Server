@@ -6,7 +6,7 @@ huggingface_hub
 rapidfuzz
 pandas
 numpy
-torch
+torch>=2.0.0
 nemo_toolkit[asr]
 librosa
-omegaconf
+omegaconf>=2.3.0
