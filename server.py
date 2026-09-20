@@ -2648,11 +2648,11 @@ def match_text(request: TextMatchRequest):
 
 
 @app.post("/upload-audio")
-async def upload_audio(audio: UploadFile = File(...)):
+def upload_audio(audio: UploadFile = File(...)): # إزالة async
     request_start = time.perf_counter()
 
     try:
-        audio_bytes = await audio.read()
+        audio_bytes = audio.file.read() # تعديل طريقة القراءة بدون await
 
         if not audio_bytes:
             return JSONResponse(
@@ -2662,7 +2662,6 @@ async def upload_audio(audio: UploadFile = File(...)):
                     "error": "Received audio file is empty"
                 }
             )
-
         with open(LATEST_AUDIO_PATH, "wb") as audio_file:
             audio_file.write(audio_bytes)
 
