@@ -132,7 +132,7 @@ model_lock = threading.Lock()
 def home():
     return {"success": True, "message": "Quran server is running with NVIDIA NeMo FastConformer", "ayahs_loaded": len(quran_df)}
 
-    @app.post("/reset-session")
+@app.post("/reset-session")
 async def reset_session():
     # يمكنك إضافة أي كود لتفريغ الذاكرة المؤقتة أو إعادة تعيين المتغيرات هنا إن أردت
     return {"success": True, "message": "Session reset successfully"}
