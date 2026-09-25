@@ -4,16 +4,17 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import os
+import subprocess
 
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import JSONResponse
 import soundfile as sf
-import subprocess
 
-# استيراد مكتبة NeMo للتعرف على الصوت
 import nemo.collections.asr as nemo_asr
+from huggingface_hub import hf_hub_download
 
 # =========================================================
 # Paths and settings
@@ -27,18 +28,12 @@ AUDIO_DIR.mkdir(exist_ok=True)
 LATEST_AUDIO_PATH = AUDIO_DIR / "latest_imam_chunk.wav"
 SILENCE_RMS_THRESHOLD = 0.003
 
-from huggingface_hub import hf_hub_download
-
-import os
-from huggingface_hub import hf_hub_download
-
 # =========================================================
 # Load FastConformer Quran Model Directly
 # =========================================================
 print("Loading FastConformer Quran model from exact .nemo file...")
 
 try:
-    # تحميل ملف الموديل النهائي ذو الدقة الأعلى مباشرة من المجلد الفرعي
     model_path = hf_hub_download(
         repo_id="mohammed/fastconformer-quran-ar",
         filename="phase3_full/phase3_full_wer0.0014.nemo"
@@ -50,6 +45,7 @@ try:
 except Exception as e:
     print(f"Error loading specific model file: {e}")
     raise e
+
 # =========================================================
 # Load Quran database once
 # =========================================================
@@ -96,7 +92,6 @@ quran_df["normalized_text"] = quran_df["aya_text_emlaey"].apply(normalize_arabic
 def transcribe_quran_audio(audio_path):
     output_wav = str(audio_path) + "_fixed.wav"
     try:
-        # إجبار التحويل إلى Mono (قناة واحدة) وبتردد 16000 هرتز باستخدام ffmpeg دائماً
         subprocess.run([
             'ffmpeg', '-y', '-i', str(audio_path),
             '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
@@ -106,12 +101,10 @@ def transcribe_quran_audio(audio_path):
     except Exception as e:
         raise ValueError(f"Could not process audio format: {e}")
 
-    # التحقق من مستوى الصمت بناء على البيانات المعالجة
     rms = float(np.sqrt(np.mean(np.square(data))))
     if rms < SILENCE_RMS_THRESHOLD:
         return "", rms
 
-    # تمرير الملف المعدل حصرياً لـ NeMo لضمان أنه قناة واحدة (Mono) 100%
     files = [output_wav]
     transcriptions = recognizer_model.transcribe(files)
     
@@ -121,29 +114,65 @@ def transcribe_quran_audio(audio_path):
         text = res.text if hasattr(res, 'text') else str(res)
 
     return text.strip(), rms
+
 # =========================================================
-# FastAPI Endpoints
+# Quranic Ayah Matching Helper
 # =========================================================
 
-app = FastAPI(title="Quran Recognition Server - NeMo FastConformer", version="2.0.0")
+def find_matching_ayah(transcription_text: str) -> dict | None:
+    """
+    Performs a direct text search against the normalized Quran database
+    to locate the matching ayah for a given transcription input.
+    """
+    if not transcription_text:
+        return None
+
+    normalized_input = normalize_arabic(transcription_text)
+    if not normalized_input:
+        return None
+
+    matches = quran_df[
+        quran_df["normalized_text"].str.contains(
+            re.escape(normalized_input), case=False, na=False
+        )
+    ]
+
+    if not matches.empty:
+        best_match = matches.iloc[0]
+        return {
+            "sora": int(best_match["sora"]),
+            "sora_name_ar": str(best_match["sora_name_ar"]),
+            "aya_no": int(best_match["aya_no"]),
+            "aya_text_tashkil": str(best_match["aya_text_tashkil"]),
+        }
+
+    return None
+
+# =========================================================
+# FastAPI Endpoints & App Instantiation
+# =========================================================
+
+app = FastAPI(title="Quran Recognition & Matching Server", version="2.0.0")
 model_lock = threading.Lock()
 
 @app.get("/")
 def home():
-    return {"success": True, "message": "Quran server is running with NVIDIA NeMo FastConformer", "ayahs_loaded": len(quran_df)}
-
-@app.post("/reset-session")
-async def reset_session():
-    # يمكنك إضافة أي كود لتفريغ الذاكرة المؤقتة أو إعادة تعيين المتغيرات هنا إن أردت
-    return {"success": True, "message": "Session reset successfully"}
+    return {"success": True, "message": "Quran server is running with NeMo FastConformer & Matching"}
 
 @app.post("/upload-audio")
 def upload_audio(audio: UploadFile = File(...)):
+    """
+    Processes incoming audio files, transcribes speech using NeMo ASR,
+    and attempts to match the transcription to the Quran database.
+    """
     try:
         audio_bytes = audio.file.read()
         if not audio_bytes:
-            return JSONResponse(status_code=400, content={"success": False, "error": "Empty audio file"})
-        
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "error": "Empty audio file"}
+            )
+
         with open(LATEST_AUDIO_PATH, "wb") as f:
             f.write(audio_bytes)
 
@@ -152,12 +181,18 @@ def upload_audio(audio: UploadFile = File(...)):
             transcription, rms = transcribe_quran_audio(LATEST_AUDIO_PATH)
             inference_seconds = time.perf_counter() - inference_start
 
+            match_result = find_matching_ayah(transcription)
+
         return {
             "success": True,
             "filename": audio.filename,
             "transcription": transcription,
+            "match": match_result,
             "audio_rms": round(rms, 6),
-            "inference_seconds": round(inference_seconds, 2)
+            "inference_seconds": round(inference_seconds, 2),
         }
     except Exception as error:
-        return JSONResponse(status_code=500, content={"success": False, "error": str(error)})
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": str(error)}
+        )
