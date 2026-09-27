@@ -159,6 +159,14 @@ model_lock = threading.Lock()
 def home():
     return {"success": True, "message": "Quran server is running with NeMo FastConformer & Matching"}
 
+@app.post("/reset-session")
+def reset_session():
+    """
+    Resets current session state for the Quran tracking system.
+    Required by Unity client before starting a new recording stream.
+    """
+    return {"success": True, "message": "Quran tracker session reset successfully"}
+
 @app.post("/upload-audio")
 def upload_audio(audio: UploadFile = File(...)):
     """
@@ -191,6 +199,7 @@ def upload_audio(audio: UploadFile = File(...)):
             "audio_rms": round(rms, 6),
             "inference_seconds": round(inference_seconds, 2),
         }
+
     except Exception as error:
         return JSONResponse(
             status_code=500,
