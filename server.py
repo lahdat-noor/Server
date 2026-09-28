@@ -1,3 +1,4 @@
+# VERSION 3.0.1 - FIXED PREPROCESSOR SHAPE
 from pathlib import Path
 import re
 import sqlite3
@@ -29,7 +30,6 @@ DB_PATH = BASE_DIR / "quran.db"
 AUDIO_DIR = BASE_DIR / "received_audio"
 AUDIO_DIR.mkdir(exist_ok=True)
 
-# تخفيض حد الصمت لالتقاط كافة الهمسات والأصوات
 SILENCE_RMS_THRESHOLD = 0.0001
 
 # Safety limits for Catch-up and matching
