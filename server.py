@@ -5,16 +5,16 @@ import threading
 import time
 import unicodedata
 import os
-import subprocess
-from difflib import SequenceMatcher
-
+import io
+import json
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, UploadFile
-from pydantic import BaseModel
+import torch
+import soundfile as sf
+from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from rapidfuzz import fuzz
-import soundfile as sf
+from difflib import SequenceMatcher
 
 import nemo.collections.asr as nemo_asr
 from huggingface_hub import hf_hub_download
@@ -28,7 +28,6 @@ DB_PATH = BASE_DIR / "quran.db"
 AUDIO_DIR = BASE_DIR / "received_audio"
 AUDIO_DIR.mkdir(exist_ok=True)
 
-LATEST_AUDIO_PATH = AUDIO_DIR / "latest_imam_chunk.wav"
 SILENCE_RMS_THRESHOLD = 0.003
 
 # Safety limits for Catch-up and matching
@@ -38,9 +37,9 @@ FIRST_MATCH_MIN_SCORE = 92
 FIRST_MATCH_MIN_OVERLAP = 2
 
 # =========================================================
-# Load FastConformer Quran Model Directly
+# Load & Configure FastConformer Quran Model for Streaming
 # =========================================================
-print("Loading FastConformer Quran model from exact .nemo file...")
+print("Loading FastConformer Quran model for Streaming...")
 
 try:
     model_path = hf_hub_download(
@@ -50,7 +49,23 @@ try:
     
     recognizer_model = nemo_asr.models.ASRModel.restore_from(model_path)
     recognizer_model.eval()
-    print("NeMo FastConformer model loaded successfully!")
+    
+    # 🌟 إعدادات الـ Streaming السببي بحسب دليل الموديل على Hugging Face 🌟
+    if hasattr(recognizer_model, 'change_attention_model'):
+        recognizer_model.change_attention_model(
+            self_attention_model="rel_pos_local_attn",
+            att_context_size=[128, 0] # 10s past context, 0 future context
+        )
+    if hasattr(recognizer_model, 'change_conv_asr_model_to_causal'):
+        recognizer_model.change_conv_asr_model_to_causal()
+
+    # ضبط فك التشفير إلى السريع الجشع بدون رسوميات Cuda
+    if hasattr(recognizer_model, 'decoding'):
+        recognizer_model.decoding.change_decoding_strategy(
+            decoding_cfg={"strategy": "greedy", "use_cuda_graph_decoder": False}
+        )
+
+    print("NeMo FastConformer model loaded and configured for Streaming successfully!")
 except Exception as e:
     print(f"Error loading FastConformer model file: {e}")
     raise e
@@ -817,36 +832,6 @@ def build_quran_json(selected_match, final_display, safety_decision, tracker_dec
     }
 
 # =========================================================
-# NeMo Audio Transcription Function
-# =========================================================
-
-def transcribe_quran_audio(audio_path):
-    output_wav = str(audio_path) + "_fixed.wav"
-    try:
-        subprocess.run([
-            'ffmpeg', '-y', '-i', str(audio_path),
-            '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        
-        data, samplerate = sf.read(output_wav, dtype='float32')
-    except Exception as e:
-        raise ValueError(f"Could not process audio format: {e}")
-
-    rms = float(np.sqrt(np.mean(np.square(data))))
-    if rms < SILENCE_RMS_THRESHOLD:
-        return "", rms
-
-    files = [output_wav]
-    transcriptions = recognizer_model.transcribe(files)
-    
-    text = ""
-    if transcriptions and len(transcriptions) > 0:
-        res = transcriptions[0]
-        text = res.text if hasattr(res, 'text') else str(res)
-
-    return text.strip(), rms
-
-# =========================================================
 # Process Live Transcription via Pipeline
 # =========================================================
 
@@ -1096,14 +1081,14 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="2.0.0")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.0")
 model_lock = threading.Lock()
 
 @app.get("/")
 def home():
     return {
         "success": True,
-        "message": "Quran server is running with FastConformer & Sequential Tracker",
+        "message": "Quran server is running with FastConformer Streaming & WebSocket Support",
         "ayahs_loaded": len(quran_df)
     }
 
@@ -1112,12 +1097,116 @@ def reset_session():
     tracker.reset()
     return {"success": True, "message": "Quran tracker session reset successfully"}
 
+# 🌟 1. WebSocket Real-time Streaming Endpoint 🌟
+@app.websocket("/ws-stream")
+async def websocket_stream_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    print("Client connected to WebSocket Audio Stream!")
+    
+    # تهيئة الـ Cache الخاص بالجلسة
+    cache_last_channel = None
+    cache_last_time = None
+    cache_last_channel_len = None
+
+    try:
+        while True:
+            # استقبال بايتات الصوت الخام مباشرة من Unity
+            data = await websocket.receive_bytes()
+            if not data or len(data) == 0:
+                continue
+
+            # تحويل البيانات الخام إلى Numpy Array 16kHz Float32
+            audio_signal = np.frombuffer(data, dtype=np.float32)
+            
+            # حساب شدة الصوت لتجاوز الصمت
+            rms = float(np.sqrt(np.mean(np.square(audio_signal))))
+            if rms < SILENCE_RMS_THRESHOLD:
+                await websocket.send_json({
+                    "success": True,
+                    "audio_rms": round(rms, 6),
+                    "transcription": "",
+                    "result": {
+                        "mode": "QURAN", "decision": "SILENCE_OR_LOW_AUDIO", "safety": "DO_NOT_DISPLAY"
+                    }
+                })
+                continue
+
+            # تجهيز التنسيق المطلوب لـ NeMo
+            audio_tensor = torch.from_tensor(audio_signal).unsqueeze(0).to(recognizer_model.device)
+            audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
+
+            # معالجة الصوت بالـ Cache المحدث لحظياً عبر الموديل
+            with model_lock, torch.no_grad():
+                best_hyp, cache_last_channel, cache_last_time, cache_last_channel_len = recognizer_model.cache_aware_stream_step(
+                    audio_signal=audio_tensor,
+                    length=audio_len,
+                    cache_last_channel=cache_last_channel,
+                    cache_last_time=cache_last_time,
+                    cache_last_channel_len=cache_last_channel_len
+                )
+
+            transcription = str(best_hyp.text if hasattr(best_hyp, 'text') else best_hyp).strip()
+
+            # مطابقة النص الناتج مع القرآن وتطبيق قوانين الأمان والتتبع
+            if not transcription:
+                messages = [{
+                    "mode": "QURAN", "surah": None, "ayah": None, "text": None,
+                    "decision": "SILENCE_OR_LOW_AUDIO", "safety": "DO_NOT_DISPLAY"
+                }]
+            else:
+                messages = process_chunk_text(transcription)
+
+            messages = ensure_message_diagnostics(messages, transcription)
+            result = messages[-1] if messages else None
+
+            # إرجاع JSON النتيجة إلى Unity عبر القناة المفتوحة فوراً
+            await websocket.send_json({
+                "success": True,
+                "audio_rms": round(rms, 6),
+                "transcription": transcription,
+                "result": result,
+                "messages": messages
+            })
+
+    except WebSocketDisconnect:
+        print("Client disconnected from WebSocket Stream.")
+    except Exception as e:
+        print(f"WebSocket processing error: {e}")
+        await websocket.close()
+
+# 🌟 2. HTTP POST Upload Endpoint (القديم لتأكيد الخدمة والنسخ الاحتياطي) 🌟
 import uuid
+
+def transcribe_quran_audio_offline(audio_path):
+    output_wav = str(audio_path) + "_fixed.wav"
+    try:
+        import subprocess
+        subprocess.run([
+            'ffmpeg', '-y', '-i', str(audio_path),
+            '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        
+        data, samplerate = sf.read(output_wav, dtype='float32')
+    except Exception as e:
+        raise ValueError(f"Could not process audio format: {e}")
+
+    rms = float(np.sqrt(np.mean(np.square(data))))
+    if rms < SILENCE_RMS_THRESHOLD:
+        return "", rms
+
+    files = [output_wav]
+    transcriptions = recognizer_model.transcribe(files)
+    
+    text = ""
+    if transcriptions and len(transcriptions) > 0:
+        res = transcriptions[0]
+        text = res.text if hasattr(res, 'text') else str(res)
+
+    return text.strip(), rms
 
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
     request_start = time.perf_counter()
-    # إنشاء اسم ملف فريد لمنع تضارب القراءة والكتابة على القرص
     unique_filename = f"chunk_{uuid.uuid4().hex}.wav"
     temp_audio_path = AUDIO_DIR / unique_filename
 
@@ -1131,7 +1220,7 @@ async def upload_audio(audio: UploadFile = File(...)):
 
         with model_lock:
             inference_start = time.perf_counter()
-            transcription, rms = transcribe_quran_audio(temp_audio_path)
+            transcription, rms = transcribe_quran_audio_offline(temp_audio_path)
             inference_seconds = time.perf_counter() - inference_start
 
             if not transcription:
@@ -1166,7 +1255,6 @@ async def upload_audio(audio: UploadFile = File(...)):
         print(f"Audio processing error: {error}")
         return JSONResponse(status_code=500, content={"success": False, "error": str(error)})
     finally:
-        # 🗑️ تنظيف الملف المؤقت وملف ffmpeg بعد انتهاء الطلب
         if temp_audio_path.exists():
             try:
                 os.remove(temp_audio_path)
