@@ -1140,16 +1140,16 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             audio_tensor = torch.from_numpy(audio_signal).unsqueeze(0).to(recognizer_model.device)
             audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
 
-            # معالجة الصوت بالـ Cache المحدث عبر conformer_stream_step باستخدام التمرير الترتيبي المباشر
+            # معالجة الصوت بالـ Cache المحدث عبر conformer_stream_step باستخدام التمرير الترتيبي المباشر تفادياً لـ length / lengths
             with model_lock, torch.no_grad():
                 try:
                     if hasattr(recognizer_model, 'conformer_stream_step'):
                         best_hyp, cache_last_channel, cache_last_time, cache_last_channel_len = recognizer_model.conformer_stream_step(
                             audio_tensor,
-                            length=audio_len,
-                            cache_last_channel=cache_last_channel,
-                            cache_last_time=cache_last_time,
-                            cache_last_channel_len=cache_last_channel_len
+                            audio_len,
+                            cache_last_channel,
+                            cache_last_time,
+                            cache_last_channel_len
                         )
                     else:
                         transcriptions = recognizer_model.transcribe(audio_cmn=False, paths2audio_files=None)
