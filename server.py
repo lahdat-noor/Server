@@ -7,6 +7,7 @@ import unicodedata
 import os
 import io
 import json
+import uuid
 import numpy as np
 import pandas as pd
 import torch
@@ -59,7 +60,7 @@ try:
     if hasattr(recognizer_model, 'change_conv_asr_model_to_causal'):
         recognizer_model.change_conv_asr_model_to_causal()
 
-    # 2. ضبط فك التشفير الخاص بـ RNNT بأمان
+    # 2. ضبط فك التشفير الخاص بـ RNNT/CTC بأمان
     try:
         if hasattr(recognizer_model, 'change_decoding_strategy'):
             recognizer_model.change_decoding_strategy(decoding_cfg={"strategy": "greedy"})
@@ -72,6 +73,7 @@ try:
 except Exception as e:
     print(f"Error loading FastConformer model file: {e}")
     raise e
+
 # =========================================================
 # Load Quran database once
 # =========================================================
@@ -413,15 +415,7 @@ def get_display_phrase_with_span(chunk_text, official_display_text, max_words=10
 
     display_phrase = " ".join(official_words[start:end])
     return display_phrase, start, end
-#################################
-print("--- MODEL DIAGNOSTICS ---")
-print("Model Class:", type(recognizer_model))
-print("Has cache_aware_stream_step?:", hasattr(recognizer_model, 'cache_aware_stream_step'))
-print("Has encoder?:", hasattr(recognizer_model, 'encoder'))
-print("Has change_decoding_strategy?:", hasattr(recognizer_model, 'change_decoding_strategy'))
-print("Streaming attributes:", [attr for attr in dir(recognizer_model) if 'stream' in attr or 'cache' in attr])
-print("-------------------------")
-#########################
+
 # =========================================================
 # Catch-up Mechanism
 # =========================================================
@@ -1141,19 +1135,27 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                 })
                 continue
 
-            # تجهيز التنسيق المطلوب لـ NeMo
+            # تجهيز التنسيق المطلوب لـ NeMo باستخدام torch.from_numpy
             audio_tensor = torch.from_numpy(audio_signal).unsqueeze(0).to(recognizer_model.device)
             audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
 
-            # معالجة الصوت بالـ Cache المحدث لحظياً عبر الموديل
+            # معالجة الصوت بالـ Cache المحدث عبر conformer_stream_step المحددة للموديل الهجين
             with model_lock, torch.no_grad():
-                best_hyp, cache_last_channel, cache_last_time, cache_last_channel_len = recognizer_model.cache_aware_stream_step(
-                    audio_signal=audio_tensor,
-                    length=audio_len,
-                    cache_last_channel=cache_last_channel,
-                    cache_last_time=cache_last_time,
-                    cache_last_channel_len=cache_last_channel_len
-                )
+                try:
+                    if hasattr(recognizer_model, 'conformer_stream_step'):
+                        best_hyp, cache_last_channel, cache_last_time, cache_last_channel_len = recognizer_model.conformer_stream_step(
+                            audio_signal=audio_tensor,
+                            length=audio_len,
+                            cache_last_channel=cache_last_channel,
+                            cache_last_time=cache_last_time,
+                            cache_last_channel_len=cache_last_channel_len
+                        )
+                    else:
+                        transcriptions = recognizer_model.transcribe(audio_cmn=False, paths2audio_files=None)
+                        best_hyp = transcriptions[0] if transcriptions else ""
+                except Exception as stream_err:
+                    print(f"Error during stream step: {stream_err}")
+                    best_hyp = ""
 
             transcription = str(best_hyp.text if hasattr(best_hyp, 'text') else best_hyp).strip()
 
@@ -1185,8 +1187,6 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         await websocket.close()
 
 # 🌟 2. HTTP POST Upload Endpoint (القديم لتأكيد الخدمة والنسخ الاحتياطي) 🌟
-import uuid
-
 def transcribe_quran_audio_offline(audio_path):
     output_wav = str(audio_path) + "_fixed.wav"
     try:
