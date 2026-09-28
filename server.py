@@ -29,7 +29,8 @@ DB_PATH = BASE_DIR / "quran.db"
 AUDIO_DIR = BASE_DIR / "received_audio"
 AUDIO_DIR.mkdir(exist_ok=True)
 
-SILENCE_RMS_THRESHOLD = 0.003
+# تخفيض حد الصمت لالتقاط كافة الهمسات والأصوات
+SILENCE_RMS_THRESHOLD = 0.0001
 
 # Safety limits for Catch-up and matching
 MAX_WORD_CATCH_UP_GAP = 8
@@ -1119,8 +1120,8 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             if not data or len(data) == 0:
                 continue
 
-            # تحويل البيانات الخام إلى Numpy Array 16kHz Float32
-            audio_signal = np.frombuffer(data, dtype=np.float32)
+            # تحويل البيانات الخام إلى Numpy Array قابلة للكتابة لتفادي تحذيرات PyTorch
+            audio_signal = np.frombuffer(data, dtype=np.float32).copy()
             
             # حساب شدة الصوت لتجاوز الصمت
             rms = float(np.sqrt(np.mean(np.square(audio_signal))))
@@ -1139,12 +1140,12 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             audio_tensor = torch.from_numpy(audio_signal).unsqueeze(0).to(recognizer_model.device)
             audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
 
-            # معالجة الصوت بالـ Cache المحدث عبر conformer_stream_step المحددة للموديل الهجين
+            # معالجة الصوت بالـ Cache المحدث عبر conformer_stream_step باستخدام التمرير الترتيبي المباشر
             with model_lock, torch.no_grad():
                 try:
                     if hasattr(recognizer_model, 'conformer_stream_step'):
                         best_hyp, cache_last_channel, cache_last_time, cache_last_channel_len = recognizer_model.conformer_stream_step(
-                            audio_signal=audio_tensor,
+                            audio_tensor,
                             length=audio_len,
                             cache_last_channel=cache_last_channel,
                             cache_last_time=cache_last_time,
