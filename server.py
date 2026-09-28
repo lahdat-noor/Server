@@ -1,4 +1,4 @@
-# VERSION 3.0.1 - FIXED PREPROCESSOR SHAPE
+# VERSION 3.0.2 - FLEXIBLE UNPACKING FOR STREAMING STEP
 from pathlib import Path
 import re
 import sqlite3
@@ -1152,13 +1152,24 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                         else:
                             processed_signal, processed_signal_length = audio_tensor, audio_len
 
-                        best_hyp, cache_last_channel, cache_last_time, cache_last_channel_len = recognizer_model.conformer_stream_step(
+                        # تفكيك مرن وقوي لنتيجة conformer_stream_step لتفادي خطأ unpack
+                        step_out = recognizer_model.conformer_stream_step(
                             processed_signal,
                             processed_signal_length,
                             cache_last_channel,
                             cache_last_time,
                             cache_last_channel_len
                         )
+                        
+                        if isinstance(step_out, (tuple, list)):
+                            best_hyp = step_out[0]
+                            if len(step_out) >= 4:
+                                cache_last_channel = step_out[1]
+                                cache_last_time = step_out[2]
+                                cache_last_channel_len = step_out[3]
+                        else:
+                            best_hyp = step_out
+
                     else:
                         transcriptions = recognizer_model.transcribe(audio_cmn=False, paths2audio_files=None)
                         best_hyp = transcriptions[0] if transcriptions else ""
