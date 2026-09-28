@@ -413,7 +413,15 @@ def get_display_phrase_with_span(chunk_text, official_display_text, max_words=10
 
     display_phrase = " ".join(official_words[start:end])
     return display_phrase, start, end
-
+#################################
+print("--- MODEL DIAGNOSTICS ---")
+print("Model Class:", type(recognizer_model))
+print("Has cache_aware_stream_step?:", hasattr(recognizer_model, 'cache_aware_stream_step'))
+print("Has encoder?:", hasattr(recognizer_model, 'encoder'))
+print("Has change_decoding_strategy?:", hasattr(recognizer_model, 'change_decoding_strategy'))
+print("Streaming attributes:", [attr for attr in dir(recognizer_model) if 'stream' in attr or 'cache' in attr])
+print("-------------------------")
+#########################
 # =========================================================
 # Catch-up Mechanism
 # =========================================================
