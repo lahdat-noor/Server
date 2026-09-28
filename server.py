@@ -1134,7 +1134,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                 continue
 
             # تجهيز التنسيق المطلوب لـ NeMo
-            audio_tensor = torch.from_tensor(audio_signal).unsqueeze(0).to(recognizer_model.device)
+            audio_tensor = torch.from_numpy(audio_signal).unsqueeze(0).to(recognizer_model.device)
             audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
 
             # معالجة الصوت بالـ Cache المحدث لحظياً عبر الموديل
