@@ -1112,20 +1112,26 @@ def reset_session():
     tracker.reset()
     return {"success": True, "message": "Quran tracker session reset successfully"}
 
+import uuid
+
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
     request_start = time.perf_counter()
+    # إنشاء اسم ملف فريد لمنع تضارب القراءة والكتابة على القرص
+    unique_filename = f"chunk_{uuid.uuid4().hex}.wav"
+    temp_audio_path = AUDIO_DIR / unique_filename
+
     try:
         audio_bytes = await audio.read()
         if not audio_bytes:
             return JSONResponse(status_code=400, content={"success": False, "error": "Empty audio file"})
 
-        with open(LATEST_AUDIO_PATH, "wb") as f:
+        with open(temp_audio_path, "wb") as f:
             f.write(audio_bytes)
 
         with model_lock:
             inference_start = time.perf_counter()
-            transcription, rms = transcribe_quran_audio(LATEST_AUDIO_PATH)
+            transcription, rms = transcribe_quran_audio(temp_audio_path)
             inference_seconds = time.perf_counter() - inference_start
 
             if not transcription:
@@ -1159,3 +1165,16 @@ async def upload_audio(audio: UploadFile = File(...)):
     except Exception as error:
         print(f"Audio processing error: {error}")
         return JSONResponse(status_code=500, content={"success": False, "error": str(error)})
+    finally:
+        # 🗑️ تنظيف الملف المؤقت وملف ffmpeg بعد انتهاء الطلب
+        if temp_audio_path.exists():
+            try:
+                os.remove(temp_audio_path)
+            except Exception:
+                pass
+        fixed_wav = str(temp_audio_path) + "_fixed.wav"
+        if os.path.exists(fixed_wav):
+            try:
+                os.remove(fixed_wav)
+            except Exception:
+                pass
