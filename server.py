@@ -50,26 +50,28 @@ try:
     recognizer_model = nemo_asr.models.ASRModel.restore_from(model_path)
     recognizer_model.eval()
     
-    # 🌟 إعدادات الـ Streaming السببي بحسب دليل الموديل على Hugging Face 🌟
+    # 1. تحويل الـ Attention والـ Conv إلى Causal Streaming
     if hasattr(recognizer_model, 'change_attention_model'):
         recognizer_model.change_attention_model(
             self_attention_model="rel_pos_local_attn",
-            att_context_size=[128, 0] # 10s past context, 0 future context
+            att_context_size=[128, 0]
         )
     if hasattr(recognizer_model, 'change_conv_asr_model_to_causal'):
         recognizer_model.change_conv_asr_model_to_causal()
 
-    # ضبط فك التشفير إلى السريع الجشع بدون رسوميات Cuda
-    if hasattr(recognizer_model, 'decoding'):
-        recognizer_model.decoding.change_decoding_strategy(
-            decoding_cfg={"strategy": "greedy", "use_cuda_graph_decoder": False}
-        )
+    # 2. ضبط فك التشفير الخاص بـ RNNT بأمان
+    try:
+        if hasattr(recognizer_model, 'change_decoding_strategy'):
+            recognizer_model.change_decoding_strategy(decoding_cfg={"strategy": "greedy"})
+        elif hasattr(recognizer_model, 'decoding') and hasattr(recognizer_model.decoding, 'change_decoding_strategy'):
+            recognizer_model.decoding.change_decoding_strategy(decoding_cfg={"strategy": "greedy"})
+    except Exception as dec_err:
+        print(f"Warning setting decoding strategy (will use default greedy): {dec_err}")
 
     print("NeMo FastConformer model loaded and configured for Streaming successfully!")
 except Exception as e:
     print(f"Error loading FastConformer model file: {e}")
     raise e
-
 # =========================================================
 # Load Quran database once
 # =========================================================
