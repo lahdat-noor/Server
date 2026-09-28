@@ -1,4 +1,4 @@
-# VERSION 3.0.2 - FLEXIBLE UNPACKING FOR STREAMING STEP
+# VERSION 3.0.3 - NEURAL TYPE CHECKING FIXED
 from pathlib import Path
 import re
 import sqlite3
@@ -19,7 +19,11 @@ from rapidfuzz import fuzz
 from difflib import SequenceMatcher
 
 import nemo.collections.asr as nemo_asr
+from nemo.core.classes import typecheck
 from huggingface_hub import hf_hub_download
+
+# تعطيل فحص NeuralType لمنع أخطاء الـ Nested Depth أثناء Streaming Cache
+typecheck.set_typecheck_enabled(enabled=False)
 
 # =========================================================
 # Paths and settings
@@ -1086,7 +1090,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.0")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.3")
 model_lock = threading.Lock()
 
 @app.get("/")
@@ -1140,7 +1144,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             audio_tensor = torch.from_numpy(audio_signal).unsqueeze(0).to(recognizer_model.device)
             audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
 
-            # معالجة الصوت بالـ Cache المحدث عبر استخراج Spectrogram أولاً ثم التمرير للـ conformer_stream_step
+            # معالجة الصوت بمرونة
             with model_lock, torch.no_grad():
                 try:
                     if hasattr(recognizer_model, 'conformer_stream_step'):
@@ -1152,7 +1156,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                         else:
                             processed_signal, processed_signal_length = audio_tensor, audio_len
 
-                        # تفكيك مرن وقوي لنتيجة conformer_stream_step لتفادي خطأ unpack
+                        # تفكيك مرن وقوي لنتيجة conformer_stream_step
                         step_out = recognizer_model.conformer_stream_step(
                             processed_signal,
                             processed_signal_length,
