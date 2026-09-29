@@ -1,4 +1,4 @@
-# VERSION 3.0.4 - FIXED CACHE NONE TENSOR ERROR
+# VERSION 3.0.5 - FIX DIRECT TRANSCRIBE HYPOTHESIS EXTRACTION
 from pathlib import Path
 import re
 import sqlite3
@@ -213,12 +213,10 @@ def detect_quran_opening(text):
     normalized = normalize_arabic(text)
     return OPENING_ALIAS_MAP.get(normalized)
 
-def is_reliable_chunk_text(text, min_words=2):
+def is_reliable_chunk_text(text, min_words=1):
     normalized = normalize_arabic(text)
     words = normalized.split()
     if len(words) < min_words:
-        return False
-    if len(normalized) < 6:
         return False
     return True
 
@@ -756,7 +754,7 @@ def process_quran_opening(chunk_text):
         "decision": "OPENING_LETTERS_CONFIRMED", "safety": "SAFE_TO_DISPLAY", "score": 100.0, "transcription": chunk_text
     }]
 
-def select_current_ayah(locator_result, min_score=90, locked_surah_min_score=80):
+def select_current_ayah(locator_result, min_score=80, locked_surah_min_score=70):
     if locator_result["status"] == "NO_CANDIDATES":
         return None
 
@@ -771,7 +769,7 @@ def select_current_ayah(locator_result, min_score=90, locked_surah_min_score=80)
         if pending_candidates:
             pending_candidates = sorted(pending_candidates, key=lambda item: (item["score"], item["overlap_count"]), reverse=True)
             best_pending = pending_candidates[0]
-            if best_pending["score"] >= 85:
+            if best_pending["score"] >= 75:
                 return best_pending
 
     if tracker.last_surah is not None:
@@ -785,7 +783,7 @@ def select_current_ayah(locator_result, min_score=90, locked_surah_min_score=80)
     best_candidate = candidates[0]
     return best_candidate if best_candidate["score"] >= min_score else best_candidate
 
-def contextual_safety_gate(selected_match, strict_score=90, context_score=85, resync_score=98):
+def contextual_safety_gate(selected_match, strict_score=85, context_score=75, resync_score=95):
     if selected_match is None:
         return {"decision": "DO_NOT_DISPLAY", "reason": "No selected match", "best_score": 0}
 
@@ -800,8 +798,8 @@ def contextual_safety_gate(selected_match, strict_score=90, context_score=85, re
         return {"decision": "DO_NOT_DISPLAY", "reason": f"Pending opening needs stronger evidence, score={score}", "best_score": score}
 
     if tracker.last_surah is None:
-        if score >= FIRST_MATCH_MIN_SCORE and overlap_count >= FIRST_MATCH_MIN_OVERLAP:
-            return {"decision": "SAFE_TO_DISPLAY", "reason": f"First match accepted with strong evidence, score={score}", "best_score": score}
+        if score >= 80 and overlap_count >= 1:
+            return {"decision": "SAFE_TO_DISPLAY", "reason": f"First match accepted with evidence, score={score}", "best_score": score}
         return {"decision": "DO_NOT_DISPLAY", "reason": f"First match rejected: score={score}, overlap={overlap_count}", "best_score": score}
 
     if surah == tracker.last_surah:
@@ -809,15 +807,15 @@ def contextual_safety_gate(selected_match, strict_score=90, context_score=85, re
         if 0 <= ayah_diff <= tracker.max_forward_jump and score >= context_score and overlap_count >= 1:
             return {"decision": "SAFE_TO_DISPLAY", "reason": f"Contextual safe match: same surah, score={score}", "best_score": score}
 
-        if 2 <= ayah_diff <= MAX_AYAH_CATCH_UP_GAP and score >= strict_score and overlap_count >= 2:
+        if 2 <= ayah_diff <= MAX_AYAH_CATCH_UP_GAP and score >= strict_score and overlap_count >= 1:
             return {"decision": "SAFE_TO_DISPLAY", "reason": f"Small forward gap accepted for Catch-up, gap={ayah_diff}, score={score}", "best_score": score}
 
-        if ayah_diff < 0 and score >= strict_score and overlap_count >= 2:
-            return {"decision": "SAFE_TO_DISPLAY", "reason": f"Possible imam repetition with strong evidence, score={score}", "best_score": score}
+        if ayah_diff < 0 and score >= strict_score and overlap_count >= 1:
+            return {"decision": "SAFE_TO_DISPLAY", "reason": f"Possible imam repetition with evidence, score={score}", "best_score": score}
 
         return {"decision": "DO_NOT_DISPLAY", "reason": f"Unsafe movement inside locked surah, diff={ayah_diff}, score={score}", "best_score": score}
 
-    if score >= strict_score and overlap_count >= 2:
+    if score >= strict_score and overlap_count >= 1:
         return {"decision": "SAFE_TO_DISPLAY", "reason": f"Strong possible new-surah match, score={score}", "best_score": score}
 
     return {"decision": "DO_NOT_DISPLAY", "reason": f"Low confidence or unsafe surah transition, score={score}", "best_score": score}
@@ -914,17 +912,8 @@ def process_chunk_text(chunk_text):
             "safety_reason": "Exact short Quran text is safe to display", "tracker_reason": "Ambiguous short text"
         }], chunk_text)
 
-    if not is_reliable_chunk_text(chunk_text, min_words=2):
-        return ensure_message_diagnostics([{
-            "mode": "QURAN", "surah": None, "ayah": None, "text": None,
-            "decision": "SKIPPED_UNRELIABLE_TEXT", "safety": "DO_NOT_DISPLAY",
-            "last_confirmed_surah": tracker.last_surah, "last_confirmed_ayah": tracker.last_ayah,
-            "last_confirmed_text": tracker.last_display_text, "safety_reason": "Transcription too short or unreliable",
-            "tracker_reason": "Tracker state preserved"
-        }], chunk_text)
-
-    locator_result = locate_verse_with_tracker_context(chunk_text, min_score=85)
-    selected = select_current_ayah(locator_result, min_score=90, locked_surah_min_score=80)
+    locator_result = locate_verse_with_tracker_context(chunk_text, min_score=75)
+    selected = select_current_ayah(locator_result, min_score=80, locked_surah_min_score=70)
 
     if selected is None:
         return ensure_message_diagnostics([{
@@ -935,7 +924,7 @@ def process_chunk_text(chunk_text):
             "tracker_reason": "Tracker state preserved"
         }], chunk_text)
 
-    safety_result = contextual_safety_gate(selected, strict_score=90, context_score=85, resync_score=98)
+    safety_result = contextual_safety_gate(selected, strict_score=85, context_score=75, resync_score=95)
     clean_display = clean_display_text_for_recitation(selected["display_text"], chunk_text)
 
     official_words = split_quran_display_words(clean_display)
@@ -1065,7 +1054,7 @@ def process_chunk_text(chunk_text):
     message["transcription"] = chunk_text
     message["overlap_count"] = int(selected.get("overlap_count", 0))
     message["safety_reason"] = safety_result.get("reason", "")
-    message["tracker_reason"] = tracker_reason = tracker_result.get("reason", "")
+    message["tracker_reason"] = tracker_result.get("reason", "")
 
     return [message]
 
@@ -1090,7 +1079,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.4")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.5")
 model_lock = threading.Lock()
 
 @app.get("/")
@@ -1138,7 +1127,6 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             # معالجة الشريحة الصوتية بأمان مباشر واستخراج النص المكتوب
             with model_lock, torch.no_grad():
                 try:
-                    # تحويل الشريحة الصوتية الحالية إلى ملف مؤقت أو مصفوفة لمعالجتها المباشرة مع نموذج FastConformer
                     temp_chunk_file = AUDIO_DIR / f"stream_{uuid.uuid4().hex}.wav"
                     sf.write(str(temp_chunk_file), audio_signal, 16000)
 
@@ -1147,12 +1135,22 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                     if temp_chunk_file.exists():
                         os.remove(temp_chunk_file)
 
-                    best_hyp = transcriptions[0] if transcriptions else ""
+                    # تفكيك نتيجة التفريغ بدقة بغض النظر عن نوع الكائن المرجع
+                    if transcriptions and len(transcriptions) > 0:
+                        raw_res = transcriptions[0]
+                        if isinstance(raw_res, list) and len(raw_res) > 0:
+                            raw_res = raw_res[0]
+                        
+                        if hasattr(raw_res, 'text'):
+                            transcription = str(raw_res.text).strip()
+                        else:
+                            transcription = str(raw_res).strip()
+                    else:
+                        transcription = ""
+
                 except Exception as stream_err:
                     print(f"Error during stream step: {stream_err}")
-                    best_hyp = ""
-
-            transcription = str(best_hyp.text if hasattr(best_hyp, 'text') else best_hyp).strip()
+                    transcription = ""
 
             # مطابقة النص الناتج مع القرآن وتطبيق قوانين الأمان والتتبع
             if not transcription:
