@@ -1,4 +1,4 @@
-# VERSION 3.0.3 - NEURAL TYPE CHECKING FIXED
+# VERSION 3.0.4 - FIXED CACHE NONE TENSOR ERROR
 from pathlib import Path
 import re
 import sqlite3
@@ -22,7 +22,7 @@ import nemo.collections.asr as nemo_asr
 from nemo.core.classes import typecheck
 from huggingface_hub import hf_hub_download
 
-# تعطيل فحص NeuralType لمنع أخطاء الـ Nested Depth أثناء Streaming Cache
+# تعطيل فحص NeuralType لمنع الأخطاء في البث التدفقي
 typecheck.set_typecheck_enabled(enabled=False)
 
 # =========================================================
@@ -1065,7 +1065,7 @@ def process_chunk_text(chunk_text):
     message["transcription"] = chunk_text
     message["overlap_count"] = int(selected.get("overlap_count", 0))
     message["safety_reason"] = safety_result.get("reason", "")
-    message["tracker_reason"] = tracker_result.get("reason", "")
+    message["tracker_reason"] = tracker_reason = tracker_result.get("reason", "")
 
     return [message]
 
@@ -1090,7 +1090,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.3")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.0.4")
 model_lock = threading.Lock()
 
 @app.get("/")
@@ -1111,11 +1111,6 @@ def reset_session():
 async def websocket_stream_endpoint(websocket: WebSocket):
     await websocket.accept()
     print("Client connected to WebSocket Audio Stream!")
-    
-    # تهيئة الـ Cache الخاص بالجلسة
-    cache_last_channel = None
-    cache_last_time = None
-    cache_last_channel_len = None
 
     try:
         while True:
@@ -1124,7 +1119,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             if not data or len(data) == 0:
                 continue
 
-            # تحويل البيانات الخام إلى Numpy Array قابلة للكتابة لتفادي تحذيرات PyTorch
+            # تحويل البيانات الخام إلى Numpy Array
             audio_signal = np.frombuffer(data, dtype=np.float32).copy()
             
             # حساب شدة الصوت لتجاوز الصمت
@@ -1140,43 +1135,19 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                 })
                 continue
 
-            # تجهيز التنسيق المطلوب لـ NeMo باستخدام torch.from_numpy
-            audio_tensor = torch.from_numpy(audio_signal).unsqueeze(0).to(recognizer_model.device)
-            audio_len = torch.tensor([len(audio_signal)]).to(recognizer_model.device)
-
-            # معالجة الصوت بمرونة
+            # معالجة الشريحة الصوتية بأمان مباشر واستخراج النص المكتوب
             with model_lock, torch.no_grad():
                 try:
-                    if hasattr(recognizer_model, 'conformer_stream_step'):
-                        # استخراج الميزات الصوتية (Spectrogram) لضبط الأبعاد إلى (batch, dimension, time)
-                        if hasattr(recognizer_model, 'preprocessor'):
-                            processed_signal, processed_signal_length = recognizer_model.preprocessor(
-                                input_signal=audio_tensor, length=audio_len
-                            )
-                        else:
-                            processed_signal, processed_signal_length = audio_tensor, audio_len
+                    # تحويل الشريحة الصوتية الحالية إلى ملف مؤقت أو مصفوفة لمعالجتها المباشرة مع نموذج FastConformer
+                    temp_chunk_file = AUDIO_DIR / f"stream_{uuid.uuid4().hex}.wav"
+                    sf.write(str(temp_chunk_file), audio_signal, 16000)
 
-                        # تفكيك مرن وقوي لنتيجة conformer_stream_step
-                        step_out = recognizer_model.conformer_stream_step(
-                            processed_signal,
-                            processed_signal_length,
-                            cache_last_channel,
-                            cache_last_time,
-                            cache_last_channel_len
-                        )
-                        
-                        if isinstance(step_out, (tuple, list)):
-                            best_hyp = step_out[0]
-                            if len(step_out) >= 4:
-                                cache_last_channel = step_out[1]
-                                cache_last_time = step_out[2]
-                                cache_last_channel_len = step_out[3]
-                        else:
-                            best_hyp = step_out
+                    transcriptions = recognizer_model.transcribe([str(temp_chunk_file)])
+                    
+                    if temp_chunk_file.exists():
+                        os.remove(temp_chunk_file)
 
-                    else:
-                        transcriptions = recognizer_model.transcribe(audio_cmn=False, paths2audio_files=None)
-                        best_hyp = transcriptions[0] if transcriptions else ""
+                    best_hyp = transcriptions[0] if transcriptions else ""
                 except Exception as stream_err:
                     print(f"Error during stream step: {stream_err}")
                     best_hyp = ""
