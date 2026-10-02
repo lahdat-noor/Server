@@ -1,6 +1,7 @@
-# VERSION 3.3.0 - FULL DIAGNOSTICS + NON-BLOCKING AUDIO PIPELINE + RNNT STATE FIX
+# VERSION 3.5.0 - OFFICIAL NEMO STREAM STATE INIT + STREAMING PREPROCESSOR + FULL DIAGNOSTICS
 from pathlib import Path
 import asyncio
+import copy
 import re
 import sqlite3
 import threading
@@ -168,6 +169,27 @@ try:
         recognizer_model.encoder.setup_streaming_params()
 
     recognizer_model.eval()
+
+    # NeMo's microphone/cache-aware streaming utilities use a dedicated preprocessor
+    # with dither disabled, no padding, and no utterance-level normalization.
+    # This avoids each 1.6 s live chunk being normalized/padded like an independent file.
+    streaming_preprocessor_cfg = copy.deepcopy(recognizer_model._cfg.preprocessor)
+    OmegaConf.set_struct(streaming_preprocessor_cfg, False)
+    streaming_preprocessor_cfg.dither = 0.0
+    streaming_preprocessor_cfg.pad_to = 0
+    streaming_preprocessor_cfg.normalize = "None"
+    streaming_preprocessor = nemo_asr.models.ASRModel.from_config_dict(streaming_preprocessor_cfg)
+    streaming_preprocessor = streaming_preprocessor.to(device)
+    streaming_preprocessor.eval()
+
+    diag(
+        "STREAMING_PREPROCESSOR_READY",
+        "BOOT",
+        dither=getattr(streaming_preprocessor_cfg, "dither", None),
+        pad_to=getattr(streaming_preprocessor_cfg, "pad_to", None),
+        normalize=getattr(streaming_preprocessor_cfg, "normalize", None),
+        features=getattr(streaming_preprocessor_cfg, "features", None),
+    )
 
     print(
         "NeMo FastConformer loaded in cache-aware streaming mode | "
@@ -1232,7 +1254,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.1.0-cache-aware")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.5.0-official-cache-init")
 model_lock = threading.Lock()
 tracker_lock = threading.Lock()
 
@@ -1241,7 +1263,7 @@ tracker_lock = threading.Lock()
 def home():
     return {
         "success": True,
-        "message": "Quran server is running with official NeMo cache-aware FastConformer streaming",
+        "message": "Quran server is running with NeMo official cache initialization + streaming preprocessor",
         "streaming_mode": "CACHE_AWARE_RNNT",
         "stream_chunk_seconds": STREAM_CHUNK_SECONDS,
         "sample_rate": SAMPLE_RATE,
@@ -1436,17 +1458,36 @@ class LiveAudioAssembler:
 
 
 class CacheAwareStreamingSession:
-    """Per-WebSocket NeMo encoder cache + RNNT decoder state."""
+    """Per-WebSocket NeMo encoder cache + RNNT decoder state.
 
-    def __init__(self):
-        self.cache_last_channel = None
-        self.cache_last_time = None
-        self.cache_last_channel_len = None
+    v3.5 follows NeMo's microphone cache-aware streaming state pattern:
+    - initialize encoder caches with encoder.get_initial_cache_state()
+    - initialize pre-encoder cache with zeros
+    - keep_all_outputs=False on every step
+    - drop_extra_pre_encoded=None
+    - persist both previous_hypotheses and previous_pred_out
+    """
+
+    def __init__(self, session_id="-"):
+        self.session_id = session_id
+
+        # Official cache initialization: do not start with None caches.  The encoder
+        # constructs correctly-shaped zero tensors for channel/time caches and lengths.
+        with model_lock, torch.inference_mode():
+            (
+                self.cache_last_channel,
+                self.cache_last_time,
+                self.cache_last_channel_len,
+            ) = recognizer_model.encoder.get_initial_cache_state(
+                batch_size=1,
+                dtype=torch.float32,
+                device=device,
+            )
+
         self.previous_hypotheses = None
         self.previous_pred_out = None
         self.step_num = 0
         self.last_stream_text = ""
-        self.cache_pre_encode = None
 
         streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
         pre_cache = getattr(streaming_cfg, "pre_encode_cache_size", 0) if streaming_cfg is not None else 0
@@ -1454,6 +1495,25 @@ class CacheAwareStreamingSession:
             self.pre_encode_cache_size = int(pre_cache[-1]) if pre_cache else 0
         else:
             self.pre_encode_cache_size = int(pre_cache or 0)
+
+        feature_count = int(getattr(recognizer_model.cfg.preprocessor, "features", 80))
+        self.cache_pre_encode = torch.zeros(
+            (1, feature_count, self.pre_encode_cache_size),
+            device=device,
+            dtype=torch.float32,
+        )
+
+        diag(
+            "STREAM_STATE_INIT",
+            self.session_id,
+            channel_cache_shape=tuple(self.cache_last_channel.shape) if self.cache_last_channel is not None else None,
+            time_cache_shape=tuple(self.cache_last_time.shape) if self.cache_last_time is not None else None,
+            cache_len_shape=tuple(self.cache_last_channel_len.shape) if self.cache_last_channel_len is not None else None,
+            pre_encode_shape=tuple(self.cache_pre_encode.shape),
+            pre_encode_cache_size=self.pre_encode_cache_size,
+            keep_all_outputs=False,
+            drop_extra_pre_encoded="None",
+        )
 
     def process_chunk(self, audio_signal):
         signal = np.asarray(audio_signal, dtype=np.float32).reshape(-1)
@@ -1470,7 +1530,7 @@ class CacheAwareStreamingSession:
         if signal.size != STREAM_CHUNK_SAMPLES:
             diag(
                 "ASR_CHUNK_SIZE_NOTICE",
-                "MODEL",
+                self.session_id,
                 expected_samples=STREAM_CHUNK_SAMPLES,
                 received_samples=signal.size,
             )
@@ -1481,39 +1541,19 @@ class CacheAwareStreamingSession:
         total_started = time.perf_counter()
         with model_lock, torch.inference_mode():
             preprocess_started = time.perf_counter()
-            processed_signal, processed_signal_length = recognizer_model.preprocessor(
+            processed_signal, processed_signal_length = streaming_preprocessor(
                 input_signal=audio_tensor,
                 length=audio_len,
             )
 
-            # Preserve the pre-encoder/subsampler feature context between model steps.
-            current_features = processed_signal
-            if (
-                self.step_num > 0
-                and self.pre_encode_cache_size > 0
-                and self.cache_pre_encode is not None
-            ):
-                processed_signal = torch.cat((self.cache_pre_encode, current_features), dim=-1)
-                processed_signal_length = processed_signal_length + self.cache_pre_encode.shape[-1]
-
+            # NeMo microphone demo pattern: prepend the zero/previous pre-encoder cache
+            # on EVERY step, then save the newest tail for the next step.
             if self.pre_encode_cache_size > 0:
-                self.cache_pre_encode = current_features[..., -self.pre_encode_cache_size:].detach()
+                processed_signal = torch.cat((self.cache_pre_encode, processed_signal), dim=-1)
+                processed_signal_length = processed_signal_length + self.cache_pre_encode.shape[-1]
+                self.cache_pre_encode = processed_signal[..., -self.pre_encode_cache_size:].detach()
 
             preprocess_ms = (time.perf_counter() - preprocess_started) * 1000.0
-
-            # Keep all first-step outputs; later steps use the encoder's streaming
-            # post-processing. This mirrors NeMo's cache-aware simulation behavior.
-            if self.step_num == 0:
-                drop_extra_pre_encoded = 0
-                keep_all_outputs = True
-            else:
-                streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
-                drop_extra_pre_encoded = (
-                    getattr(streaming_cfg, "drop_extra_pre_encoded", None)
-                    if streaming_cfg is not None
-                    else None
-                )
-                keep_all_outputs = False
 
             stream_started = time.perf_counter()
             result = recognizer_model.conformer_stream_step(
@@ -1522,12 +1562,10 @@ class CacheAwareStreamingSession:
                 cache_last_channel=self.cache_last_channel,
                 cache_last_time=self.cache_last_time,
                 cache_last_channel_len=self.cache_last_channel_len,
-                keep_all_outputs=keep_all_outputs,
+                keep_all_outputs=False,
                 previous_hypotheses=self.previous_hypotheses,
-                # IMPORTANT: RNNT decoder state must persist together with the
-                # hypothesis state; otherwise every step partially restarts decoding.
                 previous_pred_out=self.previous_pred_out,
-                drop_extra_pre_encoded=drop_extra_pre_encoded,
+                drop_extra_pre_encoded=None,
                 return_transcription=True,
                 return_log_probs=False,
             )
@@ -1539,20 +1577,35 @@ class CacheAwareStreamingSession:
                 self.cache_last_channel,
                 self.cache_last_time,
                 self.cache_last_channel_len,
-                best_hyp,
+                self.previous_hypotheses,
             ) = result
 
-            self.previous_hypotheses = best_hyp
-
-            stream_text = _hypothesis_text(best_hyp)
+            # NeMo's microphone demo treats transcribed_texts as the public streaming
+            # transcript.  Use hypotheses only as a compatibility fallback.
+            stream_text = _hypothesis_text(transcribed_texts)
             if not stream_text:
-                stream_text = _hypothesis_text(transcribed_texts)
+                stream_text = _hypothesis_text(self.previous_hypotheses)
 
         asr_ms = (time.perf_counter() - total_started) * 1000.0
         incremental_text = _extract_incremental_text(self.last_stream_text, stream_text)
 
-        self.last_stream_text = stream_text
         self.step_num += 1
+        diag(
+            "STREAM_STATE_AFTER",
+            self.session_id,
+            step=self.step_num,
+            stream_text=stream_text,
+            incremental=incremental_text,
+            pred_out_type=type(self.previous_pred_out).__name__ if self.previous_pred_out is not None else "None",
+            hyp_type=type(self.previous_hypotheses).__name__ if self.previous_hypotheses is not None else "None",
+            cache_len=(
+                self.cache_last_channel_len.detach().cpu().tolist()
+                if torch.is_tensor(self.cache_last_channel_len)
+                else self.cache_last_channel_len
+            ),
+        )
+
+        self.last_stream_text = stream_text
 
         return {
             "stream_text": stream_text,
@@ -1752,7 +1805,7 @@ async def _asr_worker(
     stats,
 ):
     """Consume already-received transport frames without blocking WebSocket receive."""
-    asr_session = CacheAwareStreamingSession()
+    asr_session = CacheAwareStreamingSession(session_id=session_id)
     audio_assembler = LiveAudioAssembler()
     last_waiting_notice = 0.0
 
