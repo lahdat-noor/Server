@@ -1,4 +1,4 @@
-# VERSION 3.1.0 - OFFICIAL NEMO CACHE-AWARE FASTCONFORMER STREAMING
+# VERSION 3.2.0 - CACHE-AWARE STREAMING + SPEECH-ONSET BUFFERING + FAST QURAN MATCH
 from pathlib import Path
 import asyncio
 import re
@@ -54,6 +54,16 @@ MODEL_FILENAME = "phase3_full/phase3_full_wer0.0014.nemo"
 SAMPLE_RATE = 16000
 STREAM_CHUNK_SECONDS = 1.6
 STREAM_CHUNK_SAMPLES = int(SAMPLE_RATE * STREAM_CHUNK_SECONDS)
+
+# Unity now sends small transport frames. The server buffers them into the model's
+# required 1.6 s cache-aware ASR steps. A short pre-roll keeps the first phonemes.
+TRANSPORT_FRAME_SECONDS = 0.08
+TRANSPORT_FRAME_SAMPLES = int(SAMPLE_RATE * TRANSPORT_FRAME_SECONDS)
+PRE_ROLL_SECONDS = 0.24
+PRE_ROLL_SAMPLES = int(SAMPLE_RATE * PRE_ROLL_SECONDS)
+SPEECH_ONSET_MIN_RMS = 0.008
+SPEECH_ONSET_NOISE_MULTIPLIER = 2.5
+SPEECH_ONSET_MAX_THRESHOLD = 0.04
 
 try:
     model_path = hf_hub_download(
@@ -150,6 +160,27 @@ def normalize_arabic(text):
     return text
 
 quran_df["normalized_text"] = quran_df["aya_text_emlaey"].apply(normalize_arabic)
+
+# Precompute immutable matching records once. This removes pandas.iterrows() from
+# the hot path, which was costing hundreds of milliseconds on first-surah search.
+QURAN_MATCH_RECORDS = []
+QURAN_MATCH_RECORDS_BY_SURAH = {}
+for row in quran_df.itertuples(index=False):
+    normalized_text = str(row.normalized_text)
+    words = normalized_text.split()
+    record = {
+        "surah": int(row.sora),
+        "surah_name": row.sora_name_ar,
+        "ayah": int(row.aya_no),
+        "normalized_text": normalized_text,
+        "word_set": frozenset(words),
+        "word_count": len(words),
+        "plain_text": row.aya_text_emlaey,
+        "display_text": row.aya_text_tashkil,
+    }
+    QURAN_MATCH_RECORDS.append(record)
+    QURAN_MATCH_RECORDS_BY_SURAH.setdefault(record["surah"], []).append(record)
+
 
 def contains_basmala(text):
     normalized = normalize_arabic(text)
@@ -280,57 +311,56 @@ def locate_verse_from_db(transcribed_text, min_score=85, allowed_surahs=None, mi
     input_words = normalized_input.split()
     input_word_set = set(input_words)
 
-    candidate_rows = quran_df
+    if not normalized_input or not input_words:
+        return {"status": "NO_CANDIDATES", "best_match": None, "top_candidates": []}
 
     if allowed_surahs:
-        candidate_rows = candidate_rows[candidate_rows["sora"].isin(list(allowed_surahs))]
-
-    if min_ayah is not None:
-        candidate_rows = candidate_rows[candidate_rows["aya_no"] >= int(min_ayah)]
-
-    if max_ayah is not None:
-        candidate_rows = candidate_rows[candidate_rows["aya_no"] <= int(max_ayah)]
+        candidate_records = []
+        for surah_number in allowed_surahs:
+            candidate_records.extend(QURAN_MATCH_RECORDS_BY_SURAH.get(int(surah_number), ()))
+    else:
+        candidate_records = QURAN_MATCH_RECORDS
 
     candidates = []
     required_overlap = 1 if len(input_words) <= 2 else 2
 
-    for _, row in candidate_rows.iterrows():
-        ayah_text = row["normalized_text"]
-        ayah_words = ayah_text.split()
-        ayah_word_set = set(ayah_words)
-
-        overlap_words = input_word_set.intersection(ayah_word_set)
-        overlap_count = len(overlap_words)
-
-        if len(ayah_words) <= 2 and len(input_words) > 3:
+    for record in candidate_records:
+        ayah_no = record["ayah"]
+        if min_ayah is not None and ayah_no < int(min_ayah):
+            continue
+        if max_ayah is not None and ayah_no > int(max_ayah):
             continue
 
+        if record["word_count"] <= 2 and len(input_words) > 3:
+            continue
+
+        overlap_count = len(input_word_set.intersection(record["word_set"]))
         if overlap_count < required_overlap:
             continue
 
+        ayah_text = record["normalized_text"]
         partial_score = fuzz.partial_ratio(normalized_input, ayah_text)
         token_score = fuzz.token_set_ratio(normalized_input, ayah_text)
         final_score = (partial_score * 0.6) + (token_score * 0.4)
 
         candidates.append({
-            "surah": int(row["sora"]),
-            "surah_name": row["sora_name_ar"],
-            "ayah": int(row["aya_no"]),
+            "surah": record["surah"],
+            "surah_name": record["surah_name"],
+            "ayah": ayah_no,
             "score": round(final_score, 2),
             "partial_score": round(partial_score, 2),
             "token_score": round(token_score, 2),
             "overlap_count": overlap_count,
-            "plain_text": row["aya_text_emlaey"],
-            "display_text": row["aya_text_tashkil"]
+            "plain_text": record["plain_text"],
+            "display_text": record["display_text"],
         })
 
     if not candidates:
         return {"status": "NO_CANDIDATES", "best_match": None, "top_candidates": []}
 
-    candidates = sorted(candidates, key=lambda item: (item["score"], item["overlap_count"]), reverse=True)
+    candidates.sort(key=lambda item: (item["score"], item["overlap_count"]), reverse=True)
     best = candidates[0]
     status = "MATCH_FOUND" if best["score"] >= min_score else "NO_CONFIDENT_MATCH"
-
     return {"status": status, "best_match": best, "top_candidates": candidates[:10]}
 
 def locate_verse_with_tracker_context(transcribed_text, min_score=85):
@@ -1187,6 +1217,88 @@ def _extract_incremental_text(previous_text, current_text):
     return " ".join(current_words[start:]).strip()
 
 
+class LiveAudioAssembler:
+    """
+    Accept small PCM transport frames and create stable 1.6 s ASR steps.
+
+    Before speech begins, only a short rolling pre-roll is kept. Once speech onset
+    is detected, that pre-roll becomes the start of the first ASR chunk. This avoids
+    wasting most of the first 1.6 s window on startup silence while preserving the
+    first consonants/phonemes. After onset, audio remains continuous; natural pauses
+    do NOT reset the ASR caches.
+    """
+
+    def __init__(self):
+        self.pre_roll = np.empty(0, dtype=np.float32)
+        self.pending = np.empty(0, dtype=np.float32)
+        self.speech_started = False
+        self.speech_onset_monotonic = None
+        self.noise_floor = 0.001
+        self.last_vad_threshold = SPEECH_ONSET_MIN_RMS
+        self.total_received_samples = 0
+        self.asr_chunk_index = 0
+
+    def _update_pre_roll(self, frame):
+        if self.pre_roll.size == 0:
+            self.pre_roll = frame.copy()
+        else:
+            self.pre_roll = np.concatenate((self.pre_roll, frame))
+        if self.pre_roll.size > PRE_ROLL_SAMPLES:
+            self.pre_roll = self.pre_roll[-PRE_ROLL_SAMPLES:]
+
+    def add_frame(self, frame):
+        frame = np.asarray(frame, dtype=np.float32).reshape(-1)
+        if frame.size == 0:
+            return [], {"rms": 0.0, "speech_started": self.speech_started, "vad_threshold": self.last_vad_threshold}
+
+        self.total_received_samples += frame.size
+        rms = float(np.sqrt(np.mean(np.square(frame))))
+        if not np.isfinite(rms):
+            rms = 0.0
+
+        if not self.speech_started:
+            self._update_pre_roll(frame)
+
+            # Update ambient noise estimate only while the frame still looks quiet.
+            adaptive_probe = max(SPEECH_ONSET_MIN_RMS, self.noise_floor * SPEECH_ONSET_NOISE_MULTIPLIER)
+            if rms < adaptive_probe:
+                self.noise_floor = (0.92 * self.noise_floor) + (0.08 * rms)
+
+            self.last_vad_threshold = min(
+                SPEECH_ONSET_MAX_THRESHOLD,
+                max(SPEECH_ONSET_MIN_RMS, self.noise_floor * SPEECH_ONSET_NOISE_MULTIPLIER),
+            )
+
+            if rms >= self.last_vad_threshold:
+                self.speech_started = True
+                self.speech_onset_monotonic = time.perf_counter()
+                self.pending = self.pre_roll.copy()
+                self.pre_roll = np.empty(0, dtype=np.float32)
+            else:
+                return [], {
+                    "rms": rms,
+                    "speech_started": False,
+                    "vad_threshold": self.last_vad_threshold,
+                    "buffered_audio_ms": round(self.pre_roll.size * 1000.0 / SAMPLE_RATE, 1),
+                }
+        else:
+            self.pending = np.concatenate((self.pending, frame))
+
+        chunks = []
+        while self.pending.size >= STREAM_CHUNK_SAMPLES:
+            chunk = self.pending[:STREAM_CHUNK_SAMPLES].copy()
+            self.pending = self.pending[STREAM_CHUNK_SAMPLES:]
+            self.asr_chunk_index += 1
+            chunks.append((self.asr_chunk_index, chunk))
+
+        return chunks, {
+            "rms": rms,
+            "speech_started": self.speech_started,
+            "vad_threshold": self.last_vad_threshold,
+            "buffered_audio_ms": round(self.pending.size * 1000.0 / SAMPLE_RATE, 1),
+        }
+
+
 class CacheAwareStreamingSession:
     """Per-WebSocket NeMo cache + RNNT hypothesis state."""
 
@@ -1197,6 +1309,14 @@ class CacheAwareStreamingSession:
         self.previous_hypotheses = None
         self.step_num = 0
         self.last_stream_text = ""
+        self.cache_pre_encode = None
+
+        streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
+        pre_cache = getattr(streaming_cfg, "pre_encode_cache_size", 0) if streaming_cfg is not None else 0
+        if isinstance(pre_cache, (list, tuple)):
+            self.pre_encode_cache_size = int(pre_cache[-1]) if pre_cache else 0
+        else:
+            self.pre_encode_cache_size = int(pre_cache or 0)
 
     def process_chunk(self, audio_signal):
         signal = np.asarray(audio_signal, dtype=np.float32).reshape(-1)
@@ -1228,6 +1348,23 @@ class CacheAwareStreamingSession:
                 input_signal=audio_tensor,
                 length=audio_len,
             )
+
+            # Mirror NeMo's CacheAwareStreamingAudioBuffer at the feature level:
+            # later chunks receive the previous mel-frame tail required by the
+            # pre-encoder/subsampler, then conformer_stream_step drops the matching
+            # extra pre-encoded outputs. No acoustic overlap is resent from Unity.
+            current_features = processed_signal
+            if (
+                self.step_num > 0
+                and self.pre_encode_cache_size > 0
+                and self.cache_pre_encode is not None
+            ):
+                processed_signal = torch.cat((self.cache_pre_encode, current_features), dim=-1)
+                processed_signal_length = processed_signal_length + self.cache_pre_encode.shape[-1]
+
+            if self.pre_encode_cache_size > 0:
+                self.cache_pre_encode = current_features[..., -self.pre_encode_cache_size:].detach()
+
             preprocess_ms = (time.perf_counter() - preprocess_started) * 1000.0
 
             # Mirror NeMo's own cache-aware streaming simulation:
@@ -1314,6 +1451,8 @@ async def _matching_worker(websocket, match_queue, send_lock):
             stream_text = item.get("stream_text", "")
             rms = item["rms"]
             no_text_decision = item.get("no_text_decision")
+            speech_onset_monotonic = item.get("speech_onset_monotonic")
+            asr_chunk_index = item.get("asr_chunk_index", 0)
             match_started = time.perf_counter()
 
             if no_text_decision:
@@ -1337,6 +1476,17 @@ async def _matching_worker(websocket, match_queue, send_lock):
             messages = ensure_message_diagnostics(messages, transcription)
             result = messages[-1] if messages else None
             match_ms = (time.perf_counter() - match_started) * 1000.0
+            speech_to_match_ms = (
+                (time.perf_counter() - speech_onset_monotonic) * 1000.0
+                if speech_onset_monotonic is not None
+                else 0.0
+            )
+            safe_to_display = any(
+                isinstance(message, dict)
+                and message.get("safety") == "SAFE_TO_DISPLAY"
+                and bool(message.get("text") or message.get("display_text"))
+                for message in messages
+            )
 
             await _safe_ws_send_json(websocket, send_lock, {
                 "success": True,
@@ -1346,6 +1496,9 @@ async def _matching_worker(websocket, match_queue, send_lock):
                 "transcription": transcription,
                 "stream_text": stream_text,
                 "match_ms": round(match_ms, 1),
+                "speech_to_match_ms": round(speech_to_match_ms, 1),
+                "pbi_2s_server_met": bool(safe_to_display and speech_to_match_ms <= 2000.0),
+                "asr_chunk_index": int(asr_chunk_index),
                 "result": result,
                 "messages": messages,
             })
@@ -1356,12 +1509,14 @@ async def _matching_worker(websocket, match_queue, send_lock):
 @app.websocket("/ws-stream")
 async def websocket_stream_endpoint(websocket: WebSocket):
     await websocket.accept()
-    print("Client connected to cache-aware Quran WebSocket Audio Stream!")
+    print("Client connected to Quran WebSocket: 80 ms transport -> onset buffer -> 1.6 s cache-aware ASR")
 
     send_lock = asyncio.Lock()
     match_queue = asyncio.Queue()
     matching_task = asyncio.create_task(_matching_worker(websocket, match_queue, send_lock))
     asr_session = CacheAwareStreamingSession()
+    audio_assembler = LiveAudioAssembler()
+    last_waiting_notice = 0.0
 
     try:
         while True:
@@ -1373,79 +1528,102 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                 print(f"Ignoring malformed float32 PCM frame: {len(data)} bytes")
                 continue
 
-            audio_signal = np.frombuffer(data, dtype=np.float32).copy()
-            if audio_signal.size == 0:
+            transport_audio = np.frombuffer(data, dtype=np.float32).copy()
+            if transport_audio.size == 0:
                 continue
 
-            rms = float(np.sqrt(np.mean(np.square(audio_signal))))
-            if not np.isfinite(rms):
-                rms = 0.0
+            chunks, audio_state = audio_assembler.add_frame(transport_audio)
 
-            if rms < SILENCE_RMS_THRESHOLD:
+            # Before recitation starts, do not feed startup/room silence to FastConformer.
+            # Send a throttled status only so Unity can show that the connection is alive.
+            if not audio_state.get("speech_started", False):
+                now = time.perf_counter()
+                if now - last_waiting_notice >= 0.8:
+                    last_waiting_notice = now
+                    await _safe_ws_send_json(websocket, send_lock, {
+                        "success": True,
+                        "phase": "STATUS",
+                        "server_stage": "WAITING_FOR_SPEECH",
+                        "audio_rms": round(float(audio_state.get("rms", 0.0)), 6),
+                        "vad_threshold": round(float(audio_state.get("vad_threshold", 0.0)), 6),
+                        "buffered_audio_ms": float(audio_state.get("buffered_audio_ms", 0.0)),
+                        "transcription": "",
+                        "stream_text": asr_session.last_stream_text,
+                        "result": None,
+                        "messages": [],
+                    })
+                continue
+
+            # Most 80 ms frames only fill the buffer. Inference runs only when a full
+            # 1.6 s model step is available.
+            if not chunks:
+                continue
+
+            for asr_chunk_index, audio_signal in chunks:
+                chunk_rms = float(np.sqrt(np.mean(np.square(audio_signal))))
+                if not np.isfinite(chunk_rms):
+                    chunk_rms = 0.0
+
+                try:
+                    asr_result = await asyncio.to_thread(asr_session.process_chunk, audio_signal)
+                except Exception as stream_err:
+                    print(f"Cache-aware streaming inference error: {stream_err}")
+                    await _safe_ws_send_json(websocket, send_lock, {
+                        "success": False,
+                        "phase": "ERROR",
+                        "server_stage": "ASR_ERROR",
+                        "audio_rms": round(chunk_rms, 6),
+                        "error": str(stream_err),
+                    })
+                    continue
+
+                stream_text = asr_result["stream_text"]
+                transcription = asr_result["incremental_text"]
+
+                if not stream_text:
+                    stage = "ASR_EMPTY_HYPOTHESIS"
+                    no_text_decision = "ASR_EMPTY_HYPOTHESIS"
+                elif not transcription:
+                    stage = "ASR_NO_NEW_TEXT"
+                    no_text_decision = "ASR_NO_NEW_TEXT"
+                else:
+                    stage = "CACHE_AWARE_ASR"
+                    no_text_decision = None
+
+                speech_to_asr_ms = (
+                    (time.perf_counter() - audio_assembler.speech_onset_monotonic) * 1000.0
+                    if audio_assembler.speech_onset_monotonic is not None
+                    else 0.0
+                )
+
+                # Immediate ASR output; Quran matching follows asynchronously.
                 await _safe_ws_send_json(websocket, send_lock, {
                     "success": True,
-                    "phase": "FINAL",
-                    "server_stage": "SILENCE",
-                    "audio_rms": round(rms, 6),
-                    "transcription": "",
-                    "stream_text": asr_session.last_stream_text,
-                    "result": {
-                        "mode": "QURAN",
-                        "decision": "SILENCE_OR_LOW_AUDIO",
-                        "safety": "DO_NOT_DISPLAY",
-                    },
+                    "phase": "PARTIAL",
+                    "server_stage": stage,
+                    "audio_rms": round(chunk_rms, 6),
+                    "vad_threshold": round(float(audio_state.get("vad_threshold", 0.0)), 6),
+                    "buffered_audio_ms": float(audio_state.get("buffered_audio_ms", 0.0)),
+                    "transcription": transcription,
+                    "stream_text": stream_text,
+                    "asr_ms": round(asr_result["asr_ms"], 1),
+                    "preprocess_ms": round(asr_result["preprocess_ms"], 1),
+                    "stream_step_ms": round(asr_result["stream_step_ms"], 1),
+                    "stream_step": int(asr_result["step_num"]),
+                    "asr_chunk_index": int(asr_chunk_index),
+                    "speech_to_asr_ms": round(speech_to_asr_ms, 1),
+                    "result": None,
                     "messages": [],
                 })
-                continue
 
-            try:
-                asr_result = await asyncio.to_thread(asr_session.process_chunk, audio_signal)
-            except Exception as stream_err:
-                print(f"Cache-aware streaming inference error: {stream_err}")
-                await _safe_ws_send_json(websocket, send_lock, {
-                    "success": False,
-                    "phase": "ERROR",
-                    "server_stage": "ASR_ERROR",
-                    "audio_rms": round(rms, 6),
-                    "error": str(stream_err),
+                await match_queue.put({
+                    "transcription": transcription,
+                    "stream_text": stream_text,
+                    "rms": chunk_rms,
+                    "no_text_decision": no_text_decision,
+                    "speech_onset_monotonic": audio_assembler.speech_onset_monotonic,
+                    "asr_chunk_index": asr_chunk_index,
                 })
-                continue
-
-            stream_text = asr_result["stream_text"]
-            transcription = asr_result["incremental_text"]
-
-            if not stream_text:
-                stage = "ASR_EMPTY_HYPOTHESIS"
-                no_text_decision = "ASR_EMPTY_HYPOTHESIS"
-            elif not transcription:
-                stage = "ASR_NO_NEW_TEXT"
-                no_text_decision = "ASR_NO_NEW_TEXT"
-            else:
-                stage = "CACHE_AWARE_ASR"
-                no_text_decision = None
-
-            # Immediate ASR result; Quran matching follows asynchronously.
-            await _safe_ws_send_json(websocket, send_lock, {
-                "success": True,
-                "phase": "PARTIAL",
-                "server_stage": stage,
-                "audio_rms": round(rms, 6),
-                "transcription": transcription,
-                "stream_text": stream_text,
-                "asr_ms": round(asr_result["asr_ms"], 1),
-                "preprocess_ms": round(asr_result["preprocess_ms"], 1),
-                "stream_step_ms": round(asr_result["stream_step_ms"], 1),
-                "stream_step": int(asr_result["step_num"]),
-                "result": None,
-                "messages": [],
-            })
-
-            await match_queue.put({
-                "transcription": transcription,
-                "stream_text": stream_text,
-                "rms": rms,
-                "no_text_decision": no_text_decision,
-            })
 
     except WebSocketDisconnect:
         print("Client disconnected from cache-aware WebSocket Stream.")
