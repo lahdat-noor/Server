@@ -1588,6 +1588,7 @@ async def _matching_worker(websocket, match_queue, send_lock, session_id, stats)
             no_text_decision = item.get("no_text_decision")
             speech_onset_monotonic = item.get("speech_onset_monotonic")
             speech_onset_client_unix_ms = item.get("speech_onset_client_unix_ms")
+            chunk_client_unix_ms = item.get("chunk_client_unix_ms")
             asr_chunk_index = item.get("asr_chunk_index", 0)
             asr_step = item.get("asr_step", 0)
             chunk_ready_rx_monotonic = item.get("chunk_ready_rx_monotonic")
@@ -1633,11 +1634,10 @@ async def _matching_worker(websocket, match_queue, send_lock, session_id, stats)
                 if speech_onset_monotonic is not None
                 else 0.0
             )
-            client_speech_to_match_ms_est = (
-                float(int(time.time() * 1000) - speech_onset_client_unix_ms)
-                if speech_onset_client_unix_ms is not None
-                else 0.0
-            )
+            # Do not subtract client Unix time from server Unix time; the clocks may differ
+            # by several seconds. Unity will compute true client-observed latency when this
+            # response comes back, using the echoed client timestamps below.
+            client_speech_to_match_ms_est = 0.0
             chunk_ready_to_match_ms = (
                 (match_done_now - chunk_ready_rx_monotonic) * 1000.0
                 if chunk_ready_rx_monotonic is not None
@@ -1659,20 +1659,15 @@ async def _matching_worker(websocket, match_queue, send_lock, session_id, stats)
             if safe_to_display:
                 stats["safe_display_count"] = stats.get("safe_display_count", 0) + 1
 
-            # First displayed Quran text is measured from detected speech onset.
-            # Later updates use the logical start of the model step as a conservative
-            # server-side diagnostic. End-to-end PBI measurement still belongs on the
-            # worshipper display path once that side is connected.
+            # These are SERVER-ONLY monotonic diagnostics. They are useful for finding
+            # server delay, but the real <=2s client-observed metric is calculated in Unity
+            # using timestamps produced and consumed by the same client clock.
             if safe_to_display and stats.get("safe_display_count", 0) == 1:
-                if 0.0 < client_speech_to_match_ms_est < 60000.0:
-                    pbi_metric_ms = client_speech_to_match_ms_est
-                    pbi_metric_kind = "FIRST_CLIENT_TO_SERVER_ESTIMATE"
-                else:
-                    pbi_metric_ms = speech_to_match_ms
-                    pbi_metric_kind = "FIRST_FROM_SERVER_SPEECH_ONSET"
+                pbi_metric_ms = speech_to_match_ms
+                pbi_metric_kind = "SERVER_ONLY_FIRST_FROM_ONSET"
             elif safe_to_display:
                 pbi_metric_ms = chunk_start_to_match_ms
-                pbi_metric_kind = "UPDATE_FROM_CHUNK_START"
+                pbi_metric_kind = "SERVER_ONLY_UPDATE_FROM_CHUNK_START"
             else:
                 pbi_metric_ms = 0.0
                 pbi_metric_kind = "NO_SAFE_DISPLAY"
@@ -1724,6 +1719,8 @@ async def _matching_worker(websocket, match_queue, send_lock, session_id, stats)
                 "pbi_metric_ms": round(pbi_metric_ms, 1),
                 "pbi_metric_kind": pbi_metric_kind,
                 "pbi_2s_server_met": pbi_met,
+                "speech_onset_client_unix_ms": int(speech_onset_client_unix_ms or 0),
+                "chunk_client_unix_ms": int(chunk_client_unix_ms or 0),
                 "asr_chunk_index": int(asr_chunk_index),
                 "stream_step": int(asr_step),
                 "match_queue_depth": int(match_queue.qsize()),
@@ -1772,12 +1769,51 @@ async def _asr_worker(
             queue_wait_ms = (time.perf_counter() - received_monotonic) * 1000.0
             stats["max_audio_queue_wait_ms"] = max(stats.get("max_audio_queue_wait_ms", 0.0), queue_wait_ms)
 
-            chunks, audio_state = audio_assembler.add_frame(
-                audio_signal_transport,
-                frame_received_monotonic=received_monotonic,
-                transport_seq=transport_seq,
-                client_unix_ms=item.get("client_unix_ms"),
-            )
+            # The protocol expects 80 ms transport frames. For robustness, if an old Unity
+            # Inspector value sends a larger packet, split it here so VAD/pre-roll operate at
+            # 80 ms granularity instead of discarding most of a multi-second packet.
+            transport_subframes = []
+            if audio_signal_transport.size <= TRANSPORT_FRAME_SAMPLES:
+                transport_subframes.append((audio_signal_transport, item.get("client_unix_ms")))
+            else:
+                packet_duration_ms = audio_signal_transport.size * 1000.0 / SAMPLE_RATE
+                packet_end_client_ms = item.get("client_unix_ms")
+                packet_start_client_ms = (
+                    int(packet_end_client_ms - packet_duration_ms)
+                    if packet_end_client_ms is not None
+                    else None
+                )
+                for sub_start in range(0, audio_signal_transport.size, TRANSPORT_FRAME_SAMPLES):
+                    sub = audio_signal_transport[sub_start:sub_start + TRANSPORT_FRAME_SAMPLES]
+                    if sub.size == 0:
+                        continue
+                    sub_client_ms = (
+                        int(packet_start_client_ms + ((sub_start + sub.size) * 1000.0 / SAMPLE_RATE))
+                        if packet_start_client_ms is not None
+                        else None
+                    )
+                    transport_subframes.append((sub, sub_client_ms))
+
+            all_chunks = []
+            audio_state = None
+            for sub_index, (subframe, sub_client_ms) in enumerate(transport_subframes):
+                sub_chunks, audio_state = audio_assembler.add_frame(
+                    subframe,
+                    frame_received_monotonic=received_monotonic,
+                    transport_seq=transport_seq,
+                    client_unix_ms=sub_client_ms,
+                )
+                all_chunks.extend(sub_chunks)
+
+            chunks = all_chunks
+            if audio_state is None:
+                audio_state = {
+                    "rms": 0.0,
+                    "speech_started": audio_assembler.speech_started,
+                    "speech_just_started": False,
+                    "vad_threshold": audio_assembler.last_vad_threshold,
+                    "buffered_audio_ms": round(audio_assembler.pending.size * 1000.0 / SAMPLE_RATE, 1),
+                }
 
             if audio_state.get("speech_just_started", False):
                 diag(
@@ -1904,16 +1940,11 @@ async def _asr_worker(
                     if actual_ready is not None
                     else 0.0
                 )
-                client_frame_to_asr_ms = (
-                    float(int(time.time() * 1000) - chunk_info.get("client_unix_ms"))
-                    if chunk_info.get("client_unix_ms") is not None
-                    else 0.0
-                )
-                client_speech_to_asr_ms_est = (
-                    float(int(time.time() * 1000) - audio_assembler.speech_onset_client_unix_ms)
-                    if audio_assembler.speech_onset_client_unix_ms is not None
-                    else 0.0
-                )
+                # Cross-machine wall-clock subtraction is invalid without clock sync.
+                # Keep these legacy fields at zero; Unity computes accurate same-clock values
+                # from echoed timestamps when it receives the response.
+                client_frame_to_asr_ms = 0.0
+                client_speech_to_asr_ms_est = 0.0
 
                 diag(
                     "ASR_DONE",
@@ -1957,6 +1988,8 @@ async def _asr_worker(
                     "client_frame_to_asr_ms": round(client_frame_to_asr_ms, 1),
                     "client_speech_to_asr_ms_est": round(client_speech_to_asr_ms_est, 1),
                     "transport_seq": int(chunk_info.get("transport_seq") or 0),
+                    "speech_onset_client_unix_ms": int(audio_assembler.speech_onset_client_unix_ms or 0),
+                    "chunk_client_unix_ms": int(chunk_info.get("client_unix_ms") or 0),
                     "result": None,
                     "messages": [],
                 })
@@ -1969,6 +2002,7 @@ async def _asr_worker(
                     "no_text_decision": no_text_decision,
                     "speech_onset_monotonic": audio_assembler.speech_onset_monotonic,
                     "speech_onset_client_unix_ms": audio_assembler.speech_onset_client_unix_ms,
+                    "chunk_client_unix_ms": chunk_info.get("client_unix_ms"),
                     "asr_chunk_index": asr_chunk_index,
                     "asr_step": asr_result["step_num"],
                     "chunk_ready_rx_monotonic": actual_ready,
@@ -2090,9 +2124,22 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                     )
             last_transport_seq = transport_seq
 
+            # IMPORTANT: client and server wall clocks are not guaranteed to be synchronized.
+            # We keep the client timestamp only to echo it back to Unity, where elapsed time is
+            # measured on the same client clock. Do not use server_time - client_time as latency.
             client_to_server_ms = None
-            if client_unix_ms is not None:
-                client_to_server_ms = float(received_unix_ms - client_unix_ms)
+            packet_audio_ms = float(transport_audio.size * 1000.0 / SAMPLE_RATE)
+
+            if transport_audio.size != TRANSPORT_FRAME_SAMPLES:
+                diag(
+                    "RX_FRAME_SIZE_MISMATCH",
+                    session_id,
+                    seq=transport_seq,
+                    samples=transport_audio.size,
+                    expected_samples=TRANSPORT_FRAME_SAMPLES,
+                    packet_audio_ms=packet_audio_ms,
+                    expected_audio_ms=TRANSPORT_FRAME_SECONDS * 1000.0,
+                )
 
             rms = float(np.sqrt(np.mean(np.square(transport_audio))))
             if not np.isfinite(rms):
@@ -2113,7 +2160,9 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                     samples=transport_audio.size,
                     rms=rms,
                     rx_gap_ms=rx_gap_ms,
-                    client_to_server_ms=client_to_server_ms,
+                    client_to_server_ms="UNSYNCED_CLOCKS",
+                    packet_audio_ms=packet_audio_ms,
+                    expected_audio_ms=TRANSPORT_FRAME_SECONDS * 1000.0,
                     audio_queue_depth=queue_depth_before,
                 )
 
