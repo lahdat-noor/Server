@@ -1,4 +1,4 @@
-# POST BASELINE RESTORE v1 - FULL-CONTEXT TRANSCRIBE
+# POST LOW-LATENCY v2 - FULL-CONTEXT TRANSCRIBE
 from pathlib import Path
 import re
 import sqlite3
@@ -68,6 +68,28 @@ try:
 except Exception as e:
     print(f"Error loading FastConformer model file: {e}")
     raise
+
+# Warm the exact same native full-context transcribe() path once at boot.
+# This moves NeMo/Lhotse first-call initialization out of the Imam's first clip.
+def _warmup_full_context_model_once():
+    warmup_path = AUDIO_DIR / "_warmup_full_context.wav"
+    try:
+        warmup_audio = np.zeros(int(1.2 * 16000), dtype=np.float32)
+        sf.write(str(warmup_path), warmup_audio, 16000, subtype="PCM_16")
+        started = time.perf_counter()
+        with torch.inference_mode():
+            recognizer_model.transcribe([str(warmup_path)])
+        print(f"[POST_WARMUP_DONE] {(time.perf_counter() - started) * 1000.0:.1f} ms")
+    except Exception as warmup_error:
+        print(f"[POST_WARMUP_WARNING] {warmup_error}")
+    finally:
+        try:
+            if warmup_path.exists():
+                warmup_path.unlink()
+        except Exception:
+            pass
+
+_warmup_full_context_model_once()
 
 # =========================================================
 # Load Quran database once
@@ -1069,14 +1091,14 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="post-baseline-v1")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="post-low-latency-v2")
 model_lock = threading.Lock()
 
 @app.get("/")
 def home():
     return {
         "success": True,
-        "message": "Quran server is running in FULL-CONTEXT WAV POST baseline mode",
+        "message": "Quran server is running in FULL-CONTEXT WAV POST low-latency mode",
         "asr_mode": "FULL_CONTEXT_TRANSCRIBE_POST",
         "ayahs_loaded": len(quran_df)
     }
@@ -1172,31 +1194,51 @@ async def websocket_stream_endpoint(websocket: WebSocket):
 
 # 🌟 2. HTTP POST Upload Endpoint (القديم لتأكيد الخدمة والنسخ الاحتياطي) 🌟
 def transcribe_quran_audio_offline(audio_path):
-    output_wav = str(audio_path) + "_fixed.wav"
+    """Transcribe one complete clip without changing the checkpoint's native mode.
+
+    Unity already sends 16 kHz mono PCM WAV. Use that file directly whenever
+    possible and invoke ffmpeg only as a compatibility fallback.
+    Returns: (text, rms, low_rms, preprocessing_mode, duration_seconds)
+    """
+    audio_path = Path(audio_path)
+    transcribe_path = audio_path
+    fallback_wav = Path(str(audio_path) + "_fixed.wav")
+    preprocessing_mode = "DIRECT_16K_MONO_WAV"
+
     try:
-        import subprocess
-        subprocess.run([
-            'ffmpeg', '-y', '-i', str(audio_path),
-            '-ar', '16000', '-ac', '1', '-f', 'wav', output_wav
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        
-        data, samplerate = sf.read(output_wav, dtype='float32')
+        data, samplerate = sf.read(str(audio_path), dtype="float32", always_2d=False)
+        channels = 1 if getattr(data, "ndim", 1) == 1 else int(data.shape[1])
+
+        if samplerate != 16000 or channels != 1:
+            import subprocess
+            subprocess.run([
+                "ffmpeg", "-y", "-i", str(audio_path),
+                "-ar", "16000", "-ac", "1", "-f", "wav", str(fallback_wav)
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            data, samplerate = sf.read(str(fallback_wav), dtype="float32", always_2d=False)
+            transcribe_path = fallback_wav
+            preprocessing_mode = "FFMPEG_FALLBACK"
     except Exception as e:
         raise ValueError(f"Could not process audio format: {e}")
 
-    rms = float(np.sqrt(np.mean(np.square(data))))
-    if rms < SILENCE_RMS_THRESHOLD:
-        return "", rms
+    if getattr(data, "ndim", 1) > 1:
+        data = np.mean(data, axis=1)
 
-    files = [output_wav]
-    transcriptions = recognizer_model.transcribe(files)
-    
+    duration_seconds = float(len(data)) / float(samplerate) if samplerate else 0.0
+    rms = float(np.sqrt(np.mean(np.square(data)))) if len(data) else 0.0
+    low_rms = rms < SILENCE_RMS_THRESHOLD
+    if low_rms:
+        return "", rms, True, preprocessing_mode, duration_seconds
+
+    with torch.inference_mode():
+        transcriptions = recognizer_model.transcribe([str(transcribe_path)])
+
     text = ""
     if transcriptions and len(transcriptions) > 0:
         res = transcriptions[0]
-        text = res.text if hasattr(res, 'text') else str(res)
+        text = res.text if hasattr(res, "text") else str(res)
 
-    return text.strip(), rms
+    return text.strip(), rms, False, preprocessing_mode, duration_seconds
 
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
@@ -1214,15 +1256,23 @@ async def upload_audio(audio: UploadFile = File(...)):
 
         with model_lock:
             inference_start = time.perf_counter()
-            transcription, rms = transcribe_quran_audio_offline(temp_audio_path)
+            transcription, rms, low_rms, preprocessing_mode, duration_seconds = transcribe_quran_audio_offline(temp_audio_path)
             inference_seconds = time.perf_counter() - inference_start
 
+            print(
+                f"[POST_ASR] file={audio.filename} duration={duration_seconds:.3f}s "
+                f"rms={rms:.6f} preprocess={preprocessing_mode} "
+                f"asr={inference_seconds:.3f}s text={transcription!r}"
+            )
+
             if not transcription:
+                empty_decision = "SILENCE_OR_LOW_AUDIO" if low_rms else "ASR_EMPTY_HYPOTHESIS"
+                empty_reason = "Audio below RMS threshold" if low_rms else "Non-silent audio produced an empty ASR hypothesis"
                 messages = [{
                     "mode": "QURAN", "surah": None, "ayah": None, "text": None,
-                    "decision": "SILENCE_OR_LOW_AUDIO", "safety": "DO_NOT_DISPLAY",
+                    "decision": empty_decision, "safety": "DO_NOT_DISPLAY",
                     "last_confirmed_surah": tracker.last_surah, "last_confirmed_ayah": tracker.last_ayah,
-                    "last_confirmed_text": tracker.last_display_text, "safety_reason": "Audio below RMS threshold",
+                    "last_confirmed_text": tracker.last_display_text, "safety_reason": empty_reason,
                     "tracker_reason": "Tracker state preserved"
                 }]
             else:
@@ -1238,6 +1288,8 @@ async def upload_audio(audio: UploadFile = File(...)):
             "filename": audio.filename,
             "size_bytes": len(audio_bytes),
             "audio_rms": round(rms, 6),
+            "audio_duration_seconds": round(duration_seconds, 3),
+            "preprocessing_mode": preprocessing_mode,
             "transcription": transcription,
             "inference_seconds": round(inference_seconds, 2),
             "total_seconds": round(total_seconds, 2),
