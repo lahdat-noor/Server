@@ -1,6 +1,5 @@
-# VERSION 3.9.2 - LIVE CACHE-AWARE RNNT + POST-SESSION OFFLINE COMPARISON DIAGNOSTIC
-# Goal: keep the proven v3.9.1 live path unchanged, then compare the exact startup audio
-# after Stop using non-streaming transcribe() so diagnostics do not contaminate live latency.
+# ROLLING FULL-TRANSCRIBE v1
+# Goal: keep the proven 80 ms WebSocket transport/readiness flow, but return NeMo to full-window transcribe() instead of cache-aware RNNT streaming.
 from pathlib import Path
 import asyncio
 import copy
@@ -53,30 +52,40 @@ FIRST_MATCH_MIN_OVERLAP = 2
 # =========================================================
 # Load & Configure FastConformer Quran Model for model-card encoder cache streaming
 # =========================================================
-print("Loading FastConformer Quran model for official NeMo RNNT cache-aware streaming diagnostics...")
+print("Loading FastConformer Quran model for rolling full-window transcribe()...")
 
 MODEL_REPO_ID = "mohammed/fastconformer-quran-ar"
 MODEL_FILENAME = "phase3_full/phase3_full_wer0.0014.nemo"
 SAMPLE_RATE = 16000
-STREAM_CHUNK_SECONDS = 1.6
-STREAM_CHUNK_SAMPLES = int(SAMPLE_RATE * STREAM_CHUNK_SECONDS)
-
-# Unity now sends small transport frames. The server buffers them into the model's
-# required 1.6 s cache-aware ASR steps. A short pre-roll keeps the first phonemes.
+# Unity transport stays exactly as tested: 80 ms float32 mono at 16 kHz.
 TRANSPORT_FRAME_SECONDS = 0.08
 TRANSPORT_FRAME_SAMPLES = int(SAMPLE_RATE * TRANSPORT_FRAME_SECONDS)
+
+# Keep 240 ms before detected speech so the first phonemes are not clipped.
 PRE_ROLL_SECONDS = 0.24
 PRE_ROLL_SAMPLES = int(SAMPLE_RATE * PRE_ROLL_SECONDS)
 SPEECH_ONSET_MIN_RMS = 0.008
 SPEECH_ONSET_NOISE_MULTIPLIER = 2.5
 SPEECH_ONSET_MAX_THRESHOLD = 0.04
 
-# v3.9 diagnostic baseline: no startup history, no CTC selection, no synthetic prefix.
-# Keep the proven model warm-up and save exactly what the server received so the same
-# audio can be compared later against a fresh offline model if streaming still fails.
+# Full-window recognition strategy.
+# The first attempt is 1.36 s TOTAL including 240 ms pre-roll, so it becomes ready
+# about 1.12 s after detected onset. If it is blank, the same beginning is retried
+# with 1.68 s and 2.00 s of accumulated audio. After startup, use a 2.00 s rolling
+# window every 0.80 s. This keeps enough context while allowing the CPU transcribe()
+# path time to finish before the next normal update under typical conditions.
+STARTUP_WINDOW_SECONDS = (1.36, 1.68, 2.00)
+STARTUP_WINDOW_SAMPLES = tuple(int(round(SAMPLE_RATE * s)) for s in STARTUP_WINDOW_SECONDS)
+ROLLING_WINDOW_SECONDS = 2.00
+ROLLING_WINDOW_SAMPLES = int(round(SAMPLE_RATE * ROLLING_WINDOW_SECONDS))
+ROLLING_HOP_SECONDS = 0.80
+ROLLING_HOP_SAMPLES = int(round(SAMPLE_RATE * ROLLING_HOP_SECONDS))
+# Backward-compatible field used in status/diagnostic payloads.
+STREAM_CHUNK_SECONDS = STARTUP_WINDOW_SECONDS[0]
+STREAM_CHUNK_SAMPLES = STARTUP_WINDOW_SAMPLES[0]
+
 ENABLE_MODEL_WARMUP = os.getenv("ENABLE_MODEL_WARMUP", "1").strip().lower() not in {"0", "false", "off", "no"}
 ENABLE_SESSION_AUDIO_CAPTURE = os.getenv("ENABLE_SESSION_AUDIO_CAPTURE", "1").strip().lower() not in {"0", "false", "off", "no"}
-ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC = os.getenv("ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 # =========================================================
 # Streaming diagnostics / transport protocol
@@ -206,11 +215,11 @@ try:
         pad_to=getattr(getattr(recognizer_model.preprocessor, "featurizer", None), "pad_to", getattr(pre_cfg, "pad_to", None)),
         normalize=getattr(pre_cfg, "normalize", None),
         features=getattr(pre_cfg, "features", None),
-        decoder="rnnt_partial_on_cache_aware_encoder",
+        decoder="full_window_transcribe",
     )
 
     print(
-        "NeMo FastConformer loaded in encoder-cache + RNNT partial-hypothesis streaming mode | "
+        "NeMo FastConformer loaded for rolling full-window transcribe() | "
         f"device={device} | chunk={STREAM_CHUNK_SECONDS:.1f}s ({STREAM_CHUNK_SAMPLES} samples)"
     )
     streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
@@ -220,15 +229,17 @@ try:
         model=MODEL_REPO_ID,
         device=str(device),
         sample_rate=SAMPLE_RATE,
-        model_chunk_ms=STREAM_CHUNK_SECONDS * 1000.0,
+        model_chunk_ms=STARTUP_WINDOW_SECONDS[0] * 1000.0,
+        rolling_window_ms=ROLLING_WINDOW_SECONDS * 1000.0,
+        rolling_hop_ms=ROLLING_HOP_SECONDS * 1000.0,
         transport_frame_ms=TRANSPORT_FRAME_SECONDS * 1000.0,
         pre_roll_ms=PRE_ROLL_SECONDS * 1000.0,
         att_context=getattr(recognizer_model.encoder, "att_context_size", None),
         pre_encode_cache=getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
         drop_extra=getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
         diagnostics=STREAM_DIAGNOSTICS,
-        streaming_decoder="rnnt_partial_on_cache_aware_encoder",
-        encoder_api="encoder.cache_aware_stream_step",
+        streaming_decoder="full_window_transcribe",
+        encoder_api="recognizer_model.transcribe",
     )
 except Exception as e:
     print(f"Error loading/configuring FastConformer streaming model: {e}")
@@ -1274,78 +1285,86 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.9.2-post-session-offline-compare")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="rolling-full-transcribe-v1")
 model_lock = threading.Lock()
 tracker_lock = threading.Lock()
 last_diagnostic_audio_lock = threading.Lock()
 last_diagnostic_audio = {"path": None, "session_id": None, "samples": 0}
 
 
-def _warmup_streaming_model_once():
-    """Warm the exact encoder-cache + RNNT decoder path used by live sessions.
+def _extract_full_transcribe_text(transcriptions):
+    """Extract one plain transcript from NeMo transcribe() across return variants."""
+    value = transcriptions
+    if value is None:
+        return ""
+    if isinstance(value, tuple):
+        if not value:
+            return ""
+        value = value[0]
+    if isinstance(value, list):
+        if not value:
+            return ""
+        value = value[0]
+        if isinstance(value, list):
+            if not value:
+                return ""
+            value = value[0]
+    text_value = getattr(value, "text", None)
+    if isinstance(text_value, str):
+        return text_value.strip()
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip() if value is not None else ""
 
-    v3.9.0 proved that model.conformer_stream_step() + get_initial_cache_state()
-    asserts inside rel_pos_local_attn before decoding. v3.9.1 therefore warms the
-    already-proven encoder.cache_aware_stream_step() path with None caches, then
-    runs the RNNT decoder on the encoded frames. No live-session state is reused.
-    """
+
+def _transcribe_signal_full_window(signal, temp_path):
+    """Run the old reliable NeMo full-file path on already-16k mono float audio."""
+    signal = np.asarray(signal, dtype=np.float32).reshape(-1)
+    if signal.size == 0:
+        return ""
+
+    sf.write(str(temp_path), signal, SAMPLE_RATE)
+    try:
+        transcriptions = recognizer_model.transcribe([str(temp_path)])
+        return _extract_full_transcribe_text(transcriptions)
+    finally:
+        try:
+            if Path(temp_path).exists():
+                Path(temp_path).unlink()
+        except Exception:
+            pass
+
+
+def _warmup_streaming_model_once():
+    """Warm the exact full-window transcribe() path used by live recognition."""
     if not ENABLE_MODEL_WARMUP:
         diag("MODEL_WARMUP_SKIPPED", "BOOT", enabled=False)
         return
 
     started = time.perf_counter()
+    warm_path = AUDIO_DIR / "_ln_full_transcribe_warmup.wav"
     try:
-        zeros = torch.zeros((1, STREAM_CHUNK_SAMPLES), device=device, dtype=torch.float32)
-        zero_len = torch.tensor([STREAM_CHUNK_SAMPLES], device=device, dtype=torch.long)
-
-        with model_lock, torch.inference_mode():
-            p0 = time.perf_counter()
-            processed, processed_len = recognizer_model.preprocessor(
-                input_signal=zeros,
-                length=zero_len,
-            )
-            pre_ms = (time.perf_counter() - p0) * 1000.0
-
-            e0 = time.perf_counter()
-            encoded, encoded_len, _, _, _ = recognizer_model.encoder.cache_aware_stream_step(
-                processed_signal=processed,
-                processed_signal_length=processed_len,
-                cache_last_channel=None,
-                cache_last_time=None,
-                cache_last_channel_len=None,
-                keep_all_outputs=False,
-            )
-            encoder_ms = (time.perf_counter() - e0) * 1000.0
-
-            r0 = time.perf_counter()
-            best_hyp = recognizer_model.decoding.rnnt_decoder_predictions_tensor(
-                encoder_output=encoded,
-                encoded_lengths=encoded_len,
-                return_hypotheses=True,
-                partial_hypotheses=None,
-            )
-            rnnt_ms = (time.perf_counter() - r0) * 1000.0
-
-            warm_text = ""
-            if best_hyp:
-                hyp = best_hyp[0]
-                text_value = getattr(hyp, "text", None)
-                if isinstance(text_value, str):
-                    warm_text = text_value.strip()
-
+        zeros = np.zeros(STARTUP_WINDOW_SAMPLES[0], dtype=np.float32)
+        with model_lock:
+            infer_started = time.perf_counter()
+            warm_text = _transcribe_signal_full_window(zeros, warm_path)
+            infer_ms = (time.perf_counter() - infer_started) * 1000.0
         diag(
             "MODEL_WARMUP_DONE",
             "BOOT",
             total_ms=(time.perf_counter() - started) * 1000.0,
-            preprocess_ms=pre_ms,
-            encoder_ms=encoder_ms,
-            rnnt_ms=rnnt_ms,
+            transcribe_ms=infer_ms,
             warm_text=warm_text,
-            path="encoder.cache_aware_stream_step+rnnt_decoder_predictions_tensor",
+            path="recognizer_model.transcribe(full_window)",
         )
     except Exception as exc:
         diag("MODEL_WARMUP_ERROR", "BOOT", error=f"{type(exc).__name__}: {exc}")
         print(f"[LN:MODEL_WARMUP_TRACEBACK]\n{traceback.format_exc()}", flush=True)
+        try:
+            if warm_path.exists():
+                warm_path.unlink()
+        except Exception:
+            pass
 
 
 _warmup_streaming_model_once()
@@ -1353,24 +1372,22 @@ _warmup_streaming_model_once()
 
 @app.get("/")
 def home():
-    streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
     return {
         "success": True,
-        "message": "Quran server is running with encoder-cache + RNNT partial-hypothesis diagnostics",
-        "streaming_mode": "ENCODER_CACHE_AWARE_PLUS_RNNT_PARTIAL",
-        "stream_chunk_seconds": STREAM_CHUNK_SECONDS,
+        "message": "Quran server is running with 80 ms WebSocket transport + rolling full-window NeMo transcribe()",
+        "streaming_mode": "ROLLING_FULL_TRANSCRIBE",
         "sample_rate": SAMPLE_RATE,
         "device": str(device),
         "ayahs_loaded": len(quran_df),
-        "version": "3.9.2",
+        "version": "rolling-full-transcribe-v1",
         "diagnostics": STREAM_DIAGNOSTICS,
         "pre_roll_ms": PRE_ROLL_SECONDS * 1000.0,
+        "startup_windows_ms": [int(s * 1000) for s in STARTUP_WINDOW_SECONDS],
+        "rolling_window_ms": int(ROLLING_WINDOW_SECONDS * 1000),
+        "rolling_hop_ms": int(ROLLING_HOP_SECONDS * 1000),
         "model_warmup_enabled": ENABLE_MODEL_WARMUP,
         "session_audio_capture_enabled": ENABLE_SESSION_AUDIO_CAPTURE,
-        "post_session_offline_diagnostic_enabled": ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC,
-        "pre_encode_cache_size": getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
-        "drop_extra_pre_encoded": getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
-        "decoder": getattr(recognizer_model, "cur_decoder", "rnnt"),
+        "decoder": "recognizer_model.transcribe",
     }
 
 
@@ -1396,13 +1413,10 @@ def diagnostic_last_audio():
 
 @app.post("/reset-session")
 def reset_session():
-    # Quran tracker state is global in the existing project architecture.
-    # FastConformer cache state is per WebSocket connection and starts clean on connect.
     with tracker_lock:
         tracker.reset()
     diag("TRACKER_RESET", "HTTP")
-    return {"success": True, "message": "Quran tracker session reset successfully", "version": "3.9.2"}
-
+    return {"success": True, "message": "Quran tracker session reset successfully", "version": "rolling-full-transcribe-v1"}
 
 def _hypothesis_text(value):
     """Extract plain text from NeMo strings/Hypothesis/list return values."""
@@ -1453,17 +1467,11 @@ def _extract_incremental_text(previous_text, current_text):
 
 
 class LiveAudioAssembler:
-    """
-    Convert small transport frames into non-overlapping 1.6 s model steps.
-
-    Speech onset is detected only once at the beginning of a session. Natural pauses
-    after onset never reset the NeMo caches. A short pre-roll is retained so the first
-    phonemes are not clipped.
-    """
+    """Build adaptive startup windows, then overlapping rolling full-transcribe windows."""
 
     def __init__(self):
         self.pre_roll = np.empty(0, dtype=np.float32)
-        self.pending = np.empty(0, dtype=np.float32)
+        self.buffer = np.empty(0, dtype=np.float32)
         self.speech_started = False
         self.speech_onset_monotonic = None
         self.speech_onset_transport_seq = None
@@ -1471,7 +1479,16 @@ class LiveAudioAssembler:
         self.noise_floor = 0.001
         self.last_vad_threshold = SPEECH_ONSET_MIN_RMS
         self.total_received_samples = 0
+        self.total_after_onset_samples = 0
         self.asr_chunk_index = 0
+        self.startup_attempt_index = 0
+        self.rolling_mode = False
+        self.next_rolling_emit_total = None
+
+    @property
+    def pending(self):
+        # Backward-compatible diagnostic name used by existing worker/status code.
+        return self.buffer
 
     def _update_pre_roll(self, frame):
         if self.pre_roll.size == 0:
@@ -1480,6 +1497,48 @@ class LiveAudioAssembler:
             self.pre_roll = np.concatenate((self.pre_roll, frame))
         if self.pre_roll.size > PRE_ROLL_SAMPLES:
             self.pre_roll = self.pre_roll[-PRE_ROLL_SAMPLES:]
+
+    def _window_metadata(self, audio, frame_received_monotonic, transport_seq, client_unix_ms, mode):
+        self.asr_chunk_index += 1
+        window_samples = int(audio.size)
+        window_seconds = window_samples / SAMPLE_RATE
+        end_after_onset_seconds = max(
+            0.0,
+            (self.total_after_onset_samples / SAMPLE_RATE) - PRE_ROLL_SECONDS,
+        )
+        expected_ready = None
+        logical_start = None
+        if self.speech_onset_monotonic is not None:
+            expected_ready = self.speech_onset_monotonic + end_after_onset_seconds
+            logical_start = max(
+                self.speech_onset_monotonic,
+                expected_ready - window_seconds,
+            )
+        return {
+            "index": self.asr_chunk_index,
+            "audio": audio.copy(),
+            "ready_rx_monotonic": frame_received_monotonic,
+            "expected_ready_monotonic": expected_ready,
+            "logical_chunk_start_monotonic": logical_start,
+            "transport_seq": transport_seq,
+            "client_unix_ms": client_unix_ms,
+            "window_ms": window_seconds * 1000.0,
+            "window_mode": mode,
+        }
+
+    def report_recognition_result(self, has_text):
+        """Advance startup ladder after each completed full-window inference."""
+        if self.rolling_mode:
+            return
+
+        if has_text or self.startup_attempt_index >= len(STARTUP_WINDOW_SAMPLES) - 1:
+            self.rolling_mode = True
+            self.next_rolling_emit_total = self.total_after_onset_samples + ROLLING_HOP_SAMPLES
+            if self.buffer.size > ROLLING_WINDOW_SAMPLES:
+                self.buffer = self.buffer[-ROLLING_WINDOW_SAMPLES:]
+            return
+
+        self.startup_attempt_index += 1
 
     def add_frame(self, frame, frame_received_monotonic=None, transport_seq=None, client_unix_ms=None):
         frame = np.asarray(frame, dtype=np.float32).reshape(-1)
@@ -1491,7 +1550,7 @@ class LiveAudioAssembler:
                 "rms": 0.0,
                 "speech_started": self.speech_started,
                 "vad_threshold": self.last_vad_threshold,
-                "buffered_audio_ms": round(self.pending.size * 1000.0 / SAMPLE_RATE, 1),
+                "buffered_audio_ms": round(self.buffer.size * 1000.0 / SAMPLE_RATE, 1),
                 "speech_just_started": False,
             }
 
@@ -1501,17 +1560,11 @@ class LiveAudioAssembler:
             rms = 0.0
 
         speech_just_started = False
-
         if not self.speech_started:
             self._update_pre_roll(frame)
-
-            adaptive_probe = max(
-                SPEECH_ONSET_MIN_RMS,
-                self.noise_floor * SPEECH_ONSET_NOISE_MULTIPLIER,
-            )
+            adaptive_probe = max(SPEECH_ONSET_MIN_RMS, self.noise_floor * SPEECH_ONSET_NOISE_MULTIPLIER)
             if rms < adaptive_probe:
                 self.noise_floor = (0.92 * self.noise_floor) + (0.08 * rms)
-
             self.last_vad_threshold = min(
                 SPEECH_ONSET_MAX_THRESHOLD,
                 max(SPEECH_ONSET_MIN_RMS, self.noise_floor * SPEECH_ONSET_NOISE_MULTIPLIER),
@@ -1519,11 +1572,11 @@ class LiveAudioAssembler:
 
             if rms >= self.last_vad_threshold:
                 self.speech_started = True
-                # Use the RECEIVE time of the onset frame, not the later ASR-worker time.
                 self.speech_onset_monotonic = frame_received_monotonic
                 self.speech_onset_transport_seq = transport_seq
                 self.speech_onset_client_unix_ms = client_unix_ms
-                self.pending = self.pre_roll.copy()
+                self.buffer = self.pre_roll.copy()
+                self.total_after_onset_samples = int(self.buffer.size)
                 self.pre_roll = np.empty(0, dtype=np.float32)
                 speech_just_started = True
             else:
@@ -1535,47 +1588,58 @@ class LiveAudioAssembler:
                     "buffered_audio_ms": round(self.pre_roll.size * 1000.0 / SAMPLE_RATE, 1),
                 }
         else:
-            self.pending = np.concatenate((self.pending, frame))
+            self.buffer = np.concatenate((self.buffer, frame))
+            self.total_after_onset_samples += int(frame.size)
 
         chunks = []
-        while self.pending.size >= STREAM_CHUNK_SAMPLES:
-            chunk = self.pending[:STREAM_CHUNK_SAMPLES].copy()
-            self.pending = self.pending[STREAM_CHUNK_SAMPLES:]
-            self.asr_chunk_index += 1
 
-            # Model step 1 contains PRE_ROLL_SECONDS before the detected onset. For
-            # diagnostics we clamp its logical start to the speech onset itself.
-            expected_chunk_end = None
-            logical_chunk_start = None
-            if self.speech_onset_monotonic is not None:
-                expected_chunk_end = (
-                    self.speech_onset_monotonic
-                    + (self.asr_chunk_index * STREAM_CHUNK_SECONDS)
-                    - PRE_ROLL_SECONDS
-                )
-                logical_chunk_start = max(
-                    self.speech_onset_monotonic,
-                    expected_chunk_end - STREAM_CHUNK_SECONDS,
-                )
+        if not self.rolling_mode:
+            target = STARTUP_WINDOW_SAMPLES[self.startup_attempt_index]
+            if self.total_after_onset_samples >= target:
+                # Startup attempts always preserve the true beginning. If transport queued
+                # during inference, use exactly the target duration rather than an oversized clip.
+                if self.buffer.size >= target:
+                    startup_audio = self.buffer[:target]
+                else:
+                    startup_audio = self.buffer.copy()
+                chunks.append(self._window_metadata(
+                    startup_audio,
+                    frame_received_monotonic,
+                    transport_seq,
+                    client_unix_ms,
+                    mode=f"STARTUP_{STARTUP_WINDOW_SECONDS[self.startup_attempt_index]:.2f}s",
+                ))
+        else:
+            if self.next_rolling_emit_total is None:
+                self.next_rolling_emit_total = self.total_after_onset_samples + ROLLING_HOP_SAMPLES
 
-            chunks.append({
-                "index": self.asr_chunk_index,
-                "audio": chunk,
-                "ready_rx_monotonic": frame_received_monotonic,
-                "expected_ready_monotonic": expected_chunk_end,
-                "logical_chunk_start_monotonic": logical_chunk_start,
-                "transport_seq": transport_seq,
-                "client_unix_ms": client_unix_ms,
-            })
+            if (
+                self.total_after_onset_samples >= self.next_rolling_emit_total
+                and self.buffer.size >= ROLLING_WINDOW_SAMPLES
+            ):
+                rolling_audio = self.buffer[-ROLLING_WINDOW_SAMPLES:]
+                chunks.append(self._window_metadata(
+                    rolling_audio,
+                    frame_received_monotonic,
+                    transport_seq,
+                    client_unix_ms,
+                    mode="ROLLING_2.00s",
+                ))
+                # Advance by exact hop(s) so a temporary network backlog does not permanently
+                # shift the cadence. Emit at most one expensive inference per consumed frame.
+                while self.next_rolling_emit_total <= self.total_after_onset_samples:
+                    self.next_rolling_emit_total += ROLLING_HOP_SAMPLES
+                if self.buffer.size > ROLLING_WINDOW_SAMPLES:
+                    self.buffer = self.buffer[-ROLLING_WINDOW_SAMPLES:]
 
         return chunks, {
             "rms": rms,
             "speech_started": self.speech_started,
             "speech_just_started": speech_just_started,
             "vad_threshold": self.last_vad_threshold,
-            "buffered_audio_ms": round(self.pending.size * 1000.0 / SAMPLE_RATE, 1),
+            "buffered_audio_ms": round(self.buffer.size * 1000.0 / SAMPLE_RATE, 1),
+            "rolling_mode": self.rolling_mode,
         }
-
 
 def _normalized_words_for_merge(text):
     return [normalize_arabic(w) for w in str(text or "").split() if normalize_arabic(w)]
@@ -1640,85 +1704,34 @@ def _prefer_more_complete_startup_text(partial_text, history_text):
     return partial_text
 
 
-class CacheAwareStreamingSession:
-    """One WebSocket session using the proven cache-aware encoder + RNNT decoder path.
-
-    v3.9.1 intentionally changes only the ASR execution path that failed in v3.9.0:
-      * NO model.conformer_stream_step()
-      * NO encoder.get_initial_cache_state()
-      * NO manual pre-encoder feature cache
-      * encoder caches start as None, then are carried step-to-step
-      * RNNT partial hypotheses are carried step-to-step
-      * NO startup-history re-decode
-      * NO synthetic startup prefix
-      * NO CTC-selected live transcript
-
-    Transport, VAD, 1.6 s model windows, 240 ms pre-roll, Quran matching,
-    WebSocket contract and session-audio diagnostics remain unchanged.
-    """
+class FullWindowTranscribeSession:
+    """Stateless NeMo full-file inference per window; no encoder/RNNT streaming caches."""
 
     def __init__(self, session_id="-"):
         self.session_id = session_id
-
-        # This is the path that ran successfully in v3.6/v3.7.
-        self.cache_last_channel = None
-        self.cache_last_time = None
-        self.cache_last_channel_len = None
-
-        self.rnnt_previous_hypotheses = None
         self.step_num = 0
         self.last_stream_text = ""
         self.last_stage = "INIT"
-
-        streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
         diag(
             "STREAM_STATE_INIT",
             self.session_id,
-            channel_cache="None",
-            time_cache="None",
-            cache_len="None",
-            decoder="rnnt_partial_on_cache_aware_encoder",
-            cur_decoder=getattr(recognizer_model, "cur_decoder", None),
-            pre_encode_cache=getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
-            drop_extra=getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
-            keep_all_outputs=False,
+            decoder="recognizer_model.transcribe",
+            cache_state="NONE",
+            startup_windows_ms=[int(s * 1000) for s in STARTUP_WINDOW_SECONDS],
+            rolling_window_ms=int(ROLLING_WINDOW_SECONDS * 1000),
+            rolling_hop_ms=int(ROLLING_HOP_SECONDS * 1000),
         )
-
-    @staticmethod
-    def _shape(value):
-        return tuple(value.shape) if torch.is_tensor(value) else None
-
-    @staticmethod
-    def _hypothesis_text(hyp):
-        if hyp is None:
-            return ""
-
-        text_value = getattr(hyp, "text", None)
-        if isinstance(text_value, str) and text_value.strip():
-            return text_value.strip()
-
-        # Defensive fallback for NeMo builds that leave .text empty.
-        seq = getattr(hyp, "y_sequence", None)
-        if seq is None:
-            return ""
-        try:
-            if torch.is_tensor(seq):
-                ids = seq.detach().cpu().tolist()
-            else:
-                ids = list(seq)
-            return recognizer_model.tokenizer.ids_to_text([int(x) for x in ids]).strip()
-        except Exception:
-            return ""
 
     def process_chunk(self, audio_signal):
         signal = np.asarray(audio_signal, dtype=np.float32).reshape(-1)
+        self.step_num += 1
         if signal.size == 0:
             return {
-                "stream_text": self.last_stream_text,
+                "stream_text": "",
                 "incremental_text": "",
                 "ctc_text": "",
-                "rnnt_text": self.last_stream_text,
-                "selected_decoder": "rnnt" if self.last_stream_text else "none",
+                "rnnt_text": "",
+                "selected_decoder": "full_transcribe",
                 "preprocess_ms": 0.0,
                 "stream_step_ms": 0.0,
                 "encoder_ms": 0.0,
@@ -1731,279 +1744,52 @@ class CacheAwareStreamingSession:
                 "step_num": self.step_num,
             }
 
-        if signal.size != STREAM_CHUNK_SAMPLES:
-            diag(
-                "ASR_CHUNK_SIZE_NOTICE",
-                self.session_id,
-                expected_samples=STREAM_CHUNK_SAMPLES,
-                received_samples=signal.size,
-            )
+        rms = float(np.sqrt(np.mean(np.square(signal))))
+        if not np.isfinite(rms):
+            rms = 0.0
 
-        audio_tensor = torch.from_numpy(signal).unsqueeze(0).to(device=device, dtype=torch.float32)
-        audio_len = torch.tensor([signal.shape[0]], device=device, dtype=torch.long)
+        self.last_stage = "FULL_WINDOW_TRANSCRIBE"
+        started = time.perf_counter()
+        transcription = ""
 
-        total_started = time.perf_counter()
-        with model_lock, torch.inference_mode():
-            self.last_stage = "PREPROCESSOR"
-            preprocess_started = time.perf_counter()
-            processed_signal, processed_signal_length = recognizer_model.preprocessor(
-                input_signal=audio_tensor,
-                length=audio_len,
-            )
-            preprocess_ms = (time.perf_counter() - preprocess_started) * 1000.0
+        if rms >= SILENCE_RMS_THRESHOLD:
+            temp_path = AUDIO_DIR / f"live_{self.session_id}_{self.step_num}_{uuid.uuid4().hex[:8]}.wav"
+            with model_lock:
+                transcription = _transcribe_signal_full_window(signal, temp_path)
 
-            diag(
-                "ENCODER_STREAM_START",
-                self.session_id,
-                next_step=self.step_num + 1,
-                audio_shape=tuple(audio_tensor.shape),
-                processed_shape=tuple(processed_signal.shape),
-                processed_len=(
-                    processed_signal_length.detach().cpu().tolist()
-                    if torch.is_tensor(processed_signal_length)
-                    else processed_signal_length
-                ),
-                channel_cache_shape=self._shape(self.cache_last_channel),
-                time_cache_shape=self._shape(self.cache_last_time),
-                cache_len=(
-                    self.cache_last_channel_len.detach().cpu().tolist()
-                    if torch.is_tensor(self.cache_last_channel_len)
-                    else self.cache_last_channel_len
-                ),
-            )
-
-            self.last_stage = "ENCODER_CACHE_AWARE_STREAM_STEP"
-            encoder_started = time.perf_counter()
-            (
-                encoded,
-                encoded_len,
-                self.cache_last_channel,
-                self.cache_last_time,
-                cache_len_next,
-            ) = recognizer_model.encoder.cache_aware_stream_step(
-                processed_signal=processed_signal,
-                processed_signal_length=processed_signal_length,
-                cache_last_channel=self.cache_last_channel,
-                cache_last_time=self.cache_last_time,
-                cache_last_channel_len=self.cache_last_channel_len,
-                keep_all_outputs=False,
-            )
-            encoder_ms = (time.perf_counter() - encoder_started) * 1000.0
-            self.cache_last_channel_len = cache_len_next
-
-            diag(
-                "ENCODER_STREAM_DONE",
-                self.session_id,
-                next_step=self.step_num + 1,
-                encoder_ms=encoder_ms,
-                encoded_shape=tuple(encoded.shape),
-                encoded_len=(
-                    encoded_len.detach().cpu().tolist()
-                    if torch.is_tensor(encoded_len)
-                    else encoded_len
-                ),
-                channel_cache_shape=self._shape(self.cache_last_channel),
-                time_cache_shape=self._shape(self.cache_last_time),
-                cache_len=(
-                    cache_len_next.detach().cpu().tolist()
-                    if torch.is_tensor(cache_len_next)
-                    else cache_len_next
-                ),
-            )
-
-            self.last_stage = "NEMO_RNNT_PARTIAL_DECODE"
-            rnnt_started = time.perf_counter()
-            rnnt_error = None
-            try:
-                best_hyp = recognizer_model.decoding.rnnt_decoder_predictions_tensor(
-                    encoder_output=encoded,
-                    encoded_lengths=encoded_len,
-                    return_hypotheses=True,
-                    partial_hypotheses=self.rnnt_previous_hypotheses,
-                )
-                self.rnnt_previous_hypotheses = best_hyp
-                rnnt_text = self._hypothesis_text(best_hyp[0]) if best_hyp else ""
-            except Exception as exc:
-                rnnt_text = ""
-                rnnt_error = f"{type(exc).__name__}: {exc}"
-                diag(
-                    "RNNT_DECODE_ERROR",
-                    self.session_id,
-                    next_step=self.step_num + 1,
-                    error=rnnt_error,
-                    traceback=traceback.format_exc(),
-                )
-            rnnt_ms = (time.perf_counter() - rnnt_started) * 1000.0
-
-        asr_ms = (time.perf_counter() - total_started) * 1000.0
-        stream_text = rnnt_text if rnnt_text else self.last_stream_text
-        incremental_text = _extract_incremental_text(self.last_stream_text, stream_text)
-
-        self.step_num += 1
+        asr_ms = (time.perf_counter() - started) * 1000.0
+        self.last_stream_text = transcription
         self.last_stage = "DONE"
 
         diag(
-            "RNNT_DECODE",
+            "FULL_TRANSCRIBE_DONE",
             self.session_id,
             step=self.step_num,
-            rnnt_ms=rnnt_ms,
-            rnnt_text=rnnt_text,
-            has_partial_hypothesis=bool(self.rnnt_previous_hypotheses),
-            error=rnnt_error,
+            window_ms=signal.size * 1000.0 / SAMPLE_RATE,
+            rms=rms,
+            asr_ms=asr_ms,
+            text=transcription,
         )
-        diag(
-            "STREAM_STATE_AFTER",
-            self.session_id,
-            step=self.step_num,
-            decoder="rnnt" if rnnt_text else "none",
-            stream_text=stream_text,
-            incremental=incremental_text,
-            channel_cache_shape=self._shape(self.cache_last_channel),
-            time_cache_shape=self._shape(self.cache_last_time),
-            cache_len=(
-                self.cache_last_channel_len.detach().cpu().tolist()
-                if torch.is_tensor(self.cache_last_channel_len)
-                else self.cache_last_channel_len
-            ),
-        )
-
-        self.last_stream_text = stream_text
 
         return {
-            "stream_text": stream_text,
-            "incremental_text": incremental_text,
+            "stream_text": transcription,
+            # Each rolling window is an independent clip, like the old HTTP upload path.
+            # Send the complete window transcript to matching for maximum Quran evidence.
+            "incremental_text": transcription,
             "ctc_text": "",
-            "rnnt_text": rnnt_text,
-            "selected_decoder": "rnnt" if rnnt_text else "none",
-            "preprocess_ms": preprocess_ms,
-            "stream_step_ms": encoder_ms + rnnt_ms,
-            "encoder_ms": encoder_ms,
+            "rnnt_text": transcription,
+            "selected_decoder": "full_transcribe",
+            "preprocess_ms": 0.0,
+            "stream_step_ms": asr_ms,
+            "encoder_ms": 0.0,
             "ctc_ms": 0.0,
-            "rnnt_ms": rnnt_ms,
+            "rnnt_ms": asr_ms,
             "startup_rnnt_ms": 0.0,
             "startup_rnnt_text": "",
             "startup_prefix": "",
             "asr_ms": asr_ms,
             "step_num": self.step_num,
         }
-
-
-def _extract_transcribe_text(value):
-    """Best-effort text extraction across NeMo transcribe() return variants."""
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        if not value:
-            return ""
-        value = value[0]
-    text_value = getattr(value, "text", None)
-    if isinstance(text_value, str):
-        return text_value.strip()
-    return str(value).strip() if isinstance(value, str) else ""
-
-
-def _transcribe_diagnostic_wav(wav_path):
-    """Run a non-streaming RNNT pass on one WAV using the current configured model.
-
-    This is diagnostic only. It runs after the live WebSocket session has ended and
-    never feeds its text into the Quran matcher or back to Unity.
-    """
-    started = time.perf_counter()
-    with model_lock, torch.inference_mode():
-        recognizer_model.eval()
-        outputs = recognizer_model.transcribe([str(wav_path)])
-    text = _extract_transcribe_text(outputs)
-    return text, (time.perf_counter() - started) * 1000.0
-
-
-def _run_post_session_offline_diagnostics(session_id, startup_chunks, full_session_wav=None):
-    """Compare live startup behavior against non-streaming passes after Stop.
-
-    We test the exact first 1.6 s ASR chunk, the exact first 3.2 s (when available),
-    and the complete server-received session. The live stream has already ended, so
-    these passes cannot increase live queueing or latency.
-
-    NOTE: this uses the SAME configured model instance as live streaming (causal/local
-    attention settings preserved). It is therefore a controlled non-streaming full-pass
-    comparison, not a fresh untouched checkpoint comparison.
-    """
-    if not ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC:
-        diag("POST_SESSION_OFFLINE_DIAG_SKIPPED", session_id, enabled=False)
-        return
-
-    chunks = [np.asarray(x, dtype=np.float32).reshape(-1).copy() for x in (startup_chunks or []) if x is not None]
-    cases = []
-    if chunks:
-        cases.append(("FIRST_1_6S", chunks[0]))
-    if len(chunks) >= 2:
-        cases.append(("FIRST_3_2S", np.concatenate(chunks[:2]).astype(np.float32, copy=False)))
-
-    diag(
-        "POST_SESSION_OFFLINE_DIAG_START",
-        session_id,
-        startup_chunks=len(chunks),
-        has_full_session=bool(full_session_wav and Path(full_session_wav).exists()),
-        live_path="encoder.cache_aware_stream_step+rnnt_partial",
-        compare_path="model.transcribe(non_streaming_after_stop)",
-    )
-
-    for label, signal in cases:
-        path = AUDIO_DIR / f"diagnostic_{session_id}_{label.lower()}.wav"
-        try:
-            sf.write(str(path), signal, SAMPLE_RATE, subtype="FLOAT")
-            text_value, elapsed_ms = _transcribe_diagnostic_wav(path)
-            diag(
-                "OFFLINE_COMPARE_RESULT",
-                session_id,
-                label=label,
-                path=str(path),
-                samples=int(signal.size),
-                audio_ms=float(signal.size * 1000.0 / SAMPLE_RATE),
-                rms=float(np.sqrt(np.mean(np.square(signal)))) if signal.size else 0.0,
-                transcribe_ms=elapsed_ms,
-                text=text_value,
-                text_empty=not bool(text_value),
-            )
-        except Exception as exc:
-            diag(
-                "OFFLINE_COMPARE_ERROR",
-                session_id,
-                label=label,
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            print(f"[LN:OFFLINE_COMPARE_TRACEBACK] session={session_id} label={label}\n{traceback.format_exc()}", flush=True)
-
-    if full_session_wav and Path(full_session_wav).exists():
-        try:
-            full_path = Path(full_session_wav)
-            full_data, full_sr = sf.read(str(full_path), dtype="float32", always_2d=False)
-            if isinstance(full_data, np.ndarray) and full_data.ndim > 1:
-                full_data = np.mean(full_data, axis=1)
-            full_data = np.asarray(full_data, dtype=np.float32).reshape(-1)
-            text_value, elapsed_ms = _transcribe_diagnostic_wav(full_path)
-            diag(
-                "OFFLINE_COMPARE_RESULT",
-                session_id,
-                label="FULL_SESSION",
-                path=str(full_path),
-                samples=int(full_data.size),
-                audio_ms=float(full_data.size * 1000.0 / max(1, int(full_sr))),
-                rms=float(np.sqrt(np.mean(np.square(full_data)))) if full_data.size else 0.0,
-                transcribe_ms=elapsed_ms,
-                text=text_value,
-                text_empty=not bool(text_value),
-            )
-        except Exception as exc:
-            diag(
-                "OFFLINE_COMPARE_ERROR",
-                session_id,
-                label="FULL_SESSION",
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            print(f"[LN:OFFLINE_COMPARE_TRACEBACK] session={session_id} label=FULL_SESSION\n{traceback.format_exc()}", flush=True)
-
-    diag("POST_SESSION_OFFLINE_DIAG_DONE", session_id)
-
 
 def _process_chunk_text_threadsafe(transcription):
     with tracker_lock:
@@ -2191,10 +1977,9 @@ async def _asr_worker(
     send_lock,
     session_id,
     stats,
-    post_session_diag,
 ):
-    """Consume already-received transport frames without blocking WebSocket receive."""
-    asr_session = CacheAwareStreamingSession(session_id=session_id)
+    """Assemble 80 ms transport frames into adaptive full-transcribe windows."""
+    asr_session = FullWindowTranscribeSession(session_id=session_id)
     audio_assembler = LiveAudioAssembler()
     last_waiting_notice = 0.0
 
@@ -2211,9 +1996,6 @@ async def _asr_worker(
             queue_wait_ms = (time.perf_counter() - received_monotonic) * 1000.0
             stats["max_audio_queue_wait_ms"] = max(stats.get("max_audio_queue_wait_ms", 0.0), queue_wait_ms)
 
-            # The protocol expects 80 ms transport frames. For robustness, if an old Unity
-            # Inspector value sends a larger packet, split it here so VAD/pre-roll operate at
-            # 80 ms granularity instead of discarding most of a multi-second packet.
             transport_subframes = []
             if audio_signal_transport.size <= TRANSPORT_FRAME_SAMPLES:
                 transport_subframes.append((audio_signal_transport, item.get("client_unix_ms")))
@@ -2238,7 +2020,7 @@ async def _asr_worker(
 
             all_chunks = []
             audio_state = None
-            for sub_index, (subframe, sub_client_ms) in enumerate(transport_subframes):
+            for subframe, sub_client_ms in transport_subframes:
                 sub_chunks, audio_state = audio_assembler.add_frame(
                     subframe,
                     frame_received_monotonic=received_monotonic,
@@ -2331,18 +2113,13 @@ async def _asr_worker(
                     else 0.0
                 )
 
-                # Preserve the exact first two ASR model-input chunks for a post-session
-                # offline comparison. Copies only; this never changes the live signal.
-                if asr_chunk_index <= 2:
-                    saved_chunks = post_session_diag.setdefault("startup_asr_chunks", [])
-                    if len(saved_chunks) < asr_chunk_index:
-                        saved_chunks.append(audio_signal.copy())
-
                 diag(
                     "ASR_START",
                     session_id,
                     chunk=asr_chunk_index,
                     next_step=asr_session.step_num + 1,
+                    mode=chunk_info.get("window_mode"),
+                    window_ms=chunk_info.get("window_ms"),
                     rms=chunk_rms,
                     transport_seq=chunk_info.get("transport_seq"),
                     audio_queue_depth=audio_queue.qsize(),
@@ -2353,7 +2130,7 @@ async def _asr_worker(
 
                 try:
                     asr_result = await asyncio.to_thread(asr_session.process_chunk, audio_signal)
-                except Exception as stream_err:
+                except Exception as transcribe_err:
                     error_stage = getattr(asr_session, "last_stage", "UNKNOWN")
                     tb_text = traceback.format_exc()
                     diag(
@@ -2361,8 +2138,8 @@ async def _asr_worker(
                         session_id,
                         chunk=asr_chunk_index,
                         stage=error_stage,
-                        error_type=type(stream_err).__name__,
-                        error=repr(stream_err),
+                        error_type=type(transcribe_err).__name__,
+                        error=repr(transcribe_err),
                     )
                     print(
                         f"[LN:ASR_ERROR_TRACEBACK] session={session_id} chunk={asr_chunk_index} stage={error_stage}\n{tb_text}",
@@ -2375,22 +2152,21 @@ async def _asr_worker(
                         "server_stage": "ASR_ERROR",
                         "error_stage": error_stage,
                         "audio_rms": round(chunk_rms, 6),
-                        "error": f"{type(stream_err).__name__}: {stream_err}",
+                        "error": f"{type(transcribe_err).__name__}: {transcribe_err}",
                     })
+                    audio_assembler.report_recognition_result(False)
                     continue
 
                 asr_done = time.perf_counter()
                 stream_text = asr_result["stream_text"]
                 transcription = asr_result["incremental_text"]
+                audio_assembler.report_recognition_result(bool(stream_text.strip()))
 
                 if not stream_text:
                     stage = "ASR_EMPTY_HYPOTHESIS"
                     no_text_decision = "ASR_EMPTY_HYPOTHESIS"
-                elif not transcription:
-                    stage = "ASR_NO_NEW_TEXT"
-                    no_text_decision = "ASR_NO_NEW_TEXT"
                 else:
-                    stage = "CACHE_AWARE_ASR"
+                    stage = "ROLLING_FULL_TRANSCRIBE"
                     no_text_decision = None
 
                 speech_to_asr_ms = (
@@ -2403,11 +2179,6 @@ async def _asr_worker(
                     if actual_ready is not None
                     else 0.0
                 )
-                # Cross-machine wall-clock subtraction is invalid without clock sync.
-                # Keep these legacy fields at zero; Unity computes accurate same-clock values
-                # from echoed timestamps when it receives the response.
-                client_frame_to_asr_ms = 0.0
-                client_speech_to_asr_ms_est = 0.0
 
                 diag(
                     "ASR_DONE",
@@ -2415,26 +2186,15 @@ async def _asr_worker(
                     chunk=asr_chunk_index,
                     step=asr_result["step_num"],
                     stage=stage,
+                    mode=chunk_info.get("window_mode"),
+                    window_ms=chunk_info.get("window_ms"),
                     total_ms=asr_result["asr_ms"],
-                    preprocess_ms=asr_result["preprocess_ms"],
-                    stream_ms=asr_result["stream_step_ms"],
-                    encoder_ms=asr_result.get("encoder_ms", 0.0),
-                    ctc_ms=asr_result.get("ctc_ms", 0.0),
-                    rnnt_ms=asr_result.get("rnnt_ms", 0.0),
-                    startup_rnnt_ms=asr_result.get("startup_rnnt_ms", 0.0),
-                    startup_rnnt_text=asr_result.get("startup_rnnt_text", ""),
-                    startup_prefix=asr_result.get("startup_prefix", ""),
-                    selected_decoder=asr_result.get("selected_decoder", "none"),
-                    ctc_text=asr_result.get("ctc_text", ""),
-                    rnnt_text=asr_result.get("rnnt_text", ""),
+                    selected_decoder="full_transcribe",
                     speech_to_asr_ms=speech_to_asr_ms,
                     chunk_ready_to_asr_ms=chunk_ready_to_asr_ms,
-                    client_frame_to_asr_ms=client_frame_to_asr_ms,
-                    client_speech_to_asr_ms_est=client_speech_to_asr_ms_est,
                     transport_delay_ms=transport_delay_ms,
                     audio_queue_depth=audio_queue.qsize(),
-                    new_text=transcription,
-                    cumulative=stream_text,
+                    text=transcription,
                 )
 
                 await _safe_ws_send_json(websocket, send_lock, {
@@ -2448,17 +2208,17 @@ async def _asr_worker(
                     "transcription": transcription,
                     "stream_text": stream_text,
                     "asr_ms": round(asr_result["asr_ms"], 1),
-                    "preprocess_ms": round(asr_result["preprocess_ms"], 1),
+                    "preprocess_ms": 0.0,
                     "stream_step_ms": round(asr_result["stream_step_ms"], 1),
-                    "encoder_ms": round(asr_result.get("encoder_ms", 0.0), 1),
-                    "ctc_ms": round(asr_result.get("ctc_ms", 0.0), 1),
+                    "encoder_ms": 0.0,
+                    "ctc_ms": 0.0,
                     "rnnt_ms": round(asr_result.get("rnnt_ms", 0.0), 1),
-                    "startup_rnnt_ms": round(asr_result.get("startup_rnnt_ms", 0.0), 1),
-                    "startup_rnnt_text": asr_result.get("startup_rnnt_text", ""),
-                    "startup_prefix": asr_result.get("startup_prefix", ""),
-                    "selected_decoder": asr_result.get("selected_decoder", "none"),
-                    "ctc_text": asr_result.get("ctc_text", ""),
-                    "rnnt_text": asr_result.get("rnnt_text", ""),
+                    "startup_rnnt_ms": 0.0,
+                    "startup_rnnt_text": "",
+                    "startup_prefix": "",
+                    "selected_decoder": "full_transcribe",
+                    "ctc_text": "",
+                    "rnnt_text": stream_text,
                     "stream_step": int(asr_result["step_num"]),
                     "asr_chunk_index": int(asr_chunk_index),
                     "speech_to_asr_ms": round(speech_to_asr_ms, 1),
@@ -2466,11 +2226,13 @@ async def _asr_worker(
                     "server_queue_wait_ms": round(queue_wait_ms, 1),
                     "transport_delay_ms": round(transport_delay_ms, 1),
                     "chunk_ready_to_asr_ms": round(chunk_ready_to_asr_ms, 1),
-                    "client_frame_to_asr_ms": round(client_frame_to_asr_ms, 1),
-                    "client_speech_to_asr_ms_est": round(client_speech_to_asr_ms_est, 1),
+                    "client_frame_to_asr_ms": 0.0,
+                    "client_speech_to_asr_ms_est": 0.0,
                     "transport_seq": int(chunk_info.get("transport_seq") or 0),
                     "speech_onset_client_unix_ms": int(audio_assembler.speech_onset_client_unix_ms or 0),
                     "chunk_client_unix_ms": int(chunk_info.get("client_unix_ms") or 0),
+                    "window_mode": chunk_info.get("window_mode"),
+                    "window_ms": round(float(chunk_info.get("window_ms") or 0.0), 1),
                     "result": None,
                     "messages": [],
                 })
@@ -2506,7 +2268,6 @@ async def _asr_worker(
         finally:
             audio_queue.task_done()
 
-
 @app.websocket("/ws-stream")
 async def websocket_stream_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -2524,14 +2285,15 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         "max_match_queue_depth": 0,
     }
     diagnostic_audio_frames = []
-    post_session_diag = {"startup_asr_chunks": []}
 
     diag(
         "SESSION_OPEN",
         session_id,
         client=str(websocket.client),
         transport_ms=TRANSPORT_FRAME_SECONDS * 1000.0,
-        model_chunk_ms=STREAM_CHUNK_SECONDS * 1000.0,
+        model_chunk_ms=STARTUP_WINDOW_SECONDS[0] * 1000.0,
+        rolling_window_ms=ROLLING_WINDOW_SECONDS * 1000.0,
+        rolling_hop_ms=ROLLING_HOP_SECONDS * 1000.0,
         pre_roll_ms=PRE_ROLL_SECONDS * 1000.0,
         diagnostics=STREAM_DIAGNOSTICS,
     )
@@ -2540,7 +2302,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         _matching_worker(websocket, match_queue, send_lock, session_id, stats)
     )
     asr_task = asyncio.create_task(
-        _asr_worker(websocket, audio_queue, match_queue, send_lock, session_id, stats, post_session_diag)
+        _asr_worker(websocket, audio_queue, match_queue, send_lock, session_id, stats)
     )
 
     # Make the active server configuration visible in Unity too.
@@ -2552,11 +2314,11 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         "diagnostics_enabled": bool(STREAM_DIAGNOSTICS),
         "buffered_audio_ms": 0.0,
         "vad_threshold": SPEECH_ONSET_MIN_RMS,
-        "model_chunk_ms": STREAM_CHUNK_SECONDS * 1000.0,
+        "model_chunk_ms": STARTUP_WINDOW_SECONDS[0] * 1000.0,
+        "rolling_window_ms": ROLLING_WINDOW_SECONDS * 1000.0,
+        "rolling_hop_ms": ROLLING_HOP_SECONDS * 1000.0,
         "transport_frame_ms": TRANSPORT_FRAME_SECONDS * 1000.0,
         "pre_roll_ms": PRE_ROLL_SECONDS * 1000.0,
-        "server_version": "3.9.2",
-        "post_session_offline_diagnostic": bool(ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC),
         "transcription": "",
         "stream_text": "",
         "result": None,
@@ -2684,7 +2446,6 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                 task.cancel()
         await asyncio.gather(asr_task, matching_task, return_exceptions=True)
 
-        diagnostic_path = None
         if ENABLE_SESSION_AUDIO_CAPTURE and diagnostic_audio_frames:
             try:
                 diagnostic_signal = np.concatenate(diagnostic_audio_frames).astype(np.float32, copy=False)
@@ -2707,24 +2468,6 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                     "SESSION_AUDIO_SAVE_ERROR",
                     session_id,
                     error=f"{type(audio_save_exc).__name__}: {audio_save_exc}",
-                )
-
-        # IMPORTANT: run the offline comparisons only AFTER the live tasks have been
-        # cancelled and the socket session has ended, so the diagnostic cannot inflate
-        # live ASR latency or audio queue depth.
-        if ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC:
-            try:
-                await asyncio.to_thread(
-                    _run_post_session_offline_diagnostics,
-                    session_id,
-                    post_session_diag.get("startup_asr_chunks", []),
-                    str(diagnostic_path) if diagnostic_path is not None else None,
-                )
-            except Exception as post_diag_exc:
-                diag(
-                    "POST_SESSION_OFFLINE_DIAG_ERROR",
-                    session_id,
-                    error=f"{type(post_diag_exc).__name__}: {post_diag_exc}",
                 )
 
         duration_ms = (time.perf_counter() - session_started) * 1000.0
