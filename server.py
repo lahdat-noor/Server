@@ -1,5 +1,5 @@
-# VERSION 3.8.0 - CACHE-AWARE ENCODER + RNNT STARTUP HISTORY BOOTSTRAP + RNNT PARTIAL STREAMING
-# Goal: recover the first utterance/ayah without changing Unity transport, WebSocket, Quran matcher, or broadcast code.
+# VERSION 3.9.0 - OFFICIAL NEMO RNNT CACHE-AWARE STREAMING DIAGNOSTIC BASELINE
+# Goal: remove startup decoding workarounds and validate NeMo's official RNNT streaming state path.
 from pathlib import Path
 import asyncio
 import copy
@@ -20,7 +20,7 @@ import pandas as pd
 import torch
 import soundfile as sf
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
 
@@ -52,7 +52,7 @@ FIRST_MATCH_MIN_OVERLAP = 2
 # =========================================================
 # Load & Configure FastConformer Quran Model for model-card encoder cache streaming
 # =========================================================
-print("Loading FastConformer Quran model for cache-aware encoder + RNNT startup-history bootstrap...")
+print("Loading FastConformer Quran model for official NeMo RNNT cache-aware streaming diagnostics...")
 
 MODEL_REPO_ID = "mohammed/fastconformer-quran-ar"
 MODEL_FILENAME = "phase3_full/phase3_full_wer0.0014.nemo"
@@ -64,20 +64,17 @@ STREAM_CHUNK_SAMPLES = int(SAMPLE_RATE * STREAM_CHUNK_SECONDS)
 # required 1.6 s cache-aware ASR steps. A short pre-roll keeps the first phonemes.
 TRANSPORT_FRAME_SECONDS = 0.08
 TRANSPORT_FRAME_SAMPLES = int(SAMPLE_RATE * TRANSPORT_FRAME_SECONDS)
-PRE_ROLL_SECONDS = 0.08
+PRE_ROLL_SECONDS = 0.24
 PRE_ROLL_SAMPLES = int(SAMPLE_RATE * PRE_ROLL_SECONDS)
 SPEECH_ONSET_MIN_RMS = 0.008
 SPEECH_ONSET_NOISE_MULTIPLIER = 2.5
 SPEECH_ONSET_MAX_THRESHOLD = 0.04
 
-# v3.8 startup-only recovery. The model card documents a 1.6 s minimum encoder chunk.
-# The first live RNNT steps were blank in v3.7, while later RNNT updates were clean.
-# To recover the beginning without re-encoding audio, v3.8 temporarily re-decodes the
-# accumulated *encoded* history for the first few model steps. The regular RNNT partial
-# stream keeps running in parallel and becomes the efficient long-running path.
-STARTUP_HISTORY_RNNT_STEPS = max(1, int(os.getenv("STARTUP_HISTORY_RNNT_STEPS", "6")))
-ENABLE_STARTUP_HISTORY_RNNT = os.getenv("ENABLE_STARTUP_HISTORY_RNNT", "1").strip().lower() not in {"0", "false", "off", "no"}
+# v3.9 diagnostic baseline: no startup history, no CTC selection, no synthetic prefix.
+# Keep the proven model warm-up and save exactly what the server received so the same
+# audio can be compared later against a fresh offline model if streaming still fails.
 ENABLE_MODEL_WARMUP = os.getenv("ENABLE_MODEL_WARMUP", "1").strip().lower() not in {"0", "false", "off", "no"}
+ENABLE_SESSION_AUDIO_CAPTURE = os.getenv("ENABLE_SESSION_AUDIO_CAPTURE", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 # =========================================================
 # Streaming diagnostics / transport protocol
@@ -207,11 +204,11 @@ try:
         pad_to=getattr(getattr(recognizer_model.preprocessor, "featurizer", None), "pad_to", getattr(pre_cfg, "pad_to", None)),
         normalize=getattr(pre_cfg, "normalize", None),
         features=getattr(pre_cfg, "features", None),
-        decoder="rnnt_startup_history_then_partial_ctc_fallback",
+        decoder="nemo_official_rnnt_stream_step",
     )
 
     print(
-        "NeMo FastConformer loaded in encoder-cache + RNNT startup-bootstrap mode | "
+        "NeMo FastConformer loaded in official RNNT cache-aware streaming mode | "
         f"device={device} | chunk={STREAM_CHUNK_SECONDS:.1f}s ({STREAM_CHUNK_SAMPLES} samples)"
     )
     streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
@@ -228,8 +225,8 @@ try:
         pre_encode_cache=getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
         drop_extra=getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
         diagnostics=STREAM_DIAGNOSTICS,
-        streaming_decoder="rnnt_startup_history_then_partial_ctc_fallback",
-        encoder_api="encoder.cache_aware_stream_step",
+        streaming_decoder="nemo_official_rnnt_stream_step",
+        encoder_api="model.conformer_stream_step",
     )
 except Exception as e:
     print(f"Error loading/configuring FastConformer streaming model: {e}")
@@ -1275,52 +1272,81 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.8.0-startup-rnnt-bootstrap")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.9.0-official-rnnt-diagnostic")
 model_lock = threading.Lock()
 tracker_lock = threading.Lock()
+last_diagnostic_audio_lock = threading.Lock()
+last_diagnostic_audio = {"path": None, "session_id": None, "samples": 0}
 
 
 def _warmup_streaming_model_once():
-    """Warm kernels/decoder without touching any live WebSocket session state."""
+    """Warm the exact NeMo RNNT streaming path with isolated throw-away state."""
     if not ENABLE_MODEL_WARMUP:
         diag("MODEL_WARMUP_SKIPPED", "BOOT", enabled=False)
         return
+
     started = time.perf_counter()
     try:
         zeros = torch.zeros((1, STREAM_CHUNK_SAMPLES), device=device, dtype=torch.float32)
         zero_len = torch.tensor([STREAM_CHUNK_SAMPLES], device=device, dtype=torch.long)
+
         with model_lock, torch.inference_mode():
+            cache_c, cache_t, cache_len = recognizer_model.encoder.get_initial_cache_state(
+                batch_size=1,
+                dtype=torch.float32,
+                device=device,
+            )
+
             p0 = time.perf_counter()
             processed, processed_len = recognizer_model.preprocessor(input_signal=zeros, length=zero_len)
             pre_ms = (time.perf_counter() - p0) * 1000.0
-            e0 = time.perf_counter()
-            encoded, encoded_len, _, _, _ = recognizer_model.encoder.cache_aware_stream_step(
+
+            r0 = time.perf_counter()
+            result = recognizer_model.conformer_stream_step(
                 processed_signal=processed,
                 processed_signal_length=processed_len,
-                cache_last_channel=None,
-                cache_last_time=None,
-                cache_last_channel_len=None,
+                cache_last_channel=cache_c,
+                cache_last_time=cache_t,
+                cache_last_channel_len=cache_len,
                 keep_all_outputs=False,
+                previous_hypotheses=None,
+                previous_pred_out=None,
+                drop_extra_pre_encoded=0,
+                return_transcription=True,
+                return_log_probs=False,
             )
-            enc_ms = (time.perf_counter() - e0) * 1000.0
-            r0 = time.perf_counter()
-            recognizer_model.decoding.rnnt_decoder_predictions_tensor(
-                encoder_output=encoded,
-                encoded_lengths=encoded_len,
-                return_hypotheses=True,
-                partial_hypotheses=None,
-            )
-            rnnt_ms = (time.perf_counter() - r0) * 1000.0
+            official_ms = (time.perf_counter() - r0) * 1000.0
+
+            if not isinstance(result, tuple) or len(result) != 6:
+                raise RuntimeError(f"Unexpected conformer_stream_step result: type={type(result).__name__}, len={len(result) if isinstance(result, tuple) else 'n/a'}")
+
+            _, transcribed, _, _, _, best_hyp = result
+
+            def _warm_text(value):
+                if value is None:
+                    return ""
+                if isinstance(value, (list, tuple)):
+                    if not value:
+                        return ""
+                    value = value[0]
+                text_value = getattr(value, "text", None)
+                if isinstance(text_value, str):
+                    return text_value.strip()
+                return str(value).strip() if isinstance(value, str) else ""
+
+            warm_text = _warm_text(transcribed) or _warm_text(best_hyp)
+
         diag(
             "MODEL_WARMUP_DONE",
             "BOOT",
             total_ms=(time.perf_counter() - started) * 1000.0,
             preprocess_ms=pre_ms,
-            encoder_ms=enc_ms,
-            rnnt_ms=rnnt_ms,
+            official_stream_ms=official_ms,
+            warm_text=warm_text,
         )
     except Exception as exc:
-        # Warmup is an optimization only. Never prevent the server from starting.
+        # Warmup is diagnostic/optimization only. Keep booting so the live traceback
+        # can reveal version-specific behavior if needed.
         diag("MODEL_WARMUP_ERROR", "BOOT", error=f"{type(exc).__name__}: {exc}")
         print(f"[LN:MODEL_WARMUP_TRACEBACK]\n{traceback.format_exc()}", flush=True)
 
@@ -1330,21 +1356,44 @@ _warmup_streaming_model_once()
 
 @app.get("/")
 def home():
+    streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
     return {
         "success": True,
-        "message": "Quran server is running with cache-aware encoder + RNNT startup-history bootstrap",
-        "streaming_mode": "CACHE_AWARE_ENCODER_RNNT_STARTUP_BOOTSTRAP",
+        "message": "Quran server is running with NeMo official RNNT cache-aware streaming diagnostics",
+        "streaming_mode": "NEMO_OFFICIAL_RNNT_CONFORMER_STREAM_STEP",
         "stream_chunk_seconds": STREAM_CHUNK_SECONDS,
         "sample_rate": SAMPLE_RATE,
         "device": str(device),
         "ayahs_loaded": len(quran_df),
-        "version": "3.8.0",
+        "version": "3.9.0",
         "diagnostics": STREAM_DIAGNOSTICS,
         "pre_roll_ms": PRE_ROLL_SECONDS * 1000.0,
-        "startup_history_rnnt_steps": STARTUP_HISTORY_RNNT_STEPS,
-        "startup_history_rnnt_enabled": ENABLE_STARTUP_HISTORY_RNNT,
         "model_warmup_enabled": ENABLE_MODEL_WARMUP,
+        "session_audio_capture_enabled": ENABLE_SESSION_AUDIO_CAPTURE,
+        "pre_encode_cache_size": getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
+        "drop_extra_pre_encoded": getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
+        "decoder": getattr(recognizer_model, "cur_decoder", "rnnt"),
     }
+
+
+@app.get("/diagnostic-last-audio")
+def diagnostic_last_audio():
+    with last_diagnostic_audio_lock:
+        path = last_diagnostic_audio.get("path")
+        session_id = last_diagnostic_audio.get("session_id")
+        samples = int(last_diagnostic_audio.get("samples") or 0)
+
+    if not path or not Path(path).exists():
+        return JSONResponse(
+            status_code=404,
+            content={"success": False, "error": "No diagnostic session audio has been saved yet."},
+        )
+
+    return FileResponse(
+        path,
+        media_type="audio/wav",
+        filename=f"lahdatnoor_server_received_{session_id}_{samples}samples.wav",
+    )
 
 
 @app.post("/reset-session")
@@ -1354,7 +1403,7 @@ def reset_session():
     with tracker_lock:
         tracker.reset()
     diag("TRACKER_RESET", "HTTP")
-    return {"success": True, "message": "Quran tracker session reset successfully", "version": "3.8.0"}
+    return {"success": True, "message": "Quran tracker session reset successfully", "version": "3.9.0"}
 
 
 def _hypothesis_text(value):
@@ -1594,188 +1643,110 @@ def _prefer_more_complete_startup_text(partial_text, history_text):
 
 
 class CacheAwareStreamingSession:
-    """Per-WebSocket cache-aware encoder with startup recovery + live NeMo decoders.
+    """One WebSocket session using NeMo's official RNNT cache-aware state path.
 
-    v3.8 keeps the transport, VAD, 1.6 s encoder steps, Quran matcher and WebSocket
-    contract unchanged.  It adds a startup-only full-history RNNT re-decode over
-    already-computed encoder frames so the first utterance is not lost when the
-    normal partial RNNT stream starts late.
+    Important v3.9 rules:
+      * no startup-history re-decode
+      * no CTC selection/fallback in the public stream
+      * no synthetic transcript prefix
+      * encoder caches come from ``get_initial_cache_state``
+      * RNNT ``previous_hypotheses`` is carried step-to-step
+      * the pre-encoder feature look-back is applied only from step 2 onward
+      * ``drop_extra_pre_encoded`` is 0 on step 1, then the model's configured value
 
-    Existing decoder paths remain available:
-
-      * CTC: keep the *raw argmax frame predictions* from every encoder step and
-        re-run NeMo's own ``CTCBPEDecoding.ctc_decoder_predictions_tensor`` over
-        the full prediction history.  This is the same decoding path NeMo's
-        ``conformer_stream_step`` uses for CTC and fixes hand-written BPE/CTC
-        collapse at chunk boundaries.
-
-      * RNNT: decode the same encoded frames with
-        ``rnnt_decoder_predictions_tensor(..., partial_hypotheses=...)`` and carry
-        the returned partial hypothesis into the next step.  No second encoder
-        pass is performed.
-
-    RNNT is the primary live transcript when it is available because this hybrid
-    checkpoint's default decoder is RNNT.  CTC is a fallback and an independent
-    diagnostic signal.  Quran safety/matching is still the final authority for
-    what may be displayed.
+    This makes the test falsifiable: if the first ayah is still missing, it is not
+    being hidden by any custom decoder merge logic.
     """
 
     def __init__(self, session_id="-"):
         self.session_id = session_id
 
-        # Proven-working model-card encoder cache path from v3.6.
-        self.cache_last_channel = None
-        self.cache_last_time = None
-        self.cache_last_channel_len = None
+        with model_lock, torch.inference_mode():
+            (
+                self.cache_last_channel,
+                self.cache_last_time,
+                self.cache_last_channel_len,
+            ) = recognizer_model.encoder.get_initial_cache_state(
+                batch_size=1,
+                dtype=torch.float32,
+                device=device,
+            )
 
+        self.previous_hypotheses = None
+        self.previous_pred_out = None
         self.step_num = 0
         self.last_stream_text = ""
-        self.last_ctc_text = ""
-        self.last_rnnt_text = ""
         self.last_stage = "INIT"
 
-        # Official NeMo CTC strategy: retain raw frame predictions (including
-        # blank/repeats) and let CTCBPEDecoding collapse/de-tokenize the complete
-        # history.  Do NOT manually collapse SentencePiece IDs across chunks.
-        self.ctc_prediction_history = None
-        self.ctc_blank_id = None
-
-        # Official RNNT strategy: carry partial hypotheses between encoder steps.
-        self.rnnt_previous_hypotheses = None
-
-        # v3.8 startup bootstrap: retain only the first few encoded chunks and
-        # re-decode their complete history from scratch.  This does NOT run the
-        # encoder twice and therefore keeps CPU cost bounded.
-        self.startup_encoded_history = None
-        self.startup_history_len = 0
-        self.startup_history_text = ""
-        self.startup_anchor_text = ""
-        self.startup_bootstrap_finished = False
-
-        self.selected_decoder = "none"
-
         streaming_cfg = getattr(recognizer_model.encoder, "streaming_cfg", None)
+        raw_pre_cache = getattr(streaming_cfg, "pre_encode_cache_size", 0) if streaming_cfg is not None else 0
+        if isinstance(raw_pre_cache, (list, tuple)) or OmegaConf.is_list(raw_pre_cache):
+            # NeMo commonly exposes [0, later_step_cache] for first-vs-later steps.
+            self.pre_encode_cache_size = int(raw_pre_cache[-1]) if len(raw_pre_cache) else 0
+        else:
+            self.pre_encode_cache_size = int(raw_pre_cache or 0)
+
+        self.drop_extra_pre_encoded = int(
+            getattr(streaming_cfg, "drop_extra_pre_encoded", 0) if streaming_cfg is not None else 0
+        )
+        self.pre_encode_feature_cache = None
+
         diag(
             "STREAM_STATE_INIT",
             self.session_id,
-            channel_cache="None(model-card init)",
-            time_cache="None(model-card init)",
-            cache_len="None",
+            channel_cache_shape=self._shape(self.cache_last_channel),
+            time_cache_shape=self._shape(self.cache_last_time),
+            cache_len=(
+                self.cache_last_channel_len.detach().cpu().tolist()
+                if torch.is_tensor(self.cache_last_channel_len)
+                else self.cache_last_channel_len
+            ),
+            decoder="nemo_official_rnnt_stream_step",
+            cur_decoder=getattr(recognizer_model, "cur_decoder", None),
+            pre_encode_cache_size=self.pre_encode_cache_size,
+            first_drop_extra=0,
+            later_drop_extra=self.drop_extra_pre_encoded,
             keep_all_outputs=False,
-            decoder="rnnt_startup_history_then_partial_ctc_fallback",
-            ctc_decode="NeMo CTCBPEDecoding over raw prediction history",
-            rnnt_decode="NeMo RNNT partial hypotheses + startup full encoded-history re-decode",
-            pre_encode_cache=getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
-            drop_extra=getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
-            startup_history_steps=STARTUP_HISTORY_RNNT_STEPS,
-            startup_history_enabled=ENABLE_STARTUP_HISTORY_RNNT,
         )
 
     @staticmethod
     def _shape(value):
         return tuple(value.shape) if torch.is_tensor(value) else None
 
-    @staticmethod
-    def _hypothesis_text(hyp):
-        if hyp is None:
-            return ""
-        text_value = getattr(hyp, "text", None)
-        if isinstance(text_value, str) and text_value.strip():
-            return text_value.strip()
+    def _prepare_processed_chunk(self, processed_signal, processed_signal_length):
+        """Apply NeMo's configured feature look-back from the second step onward.
 
-        # Defensive fallback for NeMo versions that do not populate .text.
-        seq = getattr(hyp, "y_sequence", None)
-        if seq is None:
-            return ""
-        try:
-            if torch.is_tensor(seq):
-                ids = seq.detach().cpu().tolist()
-            else:
-                ids = list(seq)
-            return recognizer_model.tokenizer.ids_to_text([int(x) for x in ids]).strip()
-        except Exception:
-            return ""
-
-    def _decode_ctc_official(self, encoded, encoded_len):
-        """Decode accumulated CTC predictions using NeMo's own CTC BPE decoder."""
-        log_probs = recognizer_model.ctc_decoder(encoder_output=encoded)
-        predictions_tensor = log_probs.argmax(dim=-1, keepdim=False)
-
-        if torch.is_tensor(encoded_len):
-            valid_len = int(encoded_len[0].detach().cpu().item())
-        else:
-            valid_len = int(encoded_len[0])
-        valid_len = max(0, min(valid_len, int(predictions_tensor.shape[1])))
-        preds_cur = predictions_tensor[0, :valid_len]
-
-        if self.ctc_prediction_history is None:
-            self.ctc_prediction_history = preds_cur.clone()
-        else:
-            self.ctc_prediction_history = torch.cat((self.ctc_prediction_history, preds_cur), dim=-1)
-
-        history_len = torch.tensor(
-            [int(self.ctc_prediction_history.numel())],
-            device=self.ctc_prediction_history.device,
-            dtype=torch.long,
-        )
-
-        decoded_out = recognizer_model.ctc_decoding.ctc_decoder_predictions_tensor(
-            decoder_outputs=self.ctc_prediction_history.unsqueeze(0),
-            decoder_lengths=history_len,
-            return_hypotheses=False,
-        )
-        ctc_text = decoded_out[0].strip() if decoded_out and isinstance(decoded_out[0], str) else ""
-        self.ctc_blank_id = int(log_probs.shape[-1] - 1)
-        return ctc_text, log_probs, preds_cur, valid_len
-
-    def _decode_rnnt_partial(self, encoded, encoded_len):
-        """Decode current encoder frames while preserving RNNT hypothesis state."""
-        best_hyp = recognizer_model.decoding.rnnt_decoder_predictions_tensor(
-            encoder_output=encoded,
-            encoded_lengths=encoded_len,
-            return_hypotheses=True,
-            partial_hypotheses=self.rnnt_previous_hypotheses,
-        )
-        self.rnnt_previous_hypotheses = best_hyp
-        rnnt_text = self._hypothesis_text(best_hyp[0]) if best_hyp else ""
-        return rnnt_text, best_hyp
-
-    def _decode_rnnt_startup_history(self, encoded, encoded_len):
-        """Re-decode the first few *encoded* chunks as one sequence.
-
-        This is startup-only and intentionally does not carry partial hypotheses.
-        It provides a second view of the same causal encoder frames, specifically
-        to recover words from the first utterance when the partial RNNT stream
-        begins several chunks late.
+        The first step has no real left context and therefore must not prepend zeros.
+        For later steps we prepend the last valid mel frames from the previous chunk;
+        ``drop_extra_pre_encoded`` removes their duplicated encoder outputs.
         """
-        if torch.is_tensor(encoded_len):
-            valid_len = int(encoded_len[0].detach().cpu().item())
-        else:
-            valid_len = int(encoded_len[0])
-        valid_len = max(0, min(valid_len, int(encoded.shape[-1])))
-        current = encoded[:, :, :valid_len].detach()
+        valid_len = int(processed_signal_length[0].detach().cpu().item())
+        valid_len = max(0, min(valid_len, int(processed_signal.shape[-1])))
 
-        if self.startup_encoded_history is None:
-            self.startup_encoded_history = current.clone()
-        else:
-            self.startup_encoded_history = torch.cat((self.startup_encoded_history, current), dim=-1)
-        self.startup_history_len = int(self.startup_encoded_history.shape[-1])
+        current_valid = processed_signal[..., :valid_len]
+        cache_for_next = None
+        if self.pre_encode_cache_size > 0:
+            if valid_len >= self.pre_encode_cache_size:
+                cache_for_next = current_valid[..., -self.pre_encode_cache_size :].detach().clone()
+            elif valid_len > 0:
+                # Defensive left pad only if an unexpectedly tiny processed chunk arrives.
+                pad = torch.zeros(
+                    current_valid.shape[0],
+                    current_valid.shape[1],
+                    self.pre_encode_cache_size - valid_len,
+                    device=current_valid.device,
+                    dtype=current_valid.dtype,
+                )
+                cache_for_next = torch.cat((pad, current_valid), dim=-1).detach()
 
-        history_len = torch.tensor(
-            [self.startup_history_len],
-            device=self.startup_encoded_history.device,
-            dtype=torch.long,
-        )
-        best_hyp = recognizer_model.decoding.rnnt_decoder_predictions_tensor(
-            encoder_output=self.startup_encoded_history,
-            encoded_lengths=history_len,
-            return_hypotheses=True,
-            partial_hypotheses=None,
-        )
-        text = self._hypothesis_text(best_hyp[0]) if best_hyp else ""
-        if text:
-            self.startup_history_text = text
-        return text, best_hyp
+        used_pre_cache = False
+        if self.step_num > 0 and self.pre_encode_feature_cache is not None:
+            processed_signal = torch.cat((self.pre_encode_feature_cache, processed_signal), dim=-1)
+            processed_signal_length = processed_signal_length + self.pre_encode_feature_cache.shape[-1]
+            used_pre_cache = True
+
+        self.pre_encode_feature_cache = cache_for_next
+        return processed_signal, processed_signal_length, used_pre_cache, valid_len
 
     def process_chunk(self, audio_signal):
         signal = np.asarray(audio_signal, dtype=np.float32).reshape(-1)
@@ -1783,16 +1754,17 @@ class CacheAwareStreamingSession:
             return {
                 "stream_text": self.last_stream_text,
                 "incremental_text": "",
-                "ctc_text": self.last_ctc_text,
-                "rnnt_text": self.last_rnnt_text,
-                "selected_decoder": self.selected_decoder,
+                "ctc_text": "",
+                "rnnt_text": self.last_stream_text,
+                "selected_decoder": "rnnt_official",
                 "preprocess_ms": 0.0,
                 "stream_step_ms": 0.0,
                 "encoder_ms": 0.0,
                 "ctc_ms": 0.0,
                 "rnnt_ms": 0.0,
                 "startup_rnnt_ms": 0.0,
-                "startup_rnnt_text": self.startup_history_text,
+                "startup_rnnt_text": "",
+                "startup_prefix": "",
                 "asr_ms": 0.0,
                 "step_num": self.step_num,
             }
@@ -1816,224 +1788,126 @@ class CacheAwareStreamingSession:
                 input_signal=audio_tensor,
                 length=audio_len,
             )
+            original_processed_shape = tuple(processed_signal.shape)
+            original_processed_len = (
+                processed_signal_length.detach().cpu().tolist()
+                if torch.is_tensor(processed_signal_length)
+                else processed_signal_length
+            )
+
+            (
+                processed_signal,
+                processed_signal_length,
+                used_pre_cache,
+                valid_feature_len,
+            ) = self._prepare_processed_chunk(processed_signal, processed_signal_length)
             preprocess_ms = (time.perf_counter() - preprocess_started) * 1000.0
 
+            drop_extra = 0 if self.step_num == 0 else self.drop_extra_pre_encoded
+
             diag(
-                "ENCODER_STREAM_START",
+                "OFFICIAL_STREAM_START",
                 self.session_id,
                 next_step=self.step_num + 1,
                 audio_shape=tuple(audio_tensor.shape),
+                original_processed_shape=original_processed_shape,
+                original_processed_len=original_processed_len,
                 processed_shape=tuple(processed_signal.shape),
-                processed_len=(processed_signal_length.detach().cpu().tolist() if torch.is_tensor(processed_signal_length) else processed_signal_length),
+                processed_len=(
+                    processed_signal_length.detach().cpu().tolist()
+                    if torch.is_tensor(processed_signal_length)
+                    else processed_signal_length
+                ),
+                valid_feature_len=valid_feature_len,
+                used_pre_encode_cache=used_pre_cache,
+                pre_encode_cache_frames=(
+                    int(self.pre_encode_feature_cache.shape[-1])
+                    if self.pre_encode_feature_cache is not None
+                    else 0
+                ),
+                drop_extra_pre_encoded=drop_extra,
+                previous_hypothesis=bool(self.previous_hypotheses),
                 channel_cache_shape=self._shape(self.cache_last_channel),
                 time_cache_shape=self._shape(self.cache_last_time),
             )
 
-            self.last_stage = "ENCODER_CACHE_AWARE_STREAM_STEP"
-            encoder_started = time.perf_counter()
-            (
-                encoded,
-                encoded_len,
-                self.cache_last_channel,
-                self.cache_last_time,
-                cache_len_next,
-            ) = recognizer_model.encoder.cache_aware_stream_step(
+            self.last_stage = "NEMO_CONFORMER_STREAM_STEP"
+            stream_started = time.perf_counter()
+            result = recognizer_model.conformer_stream_step(
                 processed_signal=processed_signal,
                 processed_signal_length=processed_signal_length,
                 cache_last_channel=self.cache_last_channel,
                 cache_last_time=self.cache_last_time,
                 cache_last_channel_len=self.cache_last_channel_len,
                 keep_all_outputs=False,
+                previous_hypotheses=self.previous_hypotheses,
+                previous_pred_out=self.previous_pred_out,
+                drop_extra_pre_encoded=drop_extra,
+                return_transcription=True,
+                return_log_probs=False,
             )
-            encoder_ms = (time.perf_counter() - encoder_started) * 1000.0
-            self.cache_last_channel_len = cache_len_next
+            stream_step_ms = (time.perf_counter() - stream_started) * 1000.0
 
-            diag(
-                "ENCODER_STREAM_DONE",
-                self.session_id,
-                next_step=self.step_num + 1,
-                encoder_ms=encoder_ms,
-                encoded_shape=tuple(encoded.shape),
-                encoded_len=(encoded_len.detach().cpu().tolist() if torch.is_tensor(encoded_len) else encoded_len),
-                channel_cache_shape=self._shape(self.cache_last_channel),
-                time_cache_shape=self._shape(self.cache_last_time),
-                cache_len=(cache_len_next.detach().cpu().tolist() if torch.is_tensor(cache_len_next) else cache_len_next),
-            )
-
-            # ---- Decoder A: official NeMo CTC BPE decode over the full raw-pred history.
-            self.last_stage = "NEMO_CTC_HISTORY_DECODE"
-            ctc_started = time.perf_counter()
-            ctc_text, log_probs, preds_cur, valid_ctc_len = self._decode_ctc_official(encoded, encoded_len)
-            ctc_ms = (time.perf_counter() - ctc_started) * 1000.0
-
-            # ---- Decoder B (v3.8): startup full-history RNNT, then partial RNNT.
-            # During the first few steps we avoid doing two RNNT decodes.  We decode
-            # the accumulated encoded history once, then seed the normal partial
-            # hypothesis from that history on the final bootstrap step.
-            rnnt_text = ""
-            rnnt_ms = 0.0
-            rnnt_error = None
-            startup_rnnt_text = ""
-            startup_rnnt_ms = 0.0
-            startup_best_hyp = None
-            startup_active = bool(
-                ENABLE_STARTUP_HISTORY_RNNT
-                and self.step_num < STARTUP_HISTORY_RNNT_STEPS
-            )
-
-            if startup_active:
-                self.last_stage = "RNNT_STARTUP_HISTORY_REDECODE"
-                startup_started = time.perf_counter()
-                try:
-                    startup_rnnt_text, startup_best_hyp = self._decode_rnnt_startup_history(encoded, encoded_len)
-                except Exception as exc:
-                    diag(
-                        "RNNT_STARTUP_REDECODE_ERROR",
-                        self.session_id,
-                        next_step=self.step_num + 1,
-                        error=f"{type(exc).__name__}: {exc}",
-                    )
-                    print(
-                        f"[LN:RNNT_STARTUP_REDECODE_TRACEBACK] session={self.session_id} "
-                        f"step={self.step_num + 1}\n{traceback.format_exc()}",
-                        flush=True,
-                    )
-                    startup_rnnt_text = ""
-                    startup_best_hyp = None
-                startup_rnnt_ms = (time.perf_counter() - startup_started) * 1000.0
-
-                diag(
-                    "RNNT_STARTUP_REDECODE",
-                    self.session_id,
-                    next_step=self.step_num + 1,
-                    startup_ms=startup_rnnt_ms,
-                    history_frames=self.startup_history_len,
-                    history_audio_ms=self.startup_history_len * 80.0,
-                    history_text=startup_rnnt_text,
-                    partial_text="SKIPPED_DURING_STARTUP",
+            if not isinstance(result, tuple) or len(result) != 6:
+                raise RuntimeError(
+                    f"Unexpected conformer_stream_step result: type={type(result).__name__}, "
+                    f"len={len(result) if isinstance(result, tuple) else 'n/a'}"
                 )
 
-                # On the last bootstrap step, seed NeMo's partial RNNT hypothesis
-                # with the full-history result so the next chunk continues instead
-                # of restarting mid-recitation.
-                if self.step_num + 1 >= STARTUP_HISTORY_RNNT_STEPS:
-                    self.startup_anchor_text = self.startup_history_text or startup_rnnt_text
-                    self.startup_bootstrap_finished = True
-                    if startup_best_hyp:
-                        self.rnnt_previous_hypotheses = startup_best_hyp
-                    self.startup_encoded_history = None
-            else:
-                self.last_stage = "NEMO_RNNT_PARTIAL_DECODE"
-                rnnt_started = time.perf_counter()
-                try:
-                    rnnt_text, _ = self._decode_rnnt_partial(encoded, encoded_len)
-                except Exception as exc:
-                    rnnt_text = ""
-                    rnnt_error = f"{type(exc).__name__}: {exc}"
-                    diag(
-                        "RNNT_DECODE_ERROR",
-                        self.session_id,
-                        next_step=self.step_num + 1,
-                        error=rnnt_error,
-                        traceback=traceback.format_exc(),
-                    )
-                rnnt_ms = (time.perf_counter() - rnnt_started) * 1000.0
+            (
+                self.previous_pred_out,
+                transcribed_texts,
+                self.cache_last_channel,
+                self.cache_last_time,
+                self.cache_last_channel_len,
+                self.previous_hypotheses,
+            ) = result
 
-                if not self.startup_bootstrap_finished and self.startup_history_text:
-                    self.startup_anchor_text = self.startup_history_text
-                    self.startup_bootstrap_finished = True
+            stream_text = _hypothesis_text(transcribed_texts)
+            if not stream_text:
+                stream_text = _hypothesis_text(self.previous_hypotheses)
 
         asr_ms = (time.perf_counter() - total_started) * 1000.0
-
-        # v3.8 selection: during startup prefer the full-history RNNT view when it
-        # recovers more context.  Afterwards keep the recovered prefix and merge it
-        # with the efficient partial RNNT continuation.  CTC remains fallback only.
-        startup_prefix = self.startup_anchor_text or self.startup_history_text
-        if startup_active and startup_rnnt_text:
-            rnnt_selected_text = startup_rnnt_text
-            selected_decoder = "rnnt_startup_history"
-        elif rnnt_text and startup_prefix:
-            rnnt_selected_text = _merge_cumulative_transcripts(startup_prefix, rnnt_text)
-            selected_decoder = "rnnt_partial_plus_startup_prefix"
-        else:
-            rnnt_selected_text = rnnt_text
-            selected_decoder = "rnnt_partial" if rnnt_text else "none"
-
-        if rnnt_selected_text:
-            stream_text = rnnt_selected_text
-        else:
-            stream_text = ctc_text
-            selected_decoder = "ctc" if ctc_text else "none"
-
         incremental_text = _extract_incremental_text(self.last_stream_text, stream_text)
         self.step_num += 1
         self.last_stage = "DONE"
 
         diag(
-            "CTC_DECODE",
+            "OFFICIAL_STREAM_DONE",
             self.session_id,
             step=self.step_num,
-            ctc_ms=ctc_ms,
-            log_probs_shape=tuple(log_probs.shape),
-            blank_id=self.ctc_blank_id,
-            current_raw_frames=valid_ctc_len,
-            history_raw_frames=(int(self.ctc_prediction_history.numel()) if self.ctc_prediction_history is not None else 0),
-            ctc_text=ctc_text,
-        )
-        diag(
-            "RNNT_DECODE",
-            self.session_id,
-            step=self.step_num,
-            rnnt_ms=rnnt_ms,
-            rnnt_text=rnnt_text,
-            startup_rnnt_text=startup_rnnt_text,
-            startup_rnnt_ms=startup_rnnt_ms,
-            has_partial_hypothesis=bool(self.rnnt_previous_hypotheses),
-            error=rnnt_error,
-        )
-        diag(
-            "HYBRID_DECODE",
-            self.session_id,
-            step=self.step_num,
-            selected=selected_decoder,
-            rnnt_text=rnnt_text,
-            startup_rnnt_text=startup_rnnt_text,
-            startup_prefix=startup_prefix,
-            ctc_text=ctc_text,
+            total_ms=asr_ms,
+            preprocess_ms=preprocess_ms,
+            stream_ms=stream_step_ms,
+            drop_extra_pre_encoded=drop_extra,
             stream_text=stream_text,
             incremental=incremental_text,
-        )
-        diag(
-            "STREAM_STATE_AFTER",
-            self.session_id,
-            step=self.step_num,
-            decoder=selected_decoder,
-            stream_text=stream_text,
-            incremental=incremental_text,
-            ctc_history_frames=(int(self.ctc_prediction_history.numel()) if self.ctc_prediction_history is not None else 0),
+            pred_out_type=type(self.previous_pred_out).__name__ if self.previous_pred_out is not None else "None",
+            hypothesis_type=type(self.previous_hypotheses).__name__ if self.previous_hypotheses is not None else "None",
             channel_cache_shape=self._shape(self.cache_last_channel),
             time_cache_shape=self._shape(self.cache_last_time),
-            cache_len=(self.cache_last_channel_len.detach().cpu().tolist() if torch.is_tensor(self.cache_last_channel_len) else self.cache_last_channel_len),
+            cache_len=(
+                self.cache_last_channel_len.detach().cpu().tolist()
+                if torch.is_tensor(self.cache_last_channel_len)
+                else self.cache_last_channel_len
+            ),
         )
 
         self.last_stream_text = stream_text
-        self.last_ctc_text = ctc_text
-        self.last_rnnt_text = rnnt_text
-        self.selected_decoder = selected_decoder
         return {
             "stream_text": stream_text,
             "incremental_text": incremental_text,
-            "ctc_text": ctc_text,
-            "rnnt_text": rnnt_text,
-            "selected_decoder": selected_decoder,
+            "ctc_text": "",
+            "rnnt_text": stream_text,
+            "selected_decoder": "rnnt_official",
             "preprocess_ms": preprocess_ms,
-            "stream_step_ms": encoder_ms + ctc_ms + rnnt_ms + startup_rnnt_ms,
-            "encoder_ms": encoder_ms,
-            "ctc_ms": ctc_ms,
-            "rnnt_ms": rnnt_ms,
-            "startup_rnnt_ms": startup_rnnt_ms,
-            "startup_rnnt_text": startup_rnnt_text,
-            "startup_prefix": startup_prefix,
+            "stream_step_ms": stream_step_ms,
+            "encoder_ms": 0.0,
+            "ctc_ms": 0.0,
+            "rnnt_ms": 0.0,
+            "startup_rnnt_ms": 0.0,
+            "startup_rnnt_text": "",
+            "startup_prefix": "",
             "asr_ms": asr_ms,
             "step_num": self.step_num,
         }
@@ -2549,6 +2423,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         "max_audio_queue_wait_ms": 0.0,
         "max_match_queue_depth": 0,
     }
+    diagnostic_audio_frames = []
 
     diag(
         "SESSION_OPEN",
@@ -2610,6 +2485,9 @@ async def websocket_stream_endpoint(websocket: WebSocket):
 
             if transport_audio.size == 0:
                 continue
+
+            if ENABLE_SESSION_AUDIO_CAPTURE:
+                diagnostic_audio_frames.append(transport_audio.copy())
 
             rx_gap_ms = (
                 (received_monotonic - last_rx_monotonic) * 1000.0
@@ -2702,6 +2580,30 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             if task is not None and not task.done():
                 task.cancel()
         await asyncio.gather(asr_task, matching_task, return_exceptions=True)
+
+        if ENABLE_SESSION_AUDIO_CAPTURE and diagnostic_audio_frames:
+            try:
+                diagnostic_signal = np.concatenate(diagnostic_audio_frames).astype(np.float32, copy=False)
+                diagnostic_path = AUDIO_DIR / f"server_received_{session_id}.wav"
+                sf.write(str(diagnostic_path), diagnostic_signal, SAMPLE_RATE, subtype="FLOAT")
+                with last_diagnostic_audio_lock:
+                    last_diagnostic_audio["path"] = str(diagnostic_path)
+                    last_diagnostic_audio["session_id"] = session_id
+                    last_diagnostic_audio["samples"] = int(diagnostic_signal.size)
+                diag(
+                    "SESSION_AUDIO_SAVED",
+                    session_id,
+                    path=str(diagnostic_path),
+                    samples=int(diagnostic_signal.size),
+                    audio_ms=float(diagnostic_signal.size * 1000.0 / SAMPLE_RATE),
+                    rms=float(np.sqrt(np.mean(np.square(diagnostic_signal)))) if diagnostic_signal.size else 0.0,
+                )
+            except Exception as audio_save_exc:
+                diag(
+                    "SESSION_AUDIO_SAVE_ERROR",
+                    session_id,
+                    error=f"{type(audio_save_exc).__name__}: {audio_save_exc}",
+                )
 
         duration_ms = (time.perf_counter() - session_started) * 1000.0
         diag(
