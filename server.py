@@ -1,5 +1,6 @@
-# VERSION 3.9.0 - OFFICIAL NEMO RNNT CACHE-AWARE STREAMING DIAGNOSTIC BASELINE
-# Goal: remove startup decoding workarounds and validate NeMo's official RNNT streaming state path.
+# VERSION 3.9.2 - LIVE CACHE-AWARE RNNT + POST-SESSION OFFLINE COMPARISON DIAGNOSTIC
+# Goal: keep the proven v3.9.1 live path unchanged, then compare the exact startup audio
+# after Stop using non-streaming transcribe() so diagnostics do not contaminate live latency.
 from pathlib import Path
 import asyncio
 import copy
@@ -75,6 +76,7 @@ SPEECH_ONSET_MAX_THRESHOLD = 0.04
 # audio can be compared later against a fresh offline model if streaming still fails.
 ENABLE_MODEL_WARMUP = os.getenv("ENABLE_MODEL_WARMUP", "1").strip().lower() not in {"0", "false", "off", "no"}
 ENABLE_SESSION_AUDIO_CAPTURE = os.getenv("ENABLE_SESSION_AUDIO_CAPTURE", "1").strip().lower() not in {"0", "false", "off", "no"}
+ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC = os.getenv("ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 # =========================================================
 # Streaming diagnostics / transport protocol
@@ -1272,7 +1274,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="3.9.1-encoder-rnnt-diagnostic")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="3.9.2-post-session-offline-compare")
 model_lock = threading.Lock()
 tracker_lock = threading.Lock()
 last_diagnostic_audio_lock = threading.Lock()
@@ -1360,11 +1362,12 @@ def home():
         "sample_rate": SAMPLE_RATE,
         "device": str(device),
         "ayahs_loaded": len(quran_df),
-        "version": "3.9.1",
+        "version": "3.9.2",
         "diagnostics": STREAM_DIAGNOSTICS,
         "pre_roll_ms": PRE_ROLL_SECONDS * 1000.0,
         "model_warmup_enabled": ENABLE_MODEL_WARMUP,
         "session_audio_capture_enabled": ENABLE_SESSION_AUDIO_CAPTURE,
+        "post_session_offline_diagnostic_enabled": ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC,
         "pre_encode_cache_size": getattr(streaming_cfg, "pre_encode_cache_size", None) if streaming_cfg is not None else None,
         "drop_extra_pre_encoded": getattr(streaming_cfg, "drop_extra_pre_encoded", None) if streaming_cfg is not None else None,
         "decoder": getattr(recognizer_model, "cur_decoder", "rnnt"),
@@ -1398,7 +1401,7 @@ def reset_session():
     with tracker_lock:
         tracker.reset()
     diag("TRACKER_RESET", "HTTP")
-    return {"success": True, "message": "Quran tracker session reset successfully", "version": "3.9.1"}
+    return {"success": True, "message": "Quran tracker session reset successfully", "version": "3.9.2"}
 
 
 def _hypothesis_text(value):
@@ -1885,6 +1888,123 @@ class CacheAwareStreamingSession:
         }
 
 
+def _extract_transcribe_text(value):
+    """Best-effort text extraction across NeMo transcribe() return variants."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return ""
+        value = value[0]
+    text_value = getattr(value, "text", None)
+    if isinstance(text_value, str):
+        return text_value.strip()
+    return str(value).strip() if isinstance(value, str) else ""
+
+
+def _transcribe_diagnostic_wav(wav_path):
+    """Run a non-streaming RNNT pass on one WAV using the current configured model.
+
+    This is diagnostic only. It runs after the live WebSocket session has ended and
+    never feeds its text into the Quran matcher or back to Unity.
+    """
+    started = time.perf_counter()
+    with model_lock, torch.inference_mode():
+        recognizer_model.eval()
+        outputs = recognizer_model.transcribe([str(wav_path)])
+    text = _extract_transcribe_text(outputs)
+    return text, (time.perf_counter() - started) * 1000.0
+
+
+def _run_post_session_offline_diagnostics(session_id, startup_chunks, full_session_wav=None):
+    """Compare live startup behavior against non-streaming passes after Stop.
+
+    We test the exact first 1.6 s ASR chunk, the exact first 3.2 s (when available),
+    and the complete server-received session. The live stream has already ended, so
+    these passes cannot increase live queueing or latency.
+
+    NOTE: this uses the SAME configured model instance as live streaming (causal/local
+    attention settings preserved). It is therefore a controlled non-streaming full-pass
+    comparison, not a fresh untouched checkpoint comparison.
+    """
+    if not ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC:
+        diag("POST_SESSION_OFFLINE_DIAG_SKIPPED", session_id, enabled=False)
+        return
+
+    chunks = [np.asarray(x, dtype=np.float32).reshape(-1).copy() for x in (startup_chunks or []) if x is not None]
+    cases = []
+    if chunks:
+        cases.append(("FIRST_1_6S", chunks[0]))
+    if len(chunks) >= 2:
+        cases.append(("FIRST_3_2S", np.concatenate(chunks[:2]).astype(np.float32, copy=False)))
+
+    diag(
+        "POST_SESSION_OFFLINE_DIAG_START",
+        session_id,
+        startup_chunks=len(chunks),
+        has_full_session=bool(full_session_wav and Path(full_session_wav).exists()),
+        live_path="encoder.cache_aware_stream_step+rnnt_partial",
+        compare_path="model.transcribe(non_streaming_after_stop)",
+    )
+
+    for label, signal in cases:
+        path = AUDIO_DIR / f"diagnostic_{session_id}_{label.lower()}.wav"
+        try:
+            sf.write(str(path), signal, SAMPLE_RATE, subtype="FLOAT")
+            text_value, elapsed_ms = _transcribe_diagnostic_wav(path)
+            diag(
+                "OFFLINE_COMPARE_RESULT",
+                session_id,
+                label=label,
+                path=str(path),
+                samples=int(signal.size),
+                audio_ms=float(signal.size * 1000.0 / SAMPLE_RATE),
+                rms=float(np.sqrt(np.mean(np.square(signal)))) if signal.size else 0.0,
+                transcribe_ms=elapsed_ms,
+                text=text_value,
+                text_empty=not bool(text_value),
+            )
+        except Exception as exc:
+            diag(
+                "OFFLINE_COMPARE_ERROR",
+                session_id,
+                label=label,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            print(f"[LN:OFFLINE_COMPARE_TRACEBACK] session={session_id} label={label}\n{traceback.format_exc()}", flush=True)
+
+    if full_session_wav and Path(full_session_wav).exists():
+        try:
+            full_path = Path(full_session_wav)
+            full_data, full_sr = sf.read(str(full_path), dtype="float32", always_2d=False)
+            if isinstance(full_data, np.ndarray) and full_data.ndim > 1:
+                full_data = np.mean(full_data, axis=1)
+            full_data = np.asarray(full_data, dtype=np.float32).reshape(-1)
+            text_value, elapsed_ms = _transcribe_diagnostic_wav(full_path)
+            diag(
+                "OFFLINE_COMPARE_RESULT",
+                session_id,
+                label="FULL_SESSION",
+                path=str(full_path),
+                samples=int(full_data.size),
+                audio_ms=float(full_data.size * 1000.0 / max(1, int(full_sr))),
+                rms=float(np.sqrt(np.mean(np.square(full_data)))) if full_data.size else 0.0,
+                transcribe_ms=elapsed_ms,
+                text=text_value,
+                text_empty=not bool(text_value),
+            )
+        except Exception as exc:
+            diag(
+                "OFFLINE_COMPARE_ERROR",
+                session_id,
+                label="FULL_SESSION",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            print(f"[LN:OFFLINE_COMPARE_TRACEBACK] session={session_id} label=FULL_SESSION\n{traceback.format_exc()}", flush=True)
+
+    diag("POST_SESSION_OFFLINE_DIAG_DONE", session_id)
+
+
 def _process_chunk_text_threadsafe(transcription):
     with tracker_lock:
         return process_chunk_text(transcription)
@@ -2071,6 +2191,7 @@ async def _asr_worker(
     send_lock,
     session_id,
     stats,
+    post_session_diag,
 ):
     """Consume already-received transport frames without blocking WebSocket receive."""
     asr_session = CacheAwareStreamingSession(session_id=session_id)
@@ -2209,6 +2330,13 @@ async def _asr_worker(
                     if actual_ready is not None
                     else 0.0
                 )
+
+                # Preserve the exact first two ASR model-input chunks for a post-session
+                # offline comparison. Copies only; this never changes the live signal.
+                if asr_chunk_index <= 2:
+                    saved_chunks = post_session_diag.setdefault("startup_asr_chunks", [])
+                    if len(saved_chunks) < asr_chunk_index:
+                        saved_chunks.append(audio_signal.copy())
 
                 diag(
                     "ASR_START",
@@ -2396,6 +2524,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         "max_match_queue_depth": 0,
     }
     diagnostic_audio_frames = []
+    post_session_diag = {"startup_asr_chunks": []}
 
     diag(
         "SESSION_OPEN",
@@ -2411,7 +2540,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         _matching_worker(websocket, match_queue, send_lock, session_id, stats)
     )
     asr_task = asyncio.create_task(
-        _asr_worker(websocket, audio_queue, match_queue, send_lock, session_id, stats)
+        _asr_worker(websocket, audio_queue, match_queue, send_lock, session_id, stats, post_session_diag)
     )
 
     # Make the active server configuration visible in Unity too.
@@ -2426,6 +2555,8 @@ async def websocket_stream_endpoint(websocket: WebSocket):
         "model_chunk_ms": STREAM_CHUNK_SECONDS * 1000.0,
         "transport_frame_ms": TRANSPORT_FRAME_SECONDS * 1000.0,
         "pre_roll_ms": PRE_ROLL_SECONDS * 1000.0,
+        "server_version": "3.9.2",
+        "post_session_offline_diagnostic": bool(ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC),
         "transcription": "",
         "stream_text": "",
         "result": None,
@@ -2553,6 +2684,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                 task.cancel()
         await asyncio.gather(asr_task, matching_task, return_exceptions=True)
 
+        diagnostic_path = None
         if ENABLE_SESSION_AUDIO_CAPTURE and diagnostic_audio_frames:
             try:
                 diagnostic_signal = np.concatenate(diagnostic_audio_frames).astype(np.float32, copy=False)
@@ -2575,6 +2707,24 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                     "SESSION_AUDIO_SAVE_ERROR",
                     session_id,
                     error=f"{type(audio_save_exc).__name__}: {audio_save_exc}",
+                )
+
+        # IMPORTANT: run the offline comparisons only AFTER the live tasks have been
+        # cancelled and the socket session has ended, so the diagnostic cannot inflate
+        # live ASR latency or audio queue depth.
+        if ENABLE_POST_SESSION_OFFLINE_DIAGNOSTIC:
+            try:
+                await asyncio.to_thread(
+                    _run_post_session_offline_diagnostics,
+                    session_id,
+                    post_session_diag.get("startup_asr_chunks", []),
+                    str(diagnostic_path) if diagnostic_path is not None else None,
+                )
+            except Exception as post_diag_exc:
+                diag(
+                    "POST_SESSION_OFFLINE_DIAG_ERROR",
+                    session_id,
+                    error=f"{type(post_diag_exc).__name__}: {post_diag_exc}",
                 )
 
         duration_ms = (time.perf_counter() - session_started) * 1000.0
