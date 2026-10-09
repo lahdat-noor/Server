@@ -151,6 +151,43 @@ def contains_basmala(text):
 def get_basmala_display():
     return "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ"
 
+# After a confirmed basmala, the next overlapped WAV may contain only the
+# trailing words of the same basmala.  Those words must never be allowed to
+# lock the tracker onto Al-Fatiha (for example: "الرحمن الرحيم").
+POST_BASMALA_GUARD_CHUNKS = 2
+
+def strip_post_basmala_overlap(text):
+    normalized = normalize_arabic(text)
+    if not normalized:
+        return "", False, None
+
+    # Longest / most specific prefixes first.  The short "بس" variant is
+    # included because FastConformer has produced "بس الرحمن الرحيم" from an
+    # overlapped tail of the basmala in real tests.
+    raw_prefixes = [
+        "بسم الله الرحمن الرحيم",
+        "بسم الرحمن الرحيم",
+        "بس الرحمن الرحيم",
+        "الله الرحمن الرحيم",
+        "الرحمن الرحيم",
+        "الرحيم",
+    ]
+
+    prefixes = sorted(
+        (normalize_arabic(prefix) for prefix in raw_prefixes),
+        key=lambda value: len(value.split()),
+        reverse=True,
+    )
+
+    for prefix in prefixes:
+        if normalized == prefix:
+            return "", True, prefix
+        if normalized.startswith(prefix + " "):
+            remainder = normalized[len(prefix):].strip()
+            return remainder, True, prefix
+
+    return str(text).strip(), False, None
+
 def split_quran_display_words(text):
     display_words = []
     leading_marks = []
@@ -673,6 +710,7 @@ class SequentialTracker:
         self.pending_opening = None
         self.pending_candidate_surahs = []
         self.pending_initial_match = None
+        self.post_basmala_guard_remaining = 0
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
 
@@ -684,6 +722,7 @@ class SequentialTracker:
         self.pending_opening = None
         self.pending_candidate_surahs = []
         self.pending_initial_match = None
+        self.post_basmala_guard_remaining = 0
 
     def set_pending_opening(self, opening, candidate_surahs):
         self.pending_opening = opening
@@ -1030,8 +1069,57 @@ def build_quran_json(selected_match, final_display, safety_decision, tracker_dec
 # =========================================================
 
 def process_chunk_text(chunk_text):
+    raw_chunk_text = str(chunk_text).strip()
+
+    # ---------------------------------------------------------
+    # Post-basmala overlap guard
+    # ---------------------------------------------------------
+    # Fixed overlapping WAVs can repeat the end of the basmala in the next
+    # chunk.  Before the first surah is locked, strip only that known prefix.
+    # If the chunk contains nothing except the repeated tail, HOLD instead of
+    # searching the Quran and accidentally locking onto Al-Fatiha.
+    if tracker.last_surah is None and tracker.post_basmala_guard_remaining > 0:
+        cleaned_text, stripped_tail, stripped_prefix = strip_post_basmala_overlap(raw_chunk_text)
+        tracker.post_basmala_guard_remaining = max(0, tracker.post_basmala_guard_remaining - 1)
+
+        if stripped_tail:
+            print(
+                f"[POST_BASMALA_GUARD] stripped={stripped_prefix!r} "
+                f"remaining={cleaned_text!r} guard_left={tracker.post_basmala_guard_remaining}"
+            )
+
+            if not cleaned_text:
+                return ensure_message_diagnostics([{
+                    "mode": "QURAN", "surah": None, "ayah": None, "text": None,
+                    "decision": "POST_BASMALA_TAIL_HOLD", "safety": "DO_NOT_DISPLAY",
+                    "last_confirmed_surah": tracker.last_surah,
+                    "last_confirmed_ayah": tracker.last_ayah,
+                    "last_confirmed_text": tracker.last_display_text,
+                    "safety_reason": "Repeated basmala tail removed from overlapped chunk",
+                    "tracker_reason": "Tracker remains unlocked; waiting for Quran content after basmala"
+                }], raw_chunk_text)
+
+            # A real ayah started in the same overlapped WAV after the repeated
+            # basmala tail.  Search only the new Quran content.
+            chunk_text = cleaned_text
+            tracker.post_basmala_guard_remaining = 0
+        else:
+            # First non-basmala-tail evidence after the basmala: process it
+            # normally and end the temporary guard.
+            chunk_text = raw_chunk_text
+            tracker.post_basmala_guard_remaining = 0
+    else:
+        chunk_text = raw_chunk_text
+
     if contains_basmala(chunk_text):
         basmala_text = get_basmala_display()
+
+        # A basmala itself must never lock a surah.  It also invalidates any
+        # weak pending evidence that came before it (for example from takbir).
+        if tracker.last_surah is None:
+            tracker.clear_pending_initial_match()
+            tracker.post_basmala_guard_remaining = POST_BASMALA_GUARD_CHUNKS
+
         return [{
             "mode": "QURAN", "surah": None, "ayah": None, "text": basmala_text,
             "display_text": basmala_text, "canonical_text": basmala_text,
