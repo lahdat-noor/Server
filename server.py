@@ -54,6 +54,14 @@ LOCKED_FORWARD_FUZZY_MIN_BASE_SCORE = 65.0
 LOCKED_FORWARD_FUZZY_MIN_WORD_SIM = 55.0
 LOCKED_FORWARD_FUZZY_MAX_TOKEN_POSITIONS = 40
 
+# Continuity-first cross-surah safety. These are conservative trial thresholds,
+# not calibrated probabilities: a shared common word is NOT a reliable match.
+LOCKED_CONTINUITY_MIN_SCORE = 85.0
+LOCKED_CONTINUITY_MIN_OVERLAP = 2
+LOCKED_CONTINUITY_UNIQUE_MIN_SCORE = 95.0
+CROSS_SURAH_FAST_MIN_SCORE = 97.0
+CROSS_SURAH_FAST_MIN_CONSECUTIVE_WORDS = 3
+
 # Initial Quran Search -> Confirm -> Lock thresholds.
 # A normal fuzzy first lock needs strong multi-word evidence.
 FIRST_MATCH_MIN_SCORE = 92
@@ -656,6 +664,61 @@ def locate_verse_from_db(transcribed_text, min_score=85, allowed_surahs=None, mi
 
     return {"status": status, "best_match": best, "top_candidates": candidates[:10]}
 
+def longest_consecutive_ayah_words(chunk_text, selected_match):
+    """Find the longest exact, ordered run, not just a set of common tokens.
+
+    Sliding overlap can repeat words, so this alone cannot confirm a transition;
+    a distinctive word and strong score are also required for fast confirmation.
+    """
+    input_words = normalize_arabic(chunk_text).split()
+    target_words = normalize_arabic(selected_match.get("plain_text", "")).split()
+    if not input_words or not target_words:
+        return 0
+    longest = 0
+    for i in range(len(input_words)):
+        for j in range(len(target_words)):
+            count = 0
+            while (i + count < len(input_words) and j + count < len(target_words)
+                   and input_words[i + count] == target_words[j + count]):
+                count += 1
+            longest = max(longest, count)
+    return longest
+
+
+def find_reliable_locked_match(chunk_text, candidate_result=None):
+    """Is there safe evidence for staying in the already locked surah?
+
+    A high fuzzy score on ONE common word does not count as continuity evidence.
+    Check allowed nearby ayahs and their existing safety/transition guards.
+    """
+    if tracker.last_surah is None or tracker.last_ayah is None:
+        return None
+    if candidate_result is None:
+        candidate_result = locate_verse_from_db(
+            chunk_text, min_score=75,
+            allowed_surahs=[tracker.last_surah],
+            min_ayah=max(1, tracker.last_ayah - 5),
+            max_ayah=tracker.last_ayah + MAX_AYAH_CATCH_UP_GAP
+        )
+    for candidate in candidate_result.get("top_candidates", []):
+        if int(candidate["surah"]) != int(tracker.last_surah):
+            continue
+        score = float(candidate.get("score", 0))
+        overlap = int(candidate.get("overlap_count", 0))
+        consecutive = longest_consecutive_ayah_words(chunk_text, candidate)
+        ordinary = (score >= LOCKED_CONTINUITY_MIN_SCORE
+                    and overlap >= LOCKED_CONTINUITY_MIN_OVERLAP
+                    and consecutive >= 2)
+        unique_word = (score >= LOCKED_CONTINUITY_UNIQUE_MIN_SCORE
+                       and bool(get_unique_token_evidence(chunk_text, candidate)))
+        if not (ordinary or unique_word):
+            continue
+        gate = contextual_safety_gate(candidate, chunk_text=chunk_text)
+        if gate["decision"] == "SAFE_TO_DISPLAY":
+            return candidate
+    return None
+
+
 def locate_verse_with_tracker_context(transcribed_text, min_score=85):
     if tracker.pending_candidate_surahs and tracker.last_surah is None:
         pending_result = locate_verse_from_db(
@@ -672,29 +735,48 @@ def locate_verse_with_tracker_context(transcribed_text, min_score=85):
             min_ayah=max(1, tracker.last_ayah - 5),
             max_ayah=tracker.last_ayah + MAX_AYAH_CATCH_UP_GAP
         )
-        best_local = contextual_result.get("best_match")
-        # Continuity first: a credible local match wins over speculative global matches.
-        if (best_local is not None and best_local["score"] >= 75
-                and best_local["overlap_count"] >= 1):
+        # Requiring a SAFE, multi-word (or unique-token) local match avoids
+        # trapping the reader in the old surah on one ubiquitous word.
+        if find_reliable_locked_match(transcribed_text, contextual_result) is not None:
             tracker.pending_surah_transition = None
             return contextual_result
-        # Weak/no local evidence: inspect the Quran, but do NOT commit a transition.
+        # A weak/no local match permits discovery, but NOT automatic acceptance.
         return locate_verse_from_db(transcribed_text, min_score=min_score)
 
     return locate_verse_from_db(transcribed_text, min_score=min_score)
 
 
 def verify_cross_surah_candidate(chunk_text, selected_match):
-    """Require fresh evidence from a following chunk before changing surahs."""
+    """Fast-confirm unmistakable new verses, otherwise use independent evidence."""
     target_surah = int(selected_match["surah"])
     target_ayah = int(selected_match["ayah"])
     score = float(selected_match.get("score", 0))
     overlap = int(selected_match.get("overlap_count", 0))
     words = set(normalize_arabic(chunk_text).split())
-    # A perfect score on a generic two-word phrase is not sufficient.
-    # One globally unique Quran token is an alternative to three matched words.
-    distinctive = bool(get_unique_token_evidence(chunk_text, selected_match))
-    strong = score >= 92 and ((overlap >= 3) or (overlap >= 2 and distinctive))
+
+    # Defense in depth: also guards exact-short-ayah matching, which bypasses
+    # locate_verse_with_tracker_context() entirely.
+    local_match = find_reliable_locked_match(chunk_text)
+    if local_match is not None:
+        tracker.pending_surah_transition = None
+        return False, ("Reliable locked-surah match takes priority: "
+                       f"{local_match['surah']}:{local_match['ayah']} "
+                       f"score={local_match['score']:.2f}")
+
+    unique_tokens = get_unique_token_evidence(chunk_text, selected_match)
+    consecutive = longest_consecutive_ayah_words(chunk_text, selected_match)
+    if (score >= CROSS_SURAH_FAST_MIN_SCORE
+            and overlap >= CROSS_SURAH_FAST_MIN_CONSECUTIVE_WORDS
+            and consecutive >= CROSS_SURAH_FAST_MIN_CONSECUTIVE_WORDS
+            and unique_tokens):
+        tracker.pending_surah_transition = None
+        return True, ("FAST_CROSS_SURAH_CONFIRM | unique=" + ",".join(unique_tokens)
+                      + f" | consecutive={consecutive} | score={score:.2f}")
+
+    # No unique three-word consecutive proof: preserve the existing delayed
+    # path to avoid a transition on generic expressions or ASR hallucinations.
+    distinctive = bool(unique_tokens)
+    strong = score >= 92 and (overlap >= 3 or (overlap >= 2 and distinctive))
     if not strong:
         tracker.pending_surah_transition = None
         return False, "New-surah evidence insufficient (needs strong distinctive multi-word match)"
@@ -702,12 +784,11 @@ def verify_cross_surah_candidate(chunk_text, selected_match):
     pending = tracker.pending_surah_transition
     if pending and pending["surah"] == target_surah and abs(pending["ayah"] - target_ayah) <= 2:
         fresh_words = words - pending["tokens"]
-        # Overlapped chunks can repeat words: require NEW Quran evidence.
         candidate_words = set(normalize_arabic(selected_match.get("plain_text", "")).split())
         fresh_evidence = fresh_words & candidate_words
         if fresh_evidence:
             tracker.pending_surah_transition = None
-            return True, "Confirmed new surah using additional non-overlap Quran words"
+            return True, "DELAYED_CROSS_SURAH_CONFIRM | new non-overlap Quran words"
     tracker.pending_surah_transition = {
         "surah": target_surah, "ayah": target_ayah, "tokens": words
     }
@@ -1162,7 +1243,7 @@ def process_quran_opening(chunk_text):
         "decision": "OPENING_LETTERS_CONFIRMED", "safety": "SAFE_TO_DISPLAY", "score": 100.0, "transcription": chunk_text
     }]
 
-def select_current_ayah(locator_result, min_score=80, locked_surah_min_score=70):
+def select_current_ayah(locator_result, min_score=80, chunk_text=""):
     if locator_result["status"] == "NO_CANDIDATES":
         return None
 
@@ -1184,9 +1265,11 @@ def select_current_ayah(locator_result, min_score=80, locked_surah_min_score=70)
         locked_candidates = [c for c in candidates if c["surah"] == tracker.last_surah]
         if locked_candidates:
             locked_candidates = sorted(locked_candidates, key=lambda item: (item["score"], item["overlap_count"]), reverse=True)
-            best_locked = locked_candidates[0]
-            if best_locked["score"] >= locked_surah_min_score:
-                return best_locked
+            reliable_local = find_reliable_locked_match(
+                chunk_text, {"top_candidates": locked_candidates}
+            )
+            if reliable_local is not None:
+                return reliable_local
 
     best_candidate = candidates[0]
     return best_candidate if best_candidate["score"] >= min_score else best_candidate
@@ -1377,7 +1460,7 @@ def process_chunk_text(chunk_text):
         message["score"] = selected["score"]
         message["transcription"] = chunk_text
         message["overlap_count"] = int(selected.get("overlap_count", 0))
-        message["safety_reason"] = "Exact short ayah match" if final_safety == "SAFE_TO_DISPLAY" else "Short ayah transition rejected"
+        message["safety_reason"] = (reason if cross_confirmed else "Exact short ayah match") if final_safety == "SAFE_TO_DISPLAY" else "Short ayah transition rejected"
         message["tracker_reason"] = tracker_result.get("reason", "")
         return [message]
 
@@ -1392,7 +1475,7 @@ def process_chunk_text(chunk_text):
         }], chunk_text)
 
     locator_result = locate_verse_with_tracker_context(chunk_text, min_score=75)
-    selected = select_current_ayah(locator_result, min_score=80, locked_surah_min_score=70)
+    selected = select_current_ayah(locator_result, min_score=80, chunk_text=chunk_text)
 
     if selected is None:
         return ensure_message_diagnostics([{
@@ -1490,7 +1573,7 @@ def process_chunk_text(chunk_text):
     if cross_confirmed:
         safety_result = {
             "decision": "SAFE_TO_DISPLAY",
-            "reason": "New surah confirmed by additional Quran words",
+            "reason": reason,
             "best_score": selected["score"]
         }
 
