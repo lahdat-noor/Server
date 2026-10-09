@@ -1,4 +1,4 @@
-# POST LOW-LATENCY v2 - FULL-CONTEXT TRANSCRIBE
+# POST LOW-LATENCY v2 - FULL-CONTEXT TRANSCRIBE | BACKWARD GUARD + LOCKED NEXT-AYAH FUZZY v1
 from pathlib import Path
 import re
 import sqlite3
@@ -39,6 +39,20 @@ SILENCE_RMS_THRESHOLD = 0.0001
 # Safety limits for Catch-up and matching
 MAX_WORD_CATCH_UP_GAP = 8
 MAX_AYAH_CATCH_UP_GAP = 3
+
+# Post-lock transition safety.
+# Backward movement must have real evidence; one common word such as "الله"
+# is never enough to move the tracker backward.
+BACKWARD_MIN_OVERLAP = 2
+BACKWARD_UNIQUE_TOKEN_MIN_SCORE = 90
+
+# Conservative fuzzy rescue for the *next* ayah only after a surah is locked.
+# It never locks a surah, never changes surahs, and never authorizes backward
+# movement. It only rescues a weak next-ayah match when there is already one
+# informative exact token plus one strong character-level near-match.
+LOCKED_FORWARD_FUZZY_MIN_BASE_SCORE = 65.0
+LOCKED_FORWARD_FUZZY_MIN_WORD_SIM = 55.0
+LOCKED_FORWARD_FUZZY_MAX_TOKEN_POSITIONS = 40
 
 # Initial Quran Search -> Confirm -> Lock thresholds.
 # A normal fuzzy first lock needs strong multi-word evidence.
@@ -261,6 +275,148 @@ def get_unique_token_evidence(chunk_text, selected_match):
             unique_tokens.append(token)
 
     return unique_tokens
+
+def get_informative_exact_tokens(chunk_text, selected_match, max_positions=LOCKED_FORWARD_FUZZY_MAX_TOKEN_POSITIONS):
+    """Return exact input tokens that are useful enough to support a fuzzy forward rescue.
+
+    Common Quran words are intentionally excluded. This helper is post-lock only
+    and is never used to create the initial surah lock.
+    """
+    if selected_match is None:
+        return []
+
+    target_text = selected_match.get("plain_text") or selected_match.get("display_text") or ""
+    target_words = set(normalize_arabic(target_text).split())
+    informative = []
+    seen = set()
+
+    for token in normalize_arabic(chunk_text).split():
+        if len(token) < 3 or token in seen or token not in target_words:
+            continue
+        seen.add(token)
+        positions = QURAN_TOKEN_POSITION_INDEX.get(token, set())
+        if 0 < len(positions) <= max_positions:
+            informative.append(token)
+
+    return informative
+
+def get_best_fuzzy_token_pair(chunk_text, selected_match, anchor_tokens=None):
+    """Return a sequence-anchored character-level near-match.
+
+    Fuzzy comparison is intentionally local to an exact informative anchor.
+    This prevents an unrelated input word from matching whichever Quran word
+    happens to look most similar somewhere else in the ayah.
+    """
+    if selected_match is None:
+        return None
+
+    target_text = selected_match.get("plain_text") or selected_match.get("display_text") or ""
+    input_words = normalize_arabic(chunk_text).split()
+    target_words = normalize_arabic(target_text).split()
+    anchors = list(anchor_tokens or [])
+
+    best_pair = None
+    for anchor in anchors:
+        input_positions = [i for i, word in enumerate(input_words) if word == anchor]
+        target_positions = [i for i, word in enumerate(target_words) if word == anchor]
+
+        for input_anchor in input_positions:
+            for target_anchor in target_positions:
+                for offset in (-2, -1, 1, 2):
+                    input_index = input_anchor + offset
+                    target_index = target_anchor + offset
+                    if not (0 <= input_index < len(input_words) and 0 <= target_index < len(target_words)):
+                        continue
+
+                    input_word = input_words[input_index]
+                    target_word = target_words[target_index]
+                    if input_word == target_word or len(input_word) < 3 or len(target_word) < 3:
+                        continue
+
+                    similarity = float(fuzz.ratio(input_word, target_word))
+                    if best_pair is None or similarity > best_pair[2]:
+                        best_pair = (input_word, target_word, similarity)
+
+    return best_pair
+
+def evaluate_locked_next_ayah_fuzzy_rescue(chunk_text, selected_match):
+    """Conservatively rescue only the immediate next ayah inside a locked surah.
+
+    Required evidence:
+      * tracker is already locked;
+      * candidate is exactly current ayah + 1 in the same surah;
+      * base matcher score is still reasonably close;
+      * at least one informative exact token is present; and
+      * another token has strong character-level similarity.
+
+    This cannot create a surah lock, change surahs, or move backward.
+    """
+    if selected_match is None or tracker.last_surah is None or tracker.last_ayah is None:
+        return {"accepted": False, "reason": "Fuzzy rescue unavailable without an existing surah lock"}
+
+    selected_surah = int(selected_match["surah"])
+    selected_ayah = int(selected_match["ayah"])
+    base_score = float(selected_match.get("score", 0.0))
+
+    if selected_surah != int(tracker.last_surah) or selected_ayah != int(tracker.last_ayah) + 1:
+        return {"accepted": False, "reason": "Fuzzy rescue is limited to the immediate next ayah"}
+
+    input_words = normalize_arabic(chunk_text).split()
+    if len(input_words) < 2 or base_score < LOCKED_FORWARD_FUZZY_MIN_BASE_SCORE:
+        return {"accepted": False, "reason": "Insufficient base evidence for fuzzy next-ayah rescue"}
+
+    informative_exact = get_informative_exact_tokens(chunk_text, selected_match)
+    if not informative_exact:
+        return {"accepted": False, "reason": "No informative exact token supports fuzzy next-ayah rescue"}
+
+    fuzzy_pair = get_best_fuzzy_token_pair(chunk_text, selected_match, informative_exact)
+    if fuzzy_pair is None or fuzzy_pair[2] < LOCKED_FORWARD_FUZZY_MIN_WORD_SIM:
+        return {"accepted": False, "reason": "No strong character-level near-match supports fuzzy next-ayah rescue"}
+
+    input_word, target_word, similarity = fuzzy_pair
+    return {
+        "accepted": True,
+        "reason": (
+            "Locked next-ayah fuzzy rescue | exact="
+            + ",".join(informative_exact)
+            + f" | fuzzy={input_word}~{target_word}:{similarity:.1f}%"
+            + f" | base_score={base_score:.2f}"
+        ),
+        "best_score": base_score,
+    }
+
+def evaluate_backward_evidence(chunk_text, selected_match):
+    """Require multi-word or globally unique exact evidence before moving backward."""
+    if selected_match is None:
+        return {"accepted": False, "reason": "No backward candidate"}
+
+    score = float(selected_match.get("score", 0.0))
+    overlap = int(selected_match.get("overlap_count", 0))
+
+    if overlap >= BACKWARD_MIN_OVERLAP and score >= BACKWARD_UNIQUE_TOKEN_MIN_SCORE:
+        return {
+            "accepted": True,
+            "reason": f"Backward multi-word evidence | score={score:.2f}, overlap={overlap}",
+        }
+
+    unique_tokens = get_unique_token_evidence(chunk_text or "", selected_match)
+    if unique_tokens and score >= BACKWARD_UNIQUE_TOKEN_MIN_SCORE:
+        return {
+            "accepted": True,
+            "reason": (
+                "Backward unique-token evidence: "
+                + ", ".join(unique_tokens)
+                + f" | score={score:.2f}, overlap={overlap}"
+            ),
+        }
+
+    return {
+        "accepted": False,
+        "reason": (
+            f"Backward evidence rejected | score={score:.2f}, overlap={overlap}; "
+            "needs >=2 exact words or one globally unique exact Quran token"
+        ),
+    }
 
 def evaluate_initial_lock_evidence(chunk_text, selected_match, pending_match=None, top_candidates=None):
     """Classify first Quran evidence as LOCK, PENDING, or REJECT.
@@ -755,7 +911,7 @@ class SequentialTracker:
         final_ayah = self.get_last_ayah_in_surah(self.last_surah)
         return False if final_ayah is None else self.last_ayah >= final_ayah
 
-    def check_transition(self, best_match, safety_decision, display_text):
+    def check_transition(self, best_match, safety_decision, display_text, evidence_text=""):
         if safety_decision != "SAFE_TO_DISPLAY":
             return {
                 "tracker_decision": "KEEP_LAST_CONFIRMED",
@@ -876,19 +1032,26 @@ class SequentialTracker:
 
         if ayah_diff < 0:
             backward_distance = abs(ayah_diff)
-            if (backward_distance <= 5 and current_score >= 90) or current_score >= 98:
+            backward_evidence = evaluate_backward_evidence(evidence_text, best_match)
+            if backward_distance <= 5 and backward_evidence["accepted"]:
                 self.last_ayah = current_ayah
                 self.last_display_text = display_text
                 self.last_word_end_index = None
                 return {
                     "tracker_decision": "ACCEPT_BACKWARD_REPEAT",
-                    "reason": f"Imam repeated a previous ayah. Backward by {backward_distance}",
+                    "reason": (
+                        f"Imam repeated a previous ayah. Backward by {backward_distance} | "
+                        + backward_evidence["reason"]
+                    ),
                     "display_text": display_text
                 }
 
             return {
                 "tracker_decision": "KEEP_LAST_CONFIRMED",
-                "reason": f"Backward jump rejected due to low confidence. Dist={backward_distance}, score={current_score}",
+                "reason": (
+                    f"Backward jump rejected. Dist={backward_distance}, score={current_score} | "
+                    + backward_evidence["reason"]
+                ),
                 "display_text": self.last_display_text
             }
 
@@ -1009,7 +1172,7 @@ def select_current_ayah(locator_result, min_score=80, locked_surah_min_score=70)
     best_candidate = candidates[0]
     return best_candidate if best_candidate["score"] >= min_score else best_candidate
 
-def contextual_safety_gate(selected_match, strict_score=85, context_score=75, resync_score=95):
+def contextual_safety_gate(selected_match, strict_score=85, context_score=75, resync_score=95, chunk_text=""):
     if selected_match is None:
         return {"decision": "DO_NOT_DISPLAY", "reason": "No selected match", "best_score": 0}
 
@@ -1036,8 +1199,19 @@ def contextual_safety_gate(selected_match, strict_score=85, context_score=75, re
         if 2 <= ayah_diff <= MAX_AYAH_CATCH_UP_GAP and score >= strict_score and overlap_count >= 1:
             return {"decision": "SAFE_TO_DISPLAY", "reason": f"Small forward gap accepted for Catch-up, gap={ayah_diff}, score={score}", "best_score": score}
 
-        if ayah_diff < 0 and score >= strict_score and overlap_count >= 1:
-            return {"decision": "SAFE_TO_DISPLAY", "reason": f"Possible imam repetition with evidence, score={score}", "best_score": score}
+        if ayah_diff < 0:
+            backward_evidence = evaluate_backward_evidence(chunk_text, selected_match)
+            if score >= strict_score and backward_evidence["accepted"]:
+                return {
+                    "decision": "SAFE_TO_DISPLAY",
+                    "reason": backward_evidence["reason"],
+                    "best_score": score,
+                }
+            return {
+                "decision": "DO_NOT_DISPLAY",
+                "reason": backward_evidence["reason"],
+                "best_score": score,
+            }
 
         return {"decision": "DO_NOT_DISPLAY", "reason": f"Unsafe movement inside locked surah, diff={ayah_diff}, score={score}", "best_score": score}
 
@@ -1141,7 +1315,7 @@ def process_chunk_text(chunk_text):
         previous_surah = tracker.last_surah
         previous_ayah = tracker.last_ayah
 
-        tracker_result = tracker.check_transition(selected, "SAFE_TO_DISPLAY", display_phrase)
+        tracker_result = tracker.check_transition(selected, "SAFE_TO_DISPLAY", display_phrase, evidence_text=chunk_text)
         tracker_decision = tracker_result["tracker_decision"]
 
         if (
@@ -1273,7 +1447,26 @@ def process_chunk_text(chunk_text):
             f"evidence={initial_lock_result.get('evidence')} | {initial_lock_result['reason']}"
         )
     else:
-        safety_result = contextual_safety_gate(selected, strict_score=85, context_score=75, resync_score=95)
+        safety_result = contextual_safety_gate(
+        selected, strict_score=85, context_score=75, resync_score=95, chunk_text=chunk_text
+    )
+
+    # If normal post-lock matching rejected only the immediate next ayah, allow
+    # one conservative character-level rescue. This does not alter the selected
+    # candidate or score; it only upgrades safety when exact+fuzzy evidence and
+    # locked sequential context agree.
+    if safety_result["decision"] != "SAFE_TO_DISPLAY":
+        fuzzy_rescue = evaluate_locked_next_ayah_fuzzy_rescue(chunk_text, selected)
+        if fuzzy_rescue.get("accepted"):
+            safety_result = {
+                "decision": "SAFE_TO_DISPLAY",
+                "reason": fuzzy_rescue["reason"],
+                "best_score": fuzzy_rescue.get("best_score", selected.get("score", 0.0)),
+            }
+            print(
+                f"[QURAN_FUZZY_FORWARD_RESCUE] surah={selected['surah']} ayah={selected['ayah']} | "
+                f"{fuzzy_rescue['reason']}"
+            )
 
     clean_display = clean_display_text_for_recitation(selected["display_text"], chunk_text)
 
@@ -1328,7 +1521,7 @@ def process_chunk_text(chunk_text):
             display_phrase = " ".join(official_words[catch_up_start:catch_up_end])
             word_catch_up = True
 
-    tracker_result = tracker.check_transition(selected, safety_result["decision"], display_phrase)
+    tracker_result = tracker.check_transition(selected, safety_result["decision"], display_phrase, evidence_text=chunk_text)
 
     if (
         safety_result["decision"] == "SAFE_TO_DISPLAY"
