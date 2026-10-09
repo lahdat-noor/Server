@@ -39,8 +39,20 @@ SILENCE_RMS_THRESHOLD = 0.0001
 # Safety limits for Catch-up and matching
 MAX_WORD_CATCH_UP_GAP = 8
 MAX_AYAH_CATCH_UP_GAP = 3
+
+# Initial Quran Search -> Confirm -> Lock thresholds.
+# A normal fuzzy first lock needs strong multi-word evidence.
 FIRST_MATCH_MIN_SCORE = 92
 FIRST_MATCH_MIN_OVERLAP = 2
+# A single exact Quran token may lock only when that token occurs in exactly one
+# ayah in the Quran and the selected ayah is a very strong fuzzy match.
+FIRST_MATCH_UNIQUE_TOKEN_MIN_SCORE = 95
+# Weaker-but-plausible first evidence is kept as PENDING and must be confirmed
+# by a following useful chunk from the same surah / nearby ayah.
+INITIAL_PENDING_MIN_SCORE = 80
+INITIAL_PENDING_MIN_OVERLAP = 1
+INITIAL_CONFIRM_MIN_SCORE = 80
+INITIAL_CONFIRM_MAX_AYAH_GAP = 2
 
 # =========================================================
 # Load FastConformer Quran Model — full-context POST baseline
@@ -177,6 +189,145 @@ def clean_text_for_quran_word_index(text, surah, ayah):
         return " ".join(original_words[4:]).strip()
 
     return original_text
+
+# Pre-compute where every normalized Quran token occurs.  This is used only for
+# initial-lock evidence: a token such as "الصمد" can be highly discriminative,
+# while a common token such as "الله" must never lock a surah by itself.
+QURAN_TOKEN_POSITION_INDEX = {}
+for _, _row in quran_df.iterrows():
+    _surah = int(_row["sora"])
+    _ayah = int(_row["aya_no"])
+    _index_text = clean_text_for_quran_word_index(
+        _row["aya_text_emlaey"], _surah, _ayah
+    )
+    for _token in set(normalize_arabic(_index_text).split()):
+        if not _token:
+            continue
+        QURAN_TOKEN_POSITION_INDEX.setdefault(_token, set()).add((_surah, _ayah))
+
+def get_unique_token_evidence(chunk_text, selected_match):
+    """Return exact input tokens that uniquely identify the selected Quran ayah."""
+    if selected_match is None:
+        return []
+
+    target = (int(selected_match["surah"]), int(selected_match["ayah"]))
+    unique_tokens = []
+    seen = set()
+
+    for token in normalize_arabic(chunk_text).split():
+        # Very short tokens are too fragile to use as a one-token global lock.
+        if len(token) < 3 or token in seen:
+            continue
+        seen.add(token)
+        positions = QURAN_TOKEN_POSITION_INDEX.get(token, set())
+        if len(positions) == 1 and target in positions:
+            unique_tokens.append(token)
+
+    return unique_tokens
+
+def evaluate_initial_lock_evidence(chunk_text, selected_match, pending_match=None, top_candidates=None):
+    """Classify first Quran evidence as LOCK, PENDING, or REJECT.
+
+    This function is deliberately used only before the tracker has a locked
+    surah.  Post-lock transition behavior is left unchanged in this version.
+    """
+    if selected_match is None:
+        return {"status": "REJECT", "reason": "No initial Quran candidate"}
+
+    score = float(selected_match.get("score", 0.0))
+    overlap = int(selected_match.get("overlap_count", 0))
+    surah = int(selected_match["surah"])
+    ayah = int(selected_match["ayah"])
+
+    unique_tokens = get_unique_token_evidence(chunk_text, selected_match)
+
+    # Detect a near-tie before allowing a normal multi-word first lock.  This is
+    # intentionally conservative: ambiguous Quran evidence should become PENDING
+    # instead of committing the tracker to whichever row happened to sort first.
+    competing_candidates = []
+    for candidate in (top_candidates or []):
+        candidate_pos = (int(candidate["surah"]), int(candidate["ayah"]))
+        if candidate_pos == (surah, ayah):
+            continue
+        candidate_score = float(candidate.get("score", 0.0))
+        candidate_overlap = int(candidate.get("overlap_count", 0))
+        if candidate_score >= score - 4.0 and candidate_overlap >= max(1, overlap - 1):
+            competing_candidates.append(candidate)
+    ambiguous_first_evidence = len(competing_candidates) > 0
+
+    if unique_tokens and score >= FIRST_MATCH_UNIQUE_TOKEN_MIN_SCORE and overlap >= 1:
+        return {
+            "status": "LOCK",
+            "reason": (
+                "Unique Quran token evidence: "
+                + ", ".join(unique_tokens)
+                + f" | score={score:.2f}, overlap={overlap}"
+            ),
+            "evidence": "UNIQUE_TOKEN",
+            "unique_tokens": unique_tokens,
+        }
+
+    if (
+        score >= FIRST_MATCH_MIN_SCORE
+        and overlap >= FIRST_MATCH_MIN_OVERLAP
+        and not ambiguous_first_evidence
+    ):
+        return {
+            "status": "LOCK",
+            "reason": f"Strong multi-word first evidence | score={score:.2f}, overlap={overlap}",
+            "evidence": "STRONG_MULTI_WORD",
+            "unique_tokens": unique_tokens,
+        }
+
+    if pending_match is not None:
+        pending_surah = int(pending_match.get("surah", -1))
+        pending_ayah = int(pending_match.get("ayah", -999))
+        same_surah = surah == pending_surah
+        nearby_ayah = abs(ayah - pending_ayah) <= INITIAL_CONFIRM_MAX_AYAH_GAP
+
+        pending_tokens = set(pending_match.get("tokens", []))
+        current_tokens = set(normalize_arabic(chunk_text).split())
+        has_new_token_evidence = bool(current_tokens - pending_tokens)
+        moved_to_nearby_ayah = ayah != pending_ayah
+
+        if (
+            same_surah
+            and nearby_ayah
+            and score >= INITIAL_CONFIRM_MIN_SCORE
+            and overlap >= INITIAL_PENDING_MIN_OVERLAP
+            and (has_new_token_evidence or moved_to_nearby_ayah)
+        ):
+            return {
+                "status": "LOCK",
+                "reason": (
+                    f"Pending first evidence confirmed by following chunk | "
+                    f"surah={surah}, previous_ayah={pending_ayah}, current_ayah={ayah}, "
+                    f"new_token_evidence={has_new_token_evidence}, "
+                    f"score={score:.2f}, overlap={overlap}"
+                ),
+                "evidence": "PENDING_CONFIRMED",
+                "unique_tokens": unique_tokens,
+            }
+
+    if score >= INITIAL_PENDING_MIN_SCORE and overlap >= INITIAL_PENDING_MIN_OVERLAP:
+        pending_reason = (
+            "Ambiguous strong first evidence needs confirmation"
+            if ambiguous_first_evidence
+            else "Plausible first evidence needs confirmation"
+        )
+        return {
+            "status": "PENDING",
+            "reason": f"{pending_reason} | score={score:.2f}, overlap={overlap}",
+            "evidence": "AMBIGUOUS_OR_WEAK_FIRST_EVIDENCE",
+            "unique_tokens": unique_tokens,
+        }
+
+    return {
+        "status": "REJECT",
+        "reason": f"Initial evidence too weak | score={score:.2f}, overlap={overlap}",
+        "evidence": "WEAK_OR_UNRELATED",
+        "unique_tokens": unique_tokens,
+    }
 
 # =========================================================
 # Opening Letters Configuration & Helper Aliases
@@ -521,6 +672,7 @@ class SequentialTracker:
         self.last_word_end_index = None
         self.pending_opening = None
         self.pending_candidate_surahs = []
+        self.pending_initial_match = None
         self.max_forward_jump = max_forward_jump
         self.resync_score = resync_score
 
@@ -531,14 +683,28 @@ class SequentialTracker:
         self.last_word_end_index = None
         self.pending_opening = None
         self.pending_candidate_surahs = []
+        self.pending_initial_match = None
 
     def set_pending_opening(self, opening, candidate_surahs):
         self.pending_opening = opening
         self.pending_candidate_surahs = list(candidate_surahs)
+        self.pending_initial_match = None
 
     def clear_pending_opening(self):
         self.pending_opening = None
         self.pending_candidate_surahs = []
+
+    def set_pending_initial_match(self, selected_match, chunk_text):
+        self.pending_initial_match = {
+            "surah": int(selected_match["surah"]),
+            "ayah": int(selected_match["ayah"]),
+            "score": float(selected_match.get("score", 0.0)),
+            "overlap_count": int(selected_match.get("overlap_count", 0)),
+            "tokens": normalize_arabic(chunk_text).split(),
+        }
+
+    def clear_pending_initial_match(self):
+        self.pending_initial_match = None
 
     def get_last_ayah_in_surah(self, surah):
         rows = quran_df[quran_df["sora"] == surah]
@@ -586,6 +752,12 @@ class SequentialTracker:
             self.last_display_text = display_text
             self.last_word_end_index = None
             self.clear_pending_opening()
+            self.clear_pending_initial_match()
+
+            print(
+                f"[QURAN_LOCK] surah={current_surah} ayah={current_ayah} "
+                f"score={current_score:.2f}"
+            )
 
             return {
                 "tracker_decision": "ACCEPT_FIRST_MATCH",
@@ -700,6 +872,7 @@ def process_quran_opening(chunk_text):
         tracker.last_display_text = "عٓسٓقٓ"
         tracker.last_word_end_index = None
         tracker.clear_pending_opening()
+        tracker.clear_pending_initial_match()
 
         return [
             {
@@ -725,6 +898,7 @@ def process_quran_opening(chunk_text):
         tracker.last_display_text = "عٓسٓقٓ"
         tracker.last_word_end_index = None
         tracker.clear_pending_opening()
+        tracker.clear_pending_initial_match()
 
         return [{
             "mode": "QURAN", "surah": 42, "surah_name": "الشورى", "ayah": 2,
@@ -755,6 +929,7 @@ def process_quran_opening(chunk_text):
     tracker.last_display_text = display_text
     tracker.last_word_end_index = None
     tracker.clear_pending_opening()
+    tracker.clear_pending_initial_match()
 
     surah_rows = quran_df[quran_df["sora"] == confirmed_surah]
     surah_name = surah_rows.iloc[0]["sora_name_ar"] if not surah_rows.empty else None
@@ -936,7 +1111,82 @@ def process_chunk_text(chunk_text):
             "tracker_reason": "Tracker state preserved"
         }], chunk_text)
 
-    safety_result = contextual_safety_gate(selected, strict_score=85, context_score=75, resync_score=95)
+    # ---------------------------------------------------------
+    # Initial Quran Search -> Confirm -> Lock gate (v1)
+    # ---------------------------------------------------------
+    # This is the only synchronization behavior intentionally changed in this
+    # version.  Once a surah is locked, the existing contextual tracker below
+    # continues to behave exactly as before.
+    initial_lock_result = None
+    if tracker.last_surah is None and not tracker.pending_candidate_surahs:
+        initial_lock_result = evaluate_initial_lock_evidence(
+            chunk_text,
+            selected,
+            pending_match=tracker.pending_initial_match,
+            top_candidates=locator_result.get("top_candidates", []),
+        )
+
+        if initial_lock_result["status"] == "PENDING":
+            tracker.set_pending_initial_match(selected, chunk_text)
+            print(
+                f"[QURAN_INITIAL_PENDING] surah={selected['surah']} ayah={selected['ayah']} "
+                f"score={selected['score']:.2f} overlap={selected.get('overlap_count', 0)} | "
+                f"{initial_lock_result['reason']}"
+            )
+            return ensure_message_diagnostics([{
+                "mode": "QURAN",
+                "surah": selected["surah"],
+                "surah_name": selected.get("surah_name"),
+                "ayah": selected["ayah"],
+                "text": None,
+                "display_text": None,
+                "canonical_text": selected.get("display_text"),
+                "decision": "INITIAL_MATCH_PENDING_CONFIRMATION",
+                "safety": "DO_NOT_DISPLAY",
+                "score": selected.get("score", 0.0),
+                "overlap_count": int(selected.get("overlap_count", 0)),
+                "safety_reason": initial_lock_result["reason"],
+                "tracker_reason": "No Quran surah locked yet; waiting for confirming evidence",
+            }], chunk_text)
+
+        if initial_lock_result["status"] == "REJECT":
+            # If the next useful chunk disagrees with a previous pending candidate,
+            # do not keep stale evidence around indefinitely.
+            tracker.clear_pending_initial_match()
+            print(
+                f"[QURAN_INITIAL_REJECT] surah={selected['surah']} ayah={selected['ayah']} "
+                f"score={selected['score']:.2f} overlap={selected.get('overlap_count', 0)} | "
+                f"{initial_lock_result['reason']}"
+            )
+            return ensure_message_diagnostics([{
+                "mode": "QURAN",
+                "surah": selected["surah"],
+                "surah_name": selected.get("surah_name"),
+                "ayah": selected["ayah"],
+                "text": None,
+                "display_text": None,
+                "canonical_text": selected.get("display_text"),
+                "decision": "INITIAL_MATCH_REJECTED",
+                "safety": "DO_NOT_DISPLAY",
+                "score": selected.get("score", 0.0),
+                "overlap_count": int(selected.get("overlap_count", 0)),
+                "safety_reason": initial_lock_result["reason"],
+                "tracker_reason": "Tracker remains unlocked",
+            }], chunk_text)
+
+        # LOCK: the evidence was explicitly approved by the initial-lock gate.
+        safety_result = {
+            "decision": "SAFE_TO_DISPLAY",
+            "reason": initial_lock_result["reason"],
+            "best_score": selected.get("score", 0.0),
+        }
+        print(
+            f"[QURAN_INITIAL_CONFIRM] surah={selected['surah']} ayah={selected['ayah']} "
+            f"evidence={initial_lock_result.get('evidence')} | {initial_lock_result['reason']}"
+        )
+    else:
+        safety_result = contextual_safety_gate(selected, strict_score=85, context_score=75, resync_score=95)
+
     clean_display = clean_display_text_for_recitation(selected["display_text"], chunk_text)
 
     official_words = split_quran_display_words(clean_display)
@@ -1091,7 +1341,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="post-low-latency-v2")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="post-low-latency-v2-sync-lock-v1")
 model_lock = threading.Lock()
 
 @app.get("/")
