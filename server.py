@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import torch
 import soundfile as sf
-from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
@@ -1751,22 +1751,118 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="post-low-latency-v2-sync-lock-v1")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="continuous-context-post-v1")
 model_lock = threading.Lock()
+
+# The transport slices are non-overlapping. We keep a bounded piece of the
+# ORIGINAL continuous waveform on the server and decode it with the native
+# full-context NeMo checkpoint. A size cap is still required for long ayahs.
+AUDIO_CONTEXT_SAMPLE_RATE = 16000
+AUDIO_CONTEXT_MAX_SECONDS = 6.6   # Upper bound, NOT an ayah boundary.
+
+
+class ContinuousAudioContext:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.session_id = uuid.uuid4().hex
+        self.next_sequence = 1
+        self.samples = np.empty(0, dtype=np.float32)
+        self.last_normalized_hypothesis = ""
+        self.last_transcription = ""
+        self.identical_hypothesis_count = 0
+        self.last_sequence_response = None
+
+    def append(self, samples):
+        self.samples = np.concatenate((self.samples, samples))
+        max_samples = int(AUDIO_CONTEXT_MAX_SECONDS * AUDIO_CONTEXT_SAMPLE_RATE)
+        if len(self.samples) > max_samples:
+            self.samples = self.samples[-max_samples:].copy()
+        return self.samples
+
+
+continuous_audio_context = ContinuousAudioContext()
+
+
+def incremental_tracker_text(previous_text, current_text):
+    """Select newly decoded words from two overlapping ASR hypotheses.
+
+    This only changes what is fed to the Quran matcher, NOT the audio sent to
+    FastConformer. The transcript is still logged in full for diagnostics.
+    A few words of lookback help correct words that change when more acoustic
+    context arrives (e.g. فضل -> فلق). This is a conservative text heuristic;
+    it cannot fully distinguish true repetition without word timestamps.
+    """
+    old = str(previous_text or "").split()
+    new = str(current_text or "").split()
+    if not old or not new:
+        return current_text.strip()
+    a = [normalize_arabic(w) for w in old]
+    b = [normalize_arabic(w) for w in new]
+    if a == b:
+        return ""
+
+    # Reanalysis of the same utterance, with revised/more recent words.
+    common_prefix = 0
+    while common_prefix < min(len(a), len(b)) and a[common_prefix] == b[common_prefix]:
+        common_prefix += 1
+    if common_prefix >= 2:
+        if common_prefix == len(b):
+            return ""  # New ASR text contains no words not already heard.
+        tail = new[common_prefix:]
+        # A single new/revised word may need preceding words for Quran evidence.
+        if len(tail) <= 1:
+            return " ".join(new[max(0, common_prefix - 3):])
+        return " ".join(tail)
+
+    # The bounded context window advanced and removed older words.
+    overlap = 0
+    for n in range(min(len(a), len(b)), 0, -1):
+        if a[-n:] == b[:n]:
+            overlap = n
+            break
+    if overlap:
+        if overlap == len(b):
+            return ""
+        tail = new[overlap:]
+        if len(tail) <= 1:
+            return " ".join(new[max(0, overlap - 3):])
+        return " ".join(tail)
+    return current_text.strip()
+
+
+def audio_context_hold(decision, reason, transcription=""):
+    return ensure_message_diagnostics([{
+        "mode": "QURAN", "surah": tracker.last_surah,
+        "ayah": tracker.last_ayah, "text": None, "display_text": None,
+        "decision": decision, "safety": "DO_NOT_DISPLAY",
+        "last_confirmed_surah": tracker.last_surah,
+        "last_confirmed_ayah": tracker.last_ayah,
+        "last_confirmed_text": tracker.last_display_text,
+        "safety_reason": reason,
+        "tracker_reason": "Existing Quran position preserved"
+    }], transcription)
 
 @app.get("/")
 def home():
     return {
         "success": True,
         "message": "Quran server is running in FULL-CONTEXT WAV POST low-latency mode",
-        "asr_mode": "FULL_CONTEXT_TRANSCRIBE_POST",
+        "asr_mode": "SERVER_CONTINUOUS_CONTEXT_POST",
         "ayahs_loaded": len(quran_df)
     }
 
 @app.post("/reset-session")
 def reset_session():
-    tracker.reset()
-    return {"success": True, "message": "Quran tracker session reset successfully"}
+    with model_lock:
+        tracker.reset()
+        continuous_audio_context.reset()
+        return {
+            "success": True,
+            "session_id": continuous_audio_context.session_id,
+            "message": "Quran tracker and audio buffer reset successfully"
+        }
 
 # 🌟 1. WebSocket Real-time Streaming Endpoint 🌟
 @app.websocket("/ws-stream")
@@ -1899,6 +1995,167 @@ def transcribe_quran_audio_offline(audio_path):
         text = res.text if hasattr(res, "text") else str(res)
 
     return text.strip(), rms, False, preprocessing_mode, duration_seconds
+
+
+
+@app.post("/upload-audio-context")
+async def upload_audio_context(
+    audio: UploadFile = File(...),
+    session_id: str = Form(...),
+    sequence_number: int = Form(...),
+):
+    """Append each NEW audio frame once; transcribe the server-side context.
+
+    This endpoint must receive 16kHz mono PCM WAV clips with ZERO transport
+    overlap and strictly increasing sequence numbers. It leaves /upload-audio
+    unchanged for controlled diagnostic uploads.
+    """
+    start = time.perf_counter()
+    payload = await audio.read()
+    if not payload:
+        return JSONResponse(status_code=400, content={"success": False, "error": "Empty WAV"})
+
+    try:
+        samples, sample_rate = sf.read(io.BytesIO(payload), dtype="float32", always_2d=False)
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"success": False, "error": f"Invalid WAV: {exc}"})
+    if sample_rate != AUDIO_CONTEXT_SAMPLE_RATE or samples.ndim != 1:
+        return JSONResponse(status_code=400, content={
+            "success": False,
+            "error": "Continuous endpoint expects 16kHz mono PCM WAV; no resampling or overlap"
+        })
+    if samples.size == 0:
+        return JSONResponse(status_code=400, content={"success": False, "error": "No audio samples"})
+    # The Unity queue is sequential; holding model_lock serializes matching and
+    # prevents reset-session from racing with a transcription.
+    with model_lock:
+        state = continuous_audio_context
+        if session_id != state.session_id:
+            return JSONResponse(status_code=409, content={
+                "success": False,
+                "error": "Stale audio session_id: reset and start a new broadcast"
+            })
+        # Idempotency: a retry must not append duplicate audio or repeat Quran
+        # transitions. Return the previous successful JSON for the same sequence.
+        if (sequence_number == state.next_sequence - 1
+                and state.last_sequence_response is not None):
+            return state.last_sequence_response
+        if sequence_number != state.next_sequence:
+            return JSONResponse(status_code=409, content={
+                "success": False,
+                "error": f"Expected sequence {state.next_sequence}, received {sequence_number}"
+            })
+        state.next_sequence += 1
+        complete_context = state.append(samples)
+        new_rms = float(np.sqrt(np.mean(np.square(samples))))
+        context_seconds = len(complete_context) / AUDIO_CONTEXT_SAMPLE_RATE
+        inference_seconds = 0.0
+        transcription = ""
+        decision = ""
+        asr_error = None
+
+        # Preserve short silence in the buffer but skip model inference if the
+        # newly received packet contains no useful speech energy.
+        if new_rms < SILENCE_RMS_THRESHOLD:
+            messages = audio_context_hold(
+                "AUDIO_CONTEXT_SILENCE", "New audio is silent; continuity preserved")
+            decision = "AUDIO_CONTEXT_SILENCE"
+        else:
+            temp_path = AUDIO_DIR / f"context_{uuid.uuid4().hex}.wav"
+            try:
+                sf.write(str(temp_path), complete_context, AUDIO_CONTEXT_SAMPLE_RATE,
+                         subtype="PCM_16")
+                asr_start = time.perf_counter()
+                with torch.inference_mode():
+                    hypotheses = recognizer_model.transcribe([str(temp_path)])
+                inference_seconds = time.perf_counter() - asr_start
+                if hypotheses:
+                    hypothesis = hypotheses[0]
+                    if isinstance(hypothesis, list) and hypothesis:
+                        hypothesis = hypothesis[0]
+                    transcription = str(
+                        hypothesis.text if hasattr(hypothesis, "text") else hypothesis
+                    ).strip()
+            except Exception as exception:
+                # Keep the buffered audio even if one inference fails: the next
+                # request can re-evaluate this speech with more context.
+                asr_error = str(exception)
+                print(f"[CONTEXT_ASR_ERROR] seq={sequence_number}: {asr_error}")
+            finally:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+            norm = normalize_arabic(transcription).strip() if transcription else ""
+            if asr_error is not None:
+                messages = audio_context_hold(
+                    "ASR_PROCESSING_ERROR", asr_error, transcription)
+                decision = "ASR_PROCESSING_ERROR"
+            elif not norm:
+                messages = audio_context_hold(
+                    "ASR_EMPTY_HYPOTHESIS",
+                    "Full-context audio produced an empty hypothesis", transcription)
+                decision = "ASR_EMPTY_HYPOTHESIS"
+            elif norm == state.last_normalized_hypothesis:
+                # The same words may remain in several overlapping ASR windows.
+                # Repeating them as new input can mistakenly move the tracker
+                # backward. True deliberate repetition must be separately
+                # detected/confirmed with word timestamps in the next phase.
+                state.identical_hypothesis_count += 1
+                messages = audio_context_hold(
+                    "AUDIO_CONTEXT_UNCHANGED",
+                    "No newly recognized words in overlapping ASR context", transcription)
+                decision = "AUDIO_CONTEXT_UNCHANGED"
+            else:
+                tracker_input = incremental_tracker_text(
+                    state.last_transcription, transcription)
+                state.last_normalized_hypothesis = norm
+                state.last_transcription = transcription
+                state.identical_hypothesis_count = 0
+                if not tracker_input:
+                    messages = audio_context_hold(
+                        "AUDIO_CONTEXT_NO_NEW_WORDS",
+                        "Context redecoded without new recitation words", transcription)
+                    decision = "AUDIO_CONTEXT_NO_NEW_WORDS"
+                else:
+                    messages = ensure_message_diagnostics(
+                        process_chunk_text(tracker_input), tracker_input)
+                    # The legacy catch-up helper can synthesize unobserved
+                    # intermediate verses. In a live incremental display,
+                    # publish ONLY the last directly matched target verse.
+                    if len(messages) > 1 and all(
+                        m.get("decision") == "CATCH_UP_DISPLAY"
+                        for m in messages if isinstance(m, dict)
+                    ):
+                        messages = [messages[-1]]
+                        messages[0]["tracker_reason"] = (
+                            str(messages[0].get("tracker_reason", "")) +
+                            " | Suppressed unobserved catch-up verses in continuous mode"
+                        )
+                    decision = (messages[-1].get("decision", "") if messages else "")
+
+        messages = ensure_message_diagnostics(messages, transcription)
+        result = messages[-1] if messages else None
+        print(f"[CONTEXT_ASR] seq={sequence_number} new={len(samples)/16000:.2f}s "
+              f"context={context_seconds:.2f}s rms={new_rms:.5f} "
+              f"asr={inference_seconds:.2f}s decision={decision} text={transcription!r}")
+        response_payload = {
+            "success": True,
+            "filename": audio.filename,
+            "size_bytes": len(payload),
+            "audio_rms": round(new_rms, 6),
+            "audio_duration_seconds": round(len(samples)/16000.0, 3),
+            "context_duration_seconds": round(context_seconds, 3),
+            "preprocessing_mode": "SERVER_CONTINUOUS_CONTEXT_16K_PCM",
+            "transcription": transcription,
+            "inference_seconds": round(inference_seconds, 2),
+            "total_seconds": round(time.perf_counter() - start, 2),
+            "result": result,
+            "messages": messages
+        }
+        state.last_sequence_response = response_payload
+        return response_payload
 
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
