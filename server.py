@@ -1751,17 +1751,25 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-words-prototype-v1")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-adaptive-rolling-trial-v1")
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
 # verified recitation boundaries. The ASR is still NeMo full-context, not a
 # cache-aware/streaming checkpoint. No matching score is an audio timestamp.
 AUDIO_CONTEXT_SAMPLE_RATE = 16000
-# A computational safeguard, NOT a verse boundary. Unprocessed source audio
-# stays in state.samples and Unity's WAV debug archive, even beyond this size.
-ASR_COMPUTE_MAX_SECONDS = 20.0
+# Experiment switches. Only the acoustic *inference view* changes;
+# the QuranWordProgress tracker, model weights and zero-overlap transport
+# stay identical to the baseline for an interpretable A/B test.
+ENABLE_ADAPTIVE_ROLLING_CONTEXT = True
+ASR_COMPUTE_MAX_SECONDS = 20.0  # Old baseline, kept for A/B rollback.
 AUDIO_CONTEXT_WARN_SECONDS = 15.0
+# Windows chosen for a controlled trial based on the successful 2.75/3.85s
+# diagnostic clips. These are NOT calibrated confidence thresholds.
+ROLLING_NORMAL_SECONDS = 2.75
+ROLLING_RESCUE_1_SECONDS = 3.85
+ROLLING_RESCUE_2_SECONDS = 6.05
+ROLLING_RESCUE_3_SECONDS = 8.25
 AYAH_BOUNDARY_SILENCE_SECONDS = 0.30
 AYAH_BOUNDARY_SILENCE_RMS = 0.002
 
@@ -1780,6 +1788,10 @@ class ContinuousAudioContext:
         self.last_sequence_response = None
         self.context_epoch = 0
         self.truncated_inference = False
+        self.no_new_word_updates = 0
+        self.inference_window_start_sample = 0
+        self.inference_window_length_samples = 0
+        self.inference_window_mode = "NONE"
 
     def append(self, samples):
         # The transport is zero-overlap and idempotency is enforced by the route.
@@ -1787,13 +1799,52 @@ class ContinuousAudioContext:
         return self.samples
 
     def inference_audio(self):
-        # Only the inference *view* may be bounded. Never silently remove
-        # unresolved audio from the source buffer based on a clock alone.
-        max_samples = int(ASR_COMPUTE_MAX_SECONDS * AUDIO_CONTEXT_SAMPLE_RATE)
-        self.truncated_inference = len(self.samples) > max_samples
-        if self.truncated_inference:
-            return self.samples[-max_samples:]
-        return self.samples
+        """Select a fresh ASR view; NEVER truncate the source recording.
+
+        Transport packets are appended only once. The model gets a *view* of
+        the end of the source recording with overlapping acoustic context.
+        The next window automatically becomes longer after ASR EMPTY or when
+        the tracker cannot confirm new Quran words. This intentionally does
+        not equate a text match to an acoustic word boundary.
+        """
+        if ENABLE_ADAPTIVE_ROLLING_CONTEXT:
+            if self.no_new_word_updates >= 4:
+                window_seconds = ROLLING_RESCUE_3_SECONDS
+                mode = "RESCUE_3"
+            elif self.no_new_word_updates >= 2:
+                window_seconds = ROLLING_RESCUE_2_SECONDS
+                mode = "RESCUE_2"
+            elif self.no_new_word_updates >= 1:
+                window_seconds = ROLLING_RESCUE_1_SECONDS
+                mode = "RESCUE_1"
+            else:
+                window_seconds = ROLLING_NORMAL_SECONDS
+                mode = "NORMAL"
+        else:
+            window_seconds = ASR_COMPUTE_MAX_SECONDS
+            mode = "BASELINE_20S"
+
+        max_samples = int(round(window_seconds * AUDIO_CONTEXT_SAMPLE_RATE))
+        self.inference_window_start_sample = max(0, len(self.samples) - max_samples)
+        self.inference_window_length_samples = (len(self.samples) -
+                                                self.inference_window_start_sample)
+        self.truncated_inference = self.inference_window_start_sample > 0
+        self.inference_window_mode = mode
+        return self.samples[self.inference_window_start_sample:]
+
+    def record_recognition_outcome(self, confirmed_new_words, attempted=True):
+        """Update only *after* this packet's ASR/tracker result is known.
+
+        A silent packet does not count as a recognition failure. Failed or
+        empty recognition does not erase any previous audio. We never treat
+        the number of confirmed words as a model confidence probability.
+        """
+        if not attempted:
+            return
+        if confirmed_new_words > 0:
+            self.no_new_word_updates = 0
+        else:
+            self.no_new_word_updates = min(100, self.no_new_word_updates + 1)
 
     def commit_after_verified_pause(self):
         # A textual 100% similarity score does not tell us where the sound ends.
@@ -1810,6 +1861,11 @@ class ContinuousAudioContext:
         self.last_normalized_hypothesis = ""
         self.last_transcription = ""
         self.context_epoch += 1
+        self.no_new_word_updates = 0
+        self.inference_window_start_sample = 0
+        self.inference_window_length_samples = 0
+        self.inference_window_mode = "NONE"
+        self.truncated_inference = False
         return True
 
 
@@ -2074,7 +2130,7 @@ def home():
     return {
         "success": True,
         "message": "Quran server is running in FULL-CONTEXT WAV POST low-latency mode",
-        "asr_mode": "AYAH_AWARE_WORD_CONTEXT_POST",
+        "asr_mode": "AYAH_AWARE_ADAPTIVE_ROLLING_POST" if ENABLE_ADAPTIVE_ROLLING_CONTEXT else "AYAH_AWARE_WORD_CONTEXT_POST",
         "ayahs_loaded": len(quran_df)
     }
 
@@ -2275,6 +2331,11 @@ async def upload_audio_context(
         complete_context = state.append(samples)
         new_rms = float(np.sqrt(np.mean(np.square(samples))))
         context_seconds = len(complete_context) / AUDIO_CONTEXT_SAMPLE_RATE
+        # Always initialize per-request metadata. Silent requests do not call ASR.
+        state.inference_window_start_sample = 0
+        state.inference_window_length_samples = 0
+        state.inference_window_mode = "SILENCE_SKIPPED"
+        state.truncated_inference = False
         inference_seconds = 0.0
         transcription = ""
         decision = ""
@@ -2292,8 +2353,11 @@ async def upload_audio_context(
             try:
                 inference_audio = state.inference_audio()
                 if state.truncated_inference:
-                    print(f"[AYAH_CONTEXT_COMPUTE_GUARD] seq={sequence_number} "
-                          "Full source audio retained; model uses latest 20s only")
+                    print(f"[ROLLING_ASR_WINDOW] seq={sequence_number} "
+                          f"mode={state.inference_window_mode} "
+                          f"start={state.inference_window_start_sample / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
+                          f"duration={len(inference_audio) / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
+                          f"retained_source={context_seconds:.2f}s")
                 sf.write(str(temp_path), inference_audio, AUDIO_CONTEXT_SAMPLE_RATE,
                          subtype="PCM_16")
                 asr_start = time.perf_counter()
@@ -2339,6 +2403,18 @@ async def upload_audio_context(
                         transcription)
                 decision = messages[-1].get("decision", "") if messages else ""
 
+            # The NEXT window becomes wider if this result did not produce
+            # new verified Quran words. Count unique new emitted offsets, not
+            # the full retranscribed hypothesis length or fuzzy match score.
+            new_confirmed_words = sum(
+                max(0, int(m.get("matched_end_word", 0)) -
+                    int(m.get("matched_start_word", 0)))
+                for m in messages
+                if (m.get("safety") == "SAFE_TO_DISPLAY" and
+                    m.get("display_mode") == "INCREMENTAL_WORDS")
+            )
+            state.record_recognition_outcome(new_confirmed_words)
+
         # Reset only at an actual acoustic pause after all words of the
         # current verse have been observed. Do not infer time from score=100.
         boundary_committed = False
@@ -2356,7 +2432,10 @@ async def upload_audio_context(
         messages = ensure_message_diagnostics(messages, transcription)
         result = messages[-1] if messages else None
         print(f"[AYAH_CONTEXT_ASR] seq={sequence_number} new={len(samples)/16000:.2f}s "
-              f"context={context_seconds:.2f}s rms={new_rms:.5f} "
+              f"context={context_seconds:.2f}s "
+              f"window={state.inference_window_length_samples / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
+              f"mode={state.inference_window_mode} "
+              f"next_stall={state.no_new_word_updates} rms={new_rms:.5f} "
               f"asr={inference_seconds:.2f}s decision={decision} text={transcription!r}")
         response_payload = {
             "success": True,
@@ -2365,7 +2444,14 @@ async def upload_audio_context(
             "audio_rms": round(new_rms, 6),
             "audio_duration_seconds": round(len(samples)/16000.0, 3),
             "context_duration_seconds": round(context_seconds, 3),
-            "preprocessing_mode": "AYAH_AWARE_WORD_CONTEXT_16K_PCM",
+            "inference_window_seconds": round(
+                state.inference_window_length_samples / AUDIO_CONTEXT_SAMPLE_RATE, 3),
+            "inference_window_start_seconds": round(
+                state.inference_window_start_sample / AUDIO_CONTEXT_SAMPLE_RATE, 3),
+            "inference_window_mode": state.inference_window_mode,
+            "no_new_word_updates": state.no_new_word_updates,
+            "preprocessing_mode": "AYAH_AWARE_ADAPTIVE_ROLLING_16K_PCM"
+                if ENABLE_ADAPTIVE_ROLLING_CONTEXT else "AYAH_AWARE_WORD_CONTEXT_16K_PCM",
             "buffer_epoch": state.context_epoch,
             "ayah_buffer_committed": boundary_committed,
             "inference_context_truncated": state.truncated_inference,
