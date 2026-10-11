@@ -1751,7 +1751,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-adaptive-rolling-trial-v1")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-adaptive-live-trial-v2")
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
@@ -1935,6 +1935,36 @@ class QuranWordProgress:
         self.confirmed = {}  # (surah, ayah) => indices of observed tokens
         self.last_full_ayah = None
         self.pending_cross_surah = None
+        # Prevent a late ASR correction from being displayed BEHIND a word
+        # that was already sent to Unity. Gaps are logged, never fabricated.
+        self.last_emitted_offset = {}
+        # Same canonical phrase may occur in different verses (Al-Rahman).
+        # Do not recycle one acoustic window as fresh evidence for another.
+        self.phrase_acoustic_anchor = {}
+
+    def _phrase_identity(self, key):
+        return tuple(AYAH_WORDS[key][0])
+
+    def _is_fresh_acoustic_evidence(self, key):
+        """Conservative duplicate-verse guard, NOT word-level alignment.
+
+        A verse with exactly the same words as an earlier committed verse
+        cannot reuse acoustic samples overlapping that earlier confirmation.
+        Distinct phrases are unaffected. When no timestamp is known, HOLD.
+        """
+        phrase = self._phrase_identity(key)
+        previous = self.phrase_acoustic_anchor.get(phrase)
+        if previous is None or previous[0] == key:
+            return True
+        _, prior_epoch, prior_window_end = previous
+        if prior_epoch != continuous_audio_context.context_epoch:
+            return True
+        if continuous_audio_context.inference_window_start_sample <= prior_window_end:
+            print(f"[REPEATED_PHRASE_HOLD] candidate={key} reused={previous[0]} "
+                  f"window_start={continuous_audio_context.inference_window_start_sample} "
+                  f"prior_end={prior_window_end}")
+            return False
+        return True
 
     def _candidate_keys(self, words):
         keys = set()
@@ -1998,10 +2028,23 @@ class QuranWordProgress:
         previous = self.confirmed.setdefault(key, set())
         output = []
         # Newly observed Quran words only; merge adjacent indices into spans.
-        new_positions = sorted(ev["matched"] - previous)
+        floor = self.last_emitted_offset.get(key, -1)
+        new_positions = sorted(j for j in ev["matched"] - previous if j > floor)
         if not new_positions:
+            if ev["matched"] - previous:
+                print(f"[LATE_WORD_HELD] verse={key} below_display_cursor={floor}")
             return []
+        # Exact observed positions, no generated catch-up text. Missing words
+        # remain gaps, and a later recognition cannot appear out of order.
+        missing_before = [j for j in range(floor + 1, max(new_positions))
+                          if j not in previous and j not in new_positions]
+        if missing_before:
+            print(f"[WORD_GAP_OBSERVED] verse={key} missing_offsets={missing_before}")
         previous.update(new_positions)
+        self.last_emitted_offset[key] = max(new_positions)
+        self.phrase_acoustic_anchor[self._phrase_identity(key)] = (
+            key, continuous_audio_context.context_epoch,
+            len(continuous_audio_context.samples))
         group_start = new_positions[0]
         group_end = group_start + 1
         for j in new_positions[1:]:
@@ -2046,6 +2089,8 @@ class QuranWordProgress:
             ev = ayah_evidence(words, key)
             if not self._allow_local(key, ev):
                 continue
+            if not self._is_fresh_acoustic_evidence(key):
+                continue
             # Do not jump multiple verses unless all intervening verses have
             # independently observed words (NO generated catch-up display).
             if next_ayah > self.ayah + 1:
@@ -2054,10 +2099,12 @@ class QuranWordProgress:
                     continue
             if next_ayah == self.ayah + 1 and ev["longest"] == 1 and not ev["unique"]:
                 continue
-            messages.extend(self._emit(key, ev, original,
-                                       "WORD_FORWARD" if next_ayah != self.ayah
-                                       else "WORD_PROGRESS"))
-            self.ayah = next_ayah
+            new_messages = self._emit(key, ev, original,
+                                      "WORD_FORWARD" if next_ayah != self.ayah
+                                      else "WORD_PROGRESS")
+            if new_messages:
+                messages.extend(new_messages)
+                self.ayah = next_ayah
 
         # Cross-surah: only a distinguishing, long contiguous exact phrase
         # near the end of the new transcript can initiate a new locked surah.
@@ -2069,7 +2116,8 @@ class QuranWordProgress:
                     continue
                 ev = ayah_evidence(words, key)
                 if (ev and ev["longest"] >= 3 and ev["unique"] and
-                      ev["last_source"] >= len(words) - 1):
+                      ev["last_source"] >= len(words) - 1 and
+                      self._is_fresh_acoustic_evidence(key)):
                     options.append((ev["longest"], ev["count"], key, ev))
             options.sort(key=lambda x: (x[0], x[1]), reverse=True)
             if options and (len(options) == 1 or options[0][:2] > options[1][:2]):
@@ -2458,6 +2506,8 @@ async def upload_audio_context(
             "word_cursor_surah": word_progress.surah,
             "word_cursor_ayah": word_progress.ayah,
             "confirmed_word_count": len(word_progress.confirmed.get((word_progress.surah, word_progress.ayah), ())),
+            "emitted_word_cursor": word_progress.last_emitted_offset.get(
+                (word_progress.surah, word_progress.ayah), -1),
             "transcription": transcription,
             "inference_seconds": round(inference_seconds, 2),
             "total_seconds": round(time.perf_counter() - start, 2),
