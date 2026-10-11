@@ -1751,7 +1751,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-adaptive-live-trial-v2")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-adaptive-live-trial-v2-basmala-only")
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
@@ -1941,6 +1941,11 @@ class QuranWordProgress:
         # Same canonical phrase may occur in different verses (Al-Rahman).
         # Do not recycle one acoustic window as fresh evidence for another.
         self.phrase_acoustic_anchor = {}
+        # Independent of the locked surah: standalone basmala is displayable,
+        # but must not become evidence that Al-Fatiha has started.
+        # A rolling ASR view often hears the SAME utterance in several packets.
+        self.last_basmala_epoch = None
+        self.last_basmala_window_end_sample = -1
 
     def _phrase_identity(self, key):
         return tuple(AYAH_WORDS[key][0])
@@ -2063,18 +2068,76 @@ class QuranWordProgress:
         tracker.last_display_text = " ".join(AYAH_WORDS[key][1])
         return output
 
+    def _emit_standalone_basmala(self, full_transcription):
+        """Display a freshly heard complete basmala; never change Quran lock.
+
+        Word-level alignment is not available. To avoid treating the same
+        overlapping acoustic window as a second recitation, only re-emit after
+        the NEW inference window no longer overlaps the previous display's
+        audio. Genuine rapid repeats may therefore be conservatively held.
+        """
+        state = continuous_audio_context
+        if (self.last_basmala_epoch == state.context_epoch and
+                state.inference_window_start_sample <
+                self.last_basmala_window_end_sample):
+            print(f"[BASMALA_OVERLAP_HOLD] window_start="
+                  f"{state.inference_window_start_sample} "
+                  f"prior_end={self.last_basmala_window_end_sample}")
+            return []
+
+        self.last_basmala_epoch = state.context_epoch
+        self.last_basmala_window_end_sample = len(state.samples)
+        canonical = get_basmala_display()
+        print("[BASMALA_DISPLAY_CONTEXT] independent phrase; Quran lock unchanged")
+        return [{
+            "mode": "QURAN", "surah": None, "ayah": None,
+            "text": canonical, "display_text": canonical,
+            "canonical_text": canonical,
+            "matched_start_word": 0, "matched_end_word": 4,
+            "display_mode": "FULL_PHRASE", "decision": "BASMALA_DISPLAY",
+            "safety": "SAFE_TO_DISPLAY", "score": 100.0,
+            "overlap_count": 4, "transcription": full_transcription,
+            "safety_reason": "Exact complete basmala phrase in ASR (text match, not ASR confidence)",
+            "tracker_reason": "Standalone phrase; preserved Quran surah and word cursor"
+        }]
+
     def process(self, hypothesis):
         original = str(hypothesis or "").strip()
         words = normalize_arabic(original).split()
         if not words:
             return []
+
+        # Recognize the full basmala BEFORE the Quran verse tracker. The
+        # phrase may occur alone or together with the next Quran verse.
+        # Retain the order of any real Quran words before/after the phrase.
+        for phrase in ("بسم الله الرحمن الرحيم", "بسم الله الرحمان الرحيم"):
+            phrase_tokens = normalize_arabic(phrase).split()
+            n = len(phrase_tokens)
+            for i in range(len(words) - n + 1):
+                if words[i:i+n] == phrase_tokens:
+                    before = self.process(" ".join(words[:i])) if i else []
+                    basmala = self._emit_standalone_basmala(original)
+                    after = self.process(" ".join(words[i+n:])) if i+n < len(words) else []
+                    return before + basmala + after
+
+        # A partial tail of a recently displayed basmala is not enough to
+        # start Al-Fatiha. The guard ends once the previous acoustic view is
+        # no longer part of the current inference window.
+        state = continuous_audio_context
+        if (self.surah is None and
+                self.last_basmala_epoch == state.context_epoch and
+                state.inference_window_start_sample <
+                self.last_basmala_window_end_sample):
+            remainder, is_tail, _ = strip_post_basmala_overlap(original)
+            if is_tail:
+                if not remainder:
+                    print("[BASMALA_TAIL_HOLD] overlapping partial tail, no Quran lock")
+                    return []
+                # Continue recognizing real Quran words after the old tail.
+                return self.process(remainder)
+
         messages = []
         if self.surah is None:
-            # Standalone basmala is not sufficient to lock Al-Fatiha; the
-            # following actual Quran verse must establish the surah.
-            if normalize_arabic(original) == normalize_arabic(
-                    "بسم الله الرحمن الرحيم"):
-                return []
             first = self._find_first(words)
             if first is None:
                 return []
@@ -2459,7 +2522,8 @@ async def upload_audio_context(
                     int(m.get("matched_start_word", 0)))
                 for m in messages
                 if (m.get("safety") == "SAFE_TO_DISPLAY" and
-                    m.get("display_mode") == "INCREMENTAL_WORDS")
+                    (m.get("display_mode") == "INCREMENTAL_WORDS" or
+                     m.get("decision") == "BASMALA_DISPLAY"))
             )
             state.record_recognition_outcome(new_confirmed_words)
 
