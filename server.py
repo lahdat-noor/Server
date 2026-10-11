@@ -1872,6 +1872,10 @@ class ContinuousAudioContext:
 continuous_audio_context = ContinuousAudioContext()
 
 
+# Optional, explicit canonical-word normalization for a verified local "اذا"
+# followed by two exact verse words. Set False for strict acoustic-only output.
+ENABLE_CONTEXTUAL_WAIDHA_RECOVERY = True
+
 # These mappings are built once, using canonical text from the Quran DB.
 # Indices are zero-based, and normalized spellings are used ONLY for matching.
 AYAH_WORDS = {}
@@ -1901,21 +1905,39 @@ def ayah_matching_blocks(transcription_words, target_words):
             for block in matcher.get_matching_blocks() if block.size]
 
 
-def ayah_evidence(transcription_words, key):
+def ayah_evidence(transcription_words, key, allow_contextual_waw=False):
+    """Exact Quran word evidence; narrow contextual ASR clitic recovery.
+
+    Once a surah is locked, NeMo sometimes emits 'اذا النجوم انكدرت'
+    while the canonical ayah starts 'واذا النجوم انكدرت'.  If TWO exact
+    immediately-following words anchor the ayah, allow index 0 of 'واذا'
+    as an explicitly labeled canonical spelling recovery.  This is NOT
+    proof that the conjunction was acoustically recognized.  Never apply
+    this correction when choosing the first surah or crossing surahs.
+    """
     if key not in AYAH_WORDS:
         return None
     verse_words, _ = AYAH_WORDS[key]
     blocks = ayah_matching_blocks(transcription_words, verse_words)
-    if not blocks:
+    recovered = set()
+    if (allow_contextual_waw and len(verse_words) >= 3 and
+            verse_words[0] == "واذا"):
+        for i in range(len(transcription_words) - 2):
+            if (transcription_words[i] == "اذا" and
+                    transcription_words[i + 1:i + 3] == verse_words[1:3]):
+                recovered.add(0)
+                break
+    if not blocks and not recovered:
         return None
-    longest = max(size for _, _, size in blocks)
+    longest = max((size for _, _, size in blocks), default=0)
     matched = {j for _, off, size in blocks for j in range(off, off + size)}
+    matched.update(recovered)
     unique = any(len(QURAN_TOKEN_POSITION_INDEX.get(verse_words[j], ())) == 1
-                 for j in matched)
-    last_source_index = max(i + size for i, _, size in blocks)
+                 for j in matched if j not in recovered)
+    last_source_index = max((i + size for i, _, size in blocks), default=0)
     return dict(blocks=blocks, longest=longest, matched=matched,
                 unique=unique, last_source=last_source_index,
-                count=len(matched))
+                count=len(matched), recovered=recovered)
 
 
 class QuranWordProgress:
@@ -1935,9 +1957,12 @@ class QuranWordProgress:
         self.confirmed = {}  # (surah, ayah) => indices of observed tokens
         self.last_full_ayah = None
         self.pending_cross_surah = None
-        # Prevent a late ASR correction from being displayed BEHIND a word
-        # that was already sent to Unity. Gaps are logged, never fabricated.
+        # Only contiguous positions can reach Unity. Future evidence stays
+        # pending until the earlier missing word is genuinely recognized (or
+        # an explicitly labeled contextual 'واذا' recovery is supported).
         self.last_emitted_offset = {}
+        self.pending_observed = {}  # (surah, ayah) -> exact indices observed later
+        self.contextual_waw_recovered = {}  # explanation, not acoustic certainty
         # Same canonical phrase may occur in different verses (Al-Rahman).
         # Do not recycle one acoustic window as fresh evidence for another.
         self.phrase_acoustic_anchor = {}
@@ -2015,6 +2040,7 @@ class QuranWordProgress:
     def _message_for(self, key, start, stop, full_transcription, decision):
         words, display = AYAH_WORDS[key]
         phrase = " ".join(display[start:stop])
+        contextual_waw = 0 in self.contextual_waw_recovered.get(key, set()) and start == 0
         return {
             "mode": "QURAN", "surah": key[0], "ayah": key[1],
             "surah_name": AYAH_LOOKUP.get(key),
@@ -2023,49 +2049,61 @@ class QuranWordProgress:
             "matched_start_word": start, "matched_end_word": stop,
             "display_mode": "INCREMENTAL_WORDS",
             "decision": decision, "safety": "SAFE_TO_DISPLAY",
+            # Score is text matching evidence, NOT calibrated ASR confidence.
             "score": 100.0, "overlap_count": stop - start,
             "transcription": full_transcription,
-            "safety_reason": "Ordered exact canonical words observed in ASR; not fuzzy ayah completion",
-            "tracker_reason": "Committed only newly observed word offsets"
+            "safety_reason": (
+                "Contextual canonical conjunction recovery ('اذا' -> 'واذا') "
+                "anchored by two following exact words; initial waw not acoustically confirmed"
+                if contextual_waw else
+                "Contiguous exact canonical words observed in ASR; no skipped positions"
+            ),
+            "tracker_reason": (
+                "In-order output; narrowly recovered initial conjunction"
+                if contextual_waw else "Committed only contiguous observed word offsets"
+            )
         }
 
     def _emit(self, key, ev, original_transcript, decision):
         previous = self.confirmed.setdefault(key, set())
-        output = []
-        # Newly observed Quran words only; merge adjacent indices into spans.
+        pending = self.pending_observed.setdefault(key, set())
         floor = self.last_emitted_offset.get(key, -1)
-        new_positions = sorted(j for j in ev["matched"] - previous if j > floor)
+        # Keep evidence even when a word at an earlier position is missing.
+        # Do not emit word 1 before word 0 and then permanently lose word 0.
+        pending.update(j for j in ev["matched"] if j > floor)
+        self.contextual_waw_recovered.setdefault(key, set()).update(
+            ev.get("recovered", ()))
+
+        new_positions = []
+        cursor = floor + 1
+        while cursor in pending:
+            new_positions.append(cursor)
+            cursor += 1
         if not new_positions:
-            if ev["matched"] - previous:
-                print(f"[LATE_WORD_HELD] verse={key} below_display_cursor={floor}")
+            if pending:
+                print(f"[WORD_GAP_HELD] verse={key} "
+                      f"awaiting_offset={floor+1} pending_offsets={sorted(pending)}")
             return []
-        # Exact observed positions, no generated catch-up text. Missing words
-        # remain gaps, and a later recognition cannot appear out of order.
-        missing_before = [j for j in range(floor + 1, max(new_positions))
-                          if j not in previous and j not in new_positions]
-        if missing_before:
-            print(f"[WORD_GAP_OBSERVED] verse={key} missing_offsets={missing_before}")
+
+        output = []
+        # Every emitted index is observed, except the specifically marked
+        # contextual 'واذا' repair; none is inserted merely for catch-up.
         previous.update(new_positions)
-        self.last_emitted_offset[key] = max(new_positions)
+        pending.difference_update(new_positions)
+        self.last_emitted_offset[key] = new_positions[-1]
         self.phrase_acoustic_anchor[self._phrase_identity(key)] = (
             key, continuous_audio_context.context_epoch,
             len(continuous_audio_context.samples))
-        group_start = new_positions[0]
-        group_end = group_start + 1
-        for j in new_positions[1:]:
-            if j != group_end:
-                output.append(self._message_for(
-                    key, group_start, group_end, original_transcript, decision))
-                group_start = j
-            group_end = j + 1
         output.append(self._message_for(
-            key, group_start, group_end, original_transcript, decision))
+            key, new_positions[0], new_positions[-1] + 1,
+            original_transcript, decision))
         if len(previous) == len(AYAH_WORDS[key][0]):
             self.last_full_ayah = key
         tracker.last_surah = key[0]
         tracker.last_ayah = key[1]
-        tracker.last_word_end_index = max(previous) + 1
+        tracker.last_word_end_index = new_positions[-1] + 1
         tracker.last_display_text = " ".join(AYAH_WORDS[key][1])
+        print(f"[WORD_CONTIGUOUS_EMIT] verse={key} offsets={new_positions}")
         return output
 
     def _emit_standalone_basmala(self, full_transcription):
@@ -2149,7 +2187,10 @@ class QuranWordProgress:
         # This handles an ASR result containing several ayahs together.
         for next_ayah in range(self.ayah, self.ayah + 4):
             key = (self.surah, next_ayah)
-            ev = ayah_evidence(words, key)
+            ev = ayah_evidence(
+                words, key,
+                allow_contextual_waw=(ENABLE_CONTEXTUAL_WAIDHA_RECOVERY and
+                                      next_ayah <= self.ayah + 1))
             if not self._allow_local(key, ev):
                 continue
             if not self._is_fresh_acoustic_evidence(key):
@@ -2157,8 +2198,10 @@ class QuranWordProgress:
             # Do not jump multiple verses unless all intervening verses have
             # independently observed words (NO generated catch-up display).
             if next_ayah > self.ayah + 1:
-                if any((self.surah, missing) not in self.confirmed
+                if any(not self.confirmed.get((self.surah, missing))
                        for missing in range(self.ayah + 1, next_ayah)):
+                    # A held (not yet emitted) verse counts as unresolved,
+                    # not as evidence that its words were displayed.
                     continue
             if next_ayah == self.ayah + 1 and ev["longest"] == 1 and not ev["unique"]:
                 continue
@@ -2166,6 +2209,13 @@ class QuranWordProgress:
                                       "WORD_FORWARD" if next_ayah != self.ayah
                                       else "WORD_PROGRESS")
             if new_messages:
+                if next_ayah > self.ayah:
+                    previous_key = (self.surah, self.ayah)
+                    leftover = self.pending_observed.get(previous_key, set())
+                    if leftover:
+                        print(f"[WORD_GAP_UNRESOLVED_ON_ADVANCE] "
+                              f"previous={previous_key} held={sorted(leftover)} "
+                              f"(never backfill unseen words)")
                 messages.extend(new_messages)
                 self.ayah = next_ayah
 
