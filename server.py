@@ -1751,7 +1751,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4.1")
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
@@ -1780,6 +1780,10 @@ BASMALA_RECOVERY_MIN_NEW_AUDIO_SECONDS = 0.9
 BASMALA_RECOVERY_MAX_ATTEMPTS_PER_EPOCH = 3
 BASMALA_RECOVERY_MIN_SEGMENT_SECONDS = 1.0
 BASMALA_RECOVERY_MAX_SEGMENT_SECONDS = 4.5
+# EMPTY-only fallback requires a substantial isolated phrase, not arbitrary noise.
+BASMALA_EMPTY_MIN_ISLAND_SECONDS = 1.60
+BASMALA_EMPTY_MIN_SOURCE_SECONDS = 2.75
+BASMALA_EMPTY_MIN_FRESH_ISLAND_SECONDS = 0.35
 
 
 def has_partial_basmala_cue(transcription):
@@ -1873,6 +1877,7 @@ class ContinuousAudioContext:
         self.inference_window_mode = "NONE"
         self.last_basmala_recovery_at_sample = -1
         self.basmala_recovery_attempts = 0
+        self.last_basmala_recovery_island_end_sample = -1
 
     def append(self, samples):
         # The transport is zero-overlap and idempotency is enforced by the route.
@@ -1949,6 +1954,7 @@ class ContinuousAudioContext:
         self.truncated_inference = False
         self.last_basmala_recovery_at_sample = -1
         self.basmala_recovery_attempts = 0
+        self.last_basmala_recovery_island_end_sample = -1
         return True
 
 
@@ -1965,7 +1971,17 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
     """
     if not ENABLE_BASMALA_ACOUSTIC_RECOVERY:
         return None
-    if word_progress.surah is not None or not has_partial_basmala_cue(first_transcription):
+    # The v4 text-only trigger never ran when the PRIMARY decoder returned
+    # EMPTY for a clearly spoken basmala. A conservative acoustic fallback is
+    # permitted only before any surah lock, and only when there is a recent
+    # substantial speech island (never on RMS alone).
+    if word_progress.surah is not None:
+        return None
+    text_cue = has_partial_basmala_cue(first_transcription)
+    empty_cue = (not normalize_arabic(first_transcription).strip() and
+                 len(state.samples) >= int(BASMALA_EMPTY_MIN_SOURCE_SECONDS *
+                                           AUDIO_CONTEXT_SAMPLE_RATE))
+    if not text_cue and not empty_cue:
         return None
     if state.basmala_recovery_attempts >= BASMALA_RECOVERY_MAX_ATTEMPTS_PER_EPOCH:
         return None
@@ -1983,7 +1999,23 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
         print(f"[BASMALA_RECOVERY_SKIPPED] seq={sequence_number} no_separate_speech_island")
         return None
     segment, start_sample, end_sample = candidate
+    if empty_cue and not text_cue:
+        # Do not retry on a tiny newly detected sound or re-run virtually the
+        # same speech island at each 1.10 s transport packet.
+        if len(segment) < int(BASMALA_EMPTY_MIN_ISLAND_SECONDS *
+                              AUDIO_CONTEXT_SAMPLE_RATE):
+            print(f"[BASMALA_RECOVERY_SKIPPED] seq={sequence_number} "
+                  "empty_too_short_acoustic_island")
+            return None
+        prev_end = state.last_basmala_recovery_island_end_sample
+        if (prev_end >= 0 and end_sample - prev_end <
+                int(BASMALA_EMPTY_MIN_FRESH_ISLAND_SECONDS *
+                    AUDIO_CONTEXT_SAMPLE_RATE)):
+            print(f"[BASMALA_RECOVERY_SKIPPED] seq={sequence_number} "
+                  "empty_old_acoustic_island")
+            return None
     state.basmala_recovery_attempts += 1
+    state.last_basmala_recovery_island_end_sample = end_sample
     state.last_basmala_recovery_at_sample = len(state.samples)
     start_seconds = start_sample / AUDIO_CONTEXT_SAMPLE_RATE
     duration_seconds = len(segment) / AUDIO_CONTEXT_SAMPLE_RATE
@@ -2011,7 +2043,9 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
         except Exception:
             pass
     full_phrase = contains_basmala(recovered_text)
+    trigger = "PARTIAL_TEXT" if text_cue else "EMPTY_ISOLATED_SPEECH"
     print(f"[BASMALA_ACOUSTIC_RECOVERY] seq={sequence_number} "
+          f"trigger={trigger} "
           f"start={start_seconds:.2f}s duration={duration_seconds:.2f}s "
           f"asr={elapsed:.2f}s full_basmala={full_phrase} "
           f"text={recovered_text!r}")
@@ -2647,6 +2681,7 @@ async def upload_audio_context(
         primary_inference_seconds = 0.0
         recovery_inference_seconds = 0.0
         recovery_used = False
+        recovery_trigger = None
         recovery_window_start_seconds = None
         recovery_window_seconds = None
         primary_transcription = ""
@@ -2701,6 +2736,8 @@ async def upload_audio_context(
                 rescue = attempt_basmala_acoustic_recovery(
                     state, primary_transcription, sequence_number)
                 if rescue is not None:
+                    recovery_trigger = ("PARTIAL_TEXT" if has_partial_basmala_cue(primary_transcription)
+                                        else "EMPTY_ISOLATED_SPEECH")
                     recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
                     inference_seconds += recovery_inference_seconds
                     recovery_window_start_seconds = round(recovery_start, 3)
@@ -2795,6 +2832,7 @@ async def upload_audio_context(
             "transcription": transcription,
             "primary_transcription": primary_transcription,
             "basmala_recovery_used": recovery_used,
+            "basmala_recovery_trigger": recovery_trigger,
             "basmala_recovery_attempted": recovery_window_start_seconds is not None,
             "basmala_recovery_window_start_seconds": recovery_window_start_seconds,
             "basmala_recovery_window_seconds": recovery_window_seconds,
