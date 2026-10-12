@@ -2188,6 +2188,46 @@ class QuranWordProgress:
                        or ev["longest"] >= 4
                        or (ev["unique"] and ev["longest"] >= 2))
 
+    def _find_single_word_opening_fast_path(self, words):
+        """Safely lock a unique ONE-word ayah 1 before all of ayah 2 is spoken.
+
+        Initial one-word recognition alone is too fragile (ASR hallucinations).
+        Require one globally unique *canonical* opening token immediately
+        followed in the SAME ordered ASR transcript by the first exact token of
+        its following ayah. Never infer/display that next word here, never use
+        fuzzy similarity, and never relax post-lock/cross-surah guards.
+        """
+        if len(words) < 2:
+            return None
+        matches = []
+        for first_key in self._candidate_keys(words):
+            surah, ayah = first_key
+            if ayah != 1:
+                continue
+            next_key = (surah, 2)
+            if next_key not in AYAH_WORDS:
+                continue
+            first_words, _ = AYAH_WORDS[first_key]
+            next_words, _ = AYAH_WORDS[next_key]
+            if len(first_words) != 1 or not next_words:
+                continue
+            first_token = first_words[0]
+            if QURAN_TOKEN_POSITION_INDEX.get(first_token, set()) != {first_key}:
+                continue
+            if not any(words[i] == first_token and words[i + 1] == next_words[0]
+                       for i in range(len(words) - 1)):
+                continue
+            matches.append(first_key)
+
+        # Do not choose by database ordering when several positions qualify.
+        if len(matches) != 1:
+            return None
+        selected = matches[0]
+        print(f"[WORD_INITIAL_SINGLE_WORD_FAST_LOCK] verse={selected} "
+              f"confirmed_by={(selected[0], 2)} "
+              "evidence=unique_opening_plus_exact_next_ayah_first_token")
+        return selected
+
     def _find_first(self, words):
         candidates = []
         for key in self._candidate_keys(words):
@@ -2199,8 +2239,9 @@ class QuranWordProgress:
                     (2 if ev["unique"] else 0))
             candidates.append((rank, key, ev))
         candidates.sort(key=lambda item: item[0], reverse=True)
-        if not candidates or (len(candidates) > 1 and
-                              candidates[0][0] == candidates[1][0]):
+        if not candidates:
+            return self._find_single_word_opening_fast_path(words)
+        if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
             return None
         return candidates[0][1]
 
@@ -2388,10 +2429,13 @@ class QuranWordProgress:
                 return self.process(remainder)
 
         messages = []
+        first_lock_is_short_opening = False
         if self.surah is None:
             first = self._find_first(words)
             if first is None:
                 return []
+            first_lock_is_short_opening = (first[1] == 1 and
+                                           len(AYAH_WORDS[first][0]) == 1)
             self.surah, self.ayah = first
             tracker.last_surah, tracker.last_ayah = first
             print(f"[WORD_LOCK] surah={first[0]} ayah={first[1]}")
@@ -2423,9 +2467,12 @@ class QuranWordProgress:
                     continue
             if next_ayah == self.ayah + 1 and ev["longest"] == 1 and not ev["unique"]:
                 continue
-            new_messages = self._emit(key, ev, original,
-                                      "WORD_FORWARD" if next_ayah != self.ayah
-                                      else "WORD_PROGRESS")
+            new_messages = self._emit(
+                key, ev, original,
+                "WORD_INITIAL_SINGLE_WORD_FAST_LOCK"
+                if first_lock_is_short_opening and next_ayah == self.ayah
+                else ("WORD_FORWARD" if next_ayah != self.ayah
+                      else "WORD_PROGRESS"))
             if new_messages:
                 if next_ayah > self.ayah:
                     previous_key = (self.surah, self.ayah)
