@@ -1751,7 +1751,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="ayah-aware-adaptive-live-trial-v2-basmala-only")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4")
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
@@ -1773,6 +1773,85 @@ ROLLING_RESCUE_3_SECONDS = 8.25
 AYAH_BOUNDARY_SILENCE_SECONDS = 0.30
 AYAH_BOUNDARY_SILENCE_RMS = 0.002
 
+# Basmala-only diagnostic recovery. Leave Unity, model, Quran verse tracker,
+# rolling window sizes and prayer/takbir detection UNCHANGED.
+ENABLE_BASMALA_ACOUSTIC_RECOVERY = True
+BASMALA_RECOVERY_MIN_NEW_AUDIO_SECONDS = 0.9
+BASMALA_RECOVERY_MAX_ATTEMPTS_PER_EPOCH = 3
+BASMALA_RECOVERY_MIN_SEGMENT_SECONDS = 1.0
+BASMALA_RECOVERY_MAX_SEGMENT_SECONDS = 4.5
+
+
+def has_partial_basmala_cue(transcription):
+    """Trigger only on strong partial TEXT evidence, not arbitrary audio/EMPTY.
+
+    The final display decision still requires a FULL basmala from the second
+    acoustic decoding pass; this cue never fills in missing words itself.
+    """
+    words = normalize_arabic(transcription).split()
+    if not words or len(words) > 5 or contains_basmala(transcription):
+        return False
+    if "بسم" in words and ("الله" in words or "الرحمن" in words):
+        return True
+    return {"الله", "الرحمن", "الرحيم"}.issubset(set(words))
+
+
+def select_recent_speech_island(source, sample_rate=AUDIO_CONTEXT_SAMPLE_RATE):
+    """Extract last acoustic phrase after a real pause, never alter source.
+
+    Simple energy segmentation, NOT word alignment and NOT a trained VAD.
+    Return (segment, start_sample, end_sample) or None if ambiguous.
+    Tested against the Oct-11 failed basmala recording (takbir + pause +
+    basmala). A valid ROI must be substantially shorter than the source.
+    """
+    x = np.asarray(source, dtype=np.float32)
+    frame_size = max(1, int(round(sample_rate * 0.02)))
+    if x.size < int(BASMALA_RECOVERY_MIN_SEGMENT_SECONDS * sample_rate):
+        return None
+    rms = np.array([
+        float(np.sqrt(np.mean(x[i:i + frame_size] ** 2)))
+        for i in range(0, x.size, frame_size)
+    ])
+    # Dynamic but bounded threshold: reject room noise, preserve softer words.
+    threshold = max(0.007, min(0.015, float(np.percentile(rms, 95)) * 0.13))
+    voiced = np.flatnonzero(rms >= threshold)
+    if voiced.size == 0:
+        return None
+    # Merge speech frames separated by <=200 ms to tolerate intra-word gaps.
+    join_gap_frames = max(1, int(round(0.20 * sample_rate / frame_size)))
+    runs = []
+    run_start = previous = int(voiced[0])
+    for index in voiced[1:]:
+        index = int(index)
+        if index - previous > join_gap_frames:
+            runs.append((run_start, previous + 1))
+            run_start = index
+        previous = index
+    runs.append((run_start, previous + 1))
+    runs = [pair for pair in runs
+            if (pair[1] - pair[0]) * frame_size >= 0.18 * sample_rate]
+    if not runs:
+        return None
+    first_frame, last_frame = runs[-1]
+    # Avoid repeatedly analyzing OLD speech after a long trailing silence.
+    if x.size - min(x.size, last_frame * frame_size) > 1.0 * sample_rate:
+        return None
+    # A phrase must follow a measurable pause or begin near buffer start.
+    if len(runs) > 1:
+        prior_end = runs[-2][1]
+        if (first_frame - prior_end) * frame_size < 0.25 * sample_rate:
+            return None
+    start = max(0, first_frame * frame_size - int(0.42 * sample_rate))
+    end = min(x.size, last_frame * frame_size + int(0.08 * sample_rate))
+    duration = (end - start) / sample_rate
+    if not (BASMALA_RECOVERY_MIN_SEGMENT_SECONDS <= duration <=
+            BASMALA_RECOVERY_MAX_SEGMENT_SECONDS):
+        return None
+    if x.size - (end - start) < int(0.45 * sample_rate):
+        # Not meaningfully different from the primary ASR input.
+        return None
+    return x[start:end], start, end
+
 
 class ContinuousAudioContext:
     def __init__(self):
@@ -1792,6 +1871,8 @@ class ContinuousAudioContext:
         self.inference_window_start_sample = 0
         self.inference_window_length_samples = 0
         self.inference_window_mode = "NONE"
+        self.last_basmala_recovery_at_sample = -1
+        self.basmala_recovery_attempts = 0
 
     def append(self, samples):
         # The transport is zero-overlap and idempotency is enforced by the route.
@@ -1866,10 +1947,75 @@ class ContinuousAudioContext:
         self.inference_window_length_samples = 0
         self.inference_window_mode = "NONE"
         self.truncated_inference = False
+        self.last_basmala_recovery_at_sample = -1
+        self.basmala_recovery_attempts = 0
         return True
 
 
 continuous_audio_context = ContinuousAudioContext()
+
+
+def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_number):
+    """One conditional full-context ASR retry on a speech-isolated WAV.
+
+    Use the same FastConformer checkpoint/decoding as the main request.  No
+    prompt, no text auto-complete, no Quran DB guess, and no reset/session
+    mutation. Returns (recovered_text, elapsed_seconds, start_seconds,
+    duration_seconds). Never emits Quran words itself.
+    """
+    if not ENABLE_BASMALA_ACOUSTIC_RECOVERY:
+        return None
+    if word_progress.surah is not None or not has_partial_basmala_cue(first_transcription):
+        return None
+    if state.basmala_recovery_attempts >= BASMALA_RECOVERY_MAX_ATTEMPTS_PER_EPOCH:
+        return None
+    if (state.last_basmala_recovery_at_sample >= 0 and
+            len(state.samples) - state.last_basmala_recovery_at_sample <
+            int(BASMALA_RECOVERY_MIN_NEW_AUDIO_SECONDS * AUDIO_CONTEXT_SAMPLE_RATE)):
+        return None
+    # Do not reuse sound that has already yielded a displayed basmala.
+    if (word_progress.last_basmala_epoch == state.context_epoch and
+            state.inference_window_start_sample <
+            word_progress.last_basmala_window_end_sample):
+        return None
+    candidate = select_recent_speech_island(state.samples)
+    if candidate is None:
+        print(f"[BASMALA_RECOVERY_SKIPPED] seq={sequence_number} no_separate_speech_island")
+        return None
+    segment, start_sample, end_sample = candidate
+    state.basmala_recovery_attempts += 1
+    state.last_basmala_recovery_at_sample = len(state.samples)
+    start_seconds = start_sample / AUDIO_CONTEXT_SAMPLE_RATE
+    duration_seconds = len(segment) / AUDIO_CONTEXT_SAMPLE_RATE
+    recovery_path = AUDIO_DIR / f"basmala_rescue_{uuid.uuid4().hex}.wav"
+    recovered_text = ""
+    started = time.perf_counter()
+    try:
+        sf.write(str(recovery_path), segment, AUDIO_CONTEXT_SAMPLE_RATE,
+                 subtype="PCM_16")
+        with torch.inference_mode():
+            hypotheses = recognizer_model.transcribe([str(recovery_path)])
+        if hypotheses:
+            hypothesis = hypotheses[0]
+            if isinstance(hypothesis, list) and hypothesis:
+                hypothesis = hypothesis[0]
+            recovered_text = str(
+                hypothesis.text if hasattr(hypothesis, "text") else hypothesis
+            ).strip()
+    except Exception as exc:
+        print(f"[BASMALA_RECOVERY_ERROR] seq={sequence_number} error={exc}")
+    finally:
+        elapsed = time.perf_counter() - started
+        try:
+            recovery_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    full_phrase = contains_basmala(recovered_text)
+    print(f"[BASMALA_ACOUSTIC_RECOVERY] seq={sequence_number} "
+          f"start={start_seconds:.2f}s duration={duration_seconds:.2f}s "
+          f"asr={elapsed:.2f}s full_basmala={full_phrase} "
+          f"text={recovered_text!r}")
+    return recovered_text, elapsed, start_seconds, duration_seconds
 
 
 # Optional, explicit canonical-word normalization for a verified local "اذا"
@@ -2498,6 +2644,12 @@ async def upload_audio_context(
         state.inference_window_mode = "SILENCE_SKIPPED"
         state.truncated_inference = False
         inference_seconds = 0.0
+        primary_inference_seconds = 0.0
+        recovery_inference_seconds = 0.0
+        recovery_used = False
+        recovery_window_start_seconds = None
+        recovery_window_seconds = None
+        primary_transcription = ""
         transcription = ""
         decision = ""
         asr_error = None
@@ -2540,6 +2692,24 @@ async def upload_audio_context(
                     temp_path.unlink(missing_ok=True)
                 except Exception:
                     pass
+            # Do not change the normal ASR window or Quran word tracker.
+            # Only a strong *partial* basmala cue before the initial Quran lock
+            # activates an optional retry on the last isolated speech island.
+            primary_transcription = transcription
+            primary_inference_seconds = inference_seconds
+            if asr_error is None:
+                rescue = attempt_basmala_acoustic_recovery(
+                    state, primary_transcription, sequence_number)
+                if rescue is not None:
+                    recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
+                    inference_seconds += recovery_inference_seconds
+                    recovery_window_start_seconds = round(recovery_start, 3)
+                    recovery_window_seconds = round(recovery_duration, 3)
+                    if contains_basmala(recovered):
+                        # The secondary ASR itself must contain ALL four words.
+                        # Actual display still passes the existing v3 tracker.
+                        transcription = recovered
+                        recovery_used = True
             norm = normalize_arabic(transcription) if transcription else ""
             if asr_error is not None:
                 messages = audio_context_hold(
@@ -2623,6 +2793,13 @@ async def upload_audio_context(
             "emitted_word_cursor": word_progress.last_emitted_offset.get(
                 (word_progress.surah, word_progress.ayah), -1),
             "transcription": transcription,
+            "primary_transcription": primary_transcription,
+            "basmala_recovery_used": recovery_used,
+            "basmala_recovery_attempted": recovery_window_start_seconds is not None,
+            "basmala_recovery_window_start_seconds": recovery_window_start_seconds,
+            "basmala_recovery_window_seconds": recovery_window_seconds,
+            "basmala_recovery_inference_seconds": round(recovery_inference_seconds, 3),
+            "primary_inference_seconds": round(primary_inference_seconds, 3),
             "inference_seconds": round(inference_seconds, 2),
             "total_seconds": round(time.perf_counter() - start, 2),
             "result": result,
