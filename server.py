@@ -2204,6 +2204,39 @@ class QuranWordProgress:
             return None
         return candidates[0][1]
 
+    def _recover_first_short_ayah_before_lock(self, first, words, original):
+        """Recover an acoustically observed one-word opening after safe verse-2 lock.
+
+        Never permit one word to select a surah.  We only display the previous
+        verse when the secure first lock is already verse 2 and the SAME ASR
+        transcript contains that unique verse-1 token directly followed by
+        the first two exact verse-2 tokens, in canonical order.  Thus no
+        missing Quran words are synthesized and no fuzzy score is used.
+        """
+        surah, ayah = first
+        if ayah != 2:
+            return []
+        prev_key, next_key = (surah, 1), (surah, 2)
+        if prev_key not in AYAH_WORDS or next_key not in AYAH_WORDS:
+            return []
+        prev_words = AYAH_WORDS[prev_key][0]
+        next_words = AYAH_WORDS[next_key][0]
+        if len(prev_words) != 1 or len(next_words) < 2:
+            return []
+        previous_token = prev_words[0]
+        # Globally unique Quran token only: no guess from a common word.
+        if QURAN_TOKEN_POSITION_INDEX.get(previous_token, set()) != {prev_key}:
+            return []
+        exact_boundary = [previous_token, next_words[0], next_words[1]]
+        if not any(words[i:i+3] == exact_boundary for i in range(len(words) - 2)):
+            return []
+        ev = ayah_evidence(words, prev_key)
+        if ev is None or ev["matched"] != {0}:
+            return []
+        print(f"[WORD_INITIAL_SHORT_AYAH_RECOVERED] verse={prev_key} "
+              f"confirmed_by={next_key} exact_boundary=True")
+        return self._emit(prev_key, ev, original, "WORD_INITIAL_SHORT_AYAH_RECOVERED")
+
     def _allow_local(self, key, ev):
         if ev is None:
             return False
@@ -2362,6 +2395,11 @@ class QuranWordProgress:
             self.surah, self.ayah = first
             tracker.last_surah, tracker.last_ayah = first
             print(f"[WORD_LOCK] surah={first[0]} ayah={first[1]}")
+            # Initial lock may land on verse 2 when verse 1 has a single word.
+            # Recover it only if the SAME decoded audio explicitly contains
+            # verse 1 immediately before verse 2 (no speculative catch-up).
+            messages.extend(self._recover_first_short_ayah_before_lock(
+                first, words, original))
 
         # Consume all observed words in the current and following verses.
         # This handles an ASR result containing several ayahs together.
