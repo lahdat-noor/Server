@@ -1,4 +1,3 @@
-# POST LOW-LATENCY v2 - FULL-CONTEXT TRANSCRIBE | BACKWARD GUARD + LOCKED NEXT-AYAH FUZZY v1
 from pathlib import Path
 import re
 import sqlite3
@@ -2301,6 +2300,50 @@ class QuranWordProgress:
             return True
         return bool(previous and min(fresh) <= max(previous) + 1)
 
+    def _next_ayah_unreused_words(self, words, key):
+        """Exclude securely completed PRIOR-verse ASR tail from next-verse evidence.
+
+        Rolling ASR may produce 'هو الله أحد الصمد' after 112:1 is already
+        displayed. The first 'الله' belongs to 112:1, NOT fresh evidence
+        that 112:2's first 'الله' was spoken. Strip only a contiguous,
+        >=2-token canonical tail ENDING the committed previous ayah, and only
+        if the next token begins ayah+1 at word 0 or word 1.
+
+        The remaining word(s) still pass normal local matching and the
+        one-word context-recovery safety checks; no extra audio/ASR call,
+        artificial wait, timestamp guess, or changed network schema.
+        """
+        if (self.surah is None or key != (self.surah, self.ayah + 1)):
+            return words
+        old_key = (self.surah, self.ayah)
+        if old_key not in AYAH_WORDS or key not in AYAH_WORDS:
+            return words
+        old_words, _ = AYAH_WORDS[old_key]
+        new_words, _ = AYAH_WORDS[key]
+        if (len(old_words) < 2 or not new_words or
+                self.last_emitted_offset.get(old_key, -1) != len(old_words) - 1):
+            return words
+        candidate_end = None
+        candidate_length = 0
+        for end in range(2, len(words)):
+            # The FIRST word after the old-verse tail is the proposed new
+            # word: no skipping over unrelated ASR tokens.
+            if words[end] not in new_words[:2]:
+                continue
+            for n in range(min(4, len(old_words), end), 1, -1):
+                if words[end - n:end] == old_words[-n:]:
+                    if candidate_end is None or end > candidate_end or (end == candidate_end and n > candidate_length):
+                        candidate_end, candidate_length = end, n
+                    break
+        if candidate_end is None:
+            return words
+        # Keep the original ASR text in all messages; trim ONLY the words
+        # used as evidence for the next ayah and its one-word recovery.
+        print(f"[WORD_PRIOR_VERSE_ASR_TAIL_IGNORED] prior={old_key} "
+              f"next={key} prefix_tokens={candidate_end} "
+              f"prior_tail_tokens={candidate_length}")
+        return words[candidate_end:]
+
     def _single_missing_word_candidate(self, key, pending, floor, transcript):
         """Recover exactly one missing canonical word using ordered ASR evidence.
 
@@ -2502,7 +2545,7 @@ class QuranWordProgress:
             )
         }
 
-    def _emit(self, key, ev, original_transcript, decision):
+    def _emit(self, key, ev, original_transcript, decision, evidence_transcript=None):
         previous = self.confirmed.setdefault(key, set())
         pending = self.pending_observed.setdefault(key, set())
         floor = self.last_emitted_offset.get(key, -1)
@@ -2512,7 +2555,8 @@ class QuranWordProgress:
         self.contextual_waw_recovered.setdefault(key, set()).update(
             ev.get("recovered", ()))
         candidate = self._single_missing_word_candidate(
-            key, pending, floor, original_transcript)
+            key, pending, floor,
+            original_transcript if evidence_transcript is None else evidence_transcript)
         if candidate is not None:
             self.last_context_gap_candidates.append(candidate)
             print("[QURAN_CONTEXT_GAP_CANDIDATE] " + json.dumps(
@@ -2647,8 +2691,9 @@ class QuranWordProgress:
         # This handles an ASR result containing several ayahs together.
         for next_ayah in range(self.ayah, self.ayah + 4):
             key = (self.surah, next_ayah)
+            evidence_words = self._next_ayah_unreused_words(words, key)
             ev = ayah_evidence(
-                words, key,
+                evidence_words, key,
                 allow_contextual_waw=(ENABLE_CONTEXTUAL_WAIDHA_RECOVERY and
                                       next_ayah <= self.ayah + 1))
             if not self._allow_local(key, ev):
@@ -2686,7 +2731,8 @@ class QuranWordProgress:
                 "WORD_INITIAL_SINGLE_WORD_FAST_LOCK"
                 if first_lock_is_short_opening and next_ayah == self.ayah
                 else ("WORD_FORWARD" if next_ayah != self.ayah
-                      else "WORD_PROGRESS"))
+                      else "WORD_PROGRESS"),
+                evidence_transcript=" ".join(evidence_words))
             if new_messages:
                 if next_ayah > self.ayah:
                     previous_key = (self.surah, self.ayah)
