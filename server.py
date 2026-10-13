@@ -1751,7 +1751,7 @@ def ensure_message_diagnostics(messages, transcription):
 # FastAPI Server Initialization & Endpoints
 # =========================================================
 
-app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4.1")
+app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4.1-context-recovery-v2")
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
@@ -2302,13 +2302,18 @@ class QuranWordProgress:
         return bool(previous and min(fresh) <= max(previous) + 1)
 
     def _single_missing_word_candidate(self, key, pending, floor, transcript):
-        """Find one canonical word gap using ordered exact ASR anchors.
+        """Recover exactly one missing canonical word using ordered ASR evidence.
 
-        A right-hand word does NOT prove that the imam spoke the missing word;
-        this trial deliberately displays canonical Quran text, not a transcript.
-        Accept ONLY the immediate next offset (floor+2), never a longer gap.
-        The right anchor must be globally distinctive OR followed by an extra
-        exact expected word in this SAME ASR hypothesis.
+        SAME_VIEW: the last observed left word immediately precedes the right
+        word in the current hypothesis (existing T03-B behavior).
+        PRIOR_COMMITTED_AUDIO: the left word was securely emitted in a PRIOR
+        audio update; the new hypothesis begins at the exact next-right word.
+        This permits T03-C's standalone 'الصمد' after confirmed 'أحد'.
+
+        A right anchor must be globally unique OR have an exact consecutive
+        second-right anchor. No first surah lock, multiword gap, ambiguous
+        replay, inferred-left chain, or extra ASR/model inference is allowed.
+        This is canonical Quran display, not proof of the imam's utterance.
         """
         if not ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS:
             return None
@@ -2319,17 +2324,19 @@ class QuranWordProgress:
             return None
         if expected in pending or next_offset not in pending:
             return None
-        # The first outstanding observed word must be precisely next_offset.
-        if min(j for j in pending if j > floor) != next_offset:
+        future = [j for j in pending if j > floor]
+        if not future or min(future) != next_offset:
             return None
         if floor >= 0:
-            # Missing within this verse: an *acoustically observed* left anchor
-            # must already be emitted. Never chain inference on inference.
+            # A missing word INSIDE the currently tracked ayah: its preceding
+            # word must have been actually matched, not previously inferred.
             if floor in self.contextual_gap_recovered.get(key, set()):
                 return None
-            left_token, left_verse = canonical[floor], key
+            left_verse = key
+            left_token = canonical[floor]
         else:
-            # Missing at start of next verse: previous verse FULLY displayed.
+            # Missing FIRST word of the immediate following ayah. Its previous
+            # ayah must have reached the last word via acoustic evidence.
             if key[0] != self.surah or key[1] != self.ayah + 1:
                 return None
             left_verse = (key[0], key[1] - 1)
@@ -2341,21 +2348,53 @@ class QuranWordProgress:
                     len(previous_words) - 1 in self.contextual_gap_recovered.get(left_verse, set())):
                 return None
             left_token = previous_words[-1]
+
         right_token = canonical[next_offset]
         hypothesis_words = normalize_arabic(transcript).split()
-        # Consecutive source words identify deletion in ASR, NOT proof of speech.
         pair_at = next((i for i in range(len(hypothesis_words) - 1)
                         if hypothesis_words[i] == left_token and
                         hypothesis_words[i + 1] == right_token), None)
-        if pair_at is None:
-            return None
+        # Exact right words in the ASR hypothesis; this is NOT word timing.
+        # Single global-unique words are useful anchors; common words need
+        # TWO consecutive right anchors in their canonical source order.
         globally_unique = QURAN_TOKEN_POSITION_INDEX.get(right_token, set()) == {key}
-        second_right = (next_offset + 1 < len(canonical) and
-                        next_offset + 1 in pending and
-                        pair_at + 2 < len(hypothesis_words) and
-                        hypothesis_words[pair_at + 2] == canonical[next_offset + 1])
+        second_at = next_offset + 1
+        second_right = (second_at < len(canonical) and second_at in pending and
+                        any(hypothesis_words[i:i+2] == [right_token, canonical[second_at]]
+                            for i in range(len(hypothesis_words) - 1)))
         if not (globally_unique or second_right):
             return None
+
+        if pair_at is not None:
+            evidence_mode = "SAME_ASR_HYPOTHESIS"
+        else:
+            # There is no left anchor in the current ASR view. Only advance
+            # when the right anchor LEADS this hypothesis; preceding unrelated
+            # or out-of-order words must never trigger speculative completion.
+            if not hypothesis_words or hypothesis_words[0] != right_token:
+                return None
+            if left_token in hypothesis_words:
+                return None
+            # No 'right-only' recovery during the SAME audio packet that first
+            # committed the left anchor. At least one fresh transport packet
+            # must have arrived; no forced waiting or extra model call is added.
+            prior_anchor = self.phrase_acoustic_anchor.get(self._phrase_identity(left_verse))
+            state = continuous_audio_context
+            if prior_anchor is None or prior_anchor[0] != left_verse:
+                return None
+            # The normal ayah-boundary silence handler may safely reset the
+            # audio buffer and increment context_epoch between verses. Keep
+            # its verified Quran cursor, so a unique first word after that
+            # pause is still fresh context (no extra ASR window needed).
+            same_epoch_fresh = (state.context_epoch == prior_anchor[1] and
+                                len(state.samples) > prior_anchor[2])
+            post_pause_fresh = (state.context_epoch == prior_anchor[1] + 1 and
+                                len(state.samples) > 0)
+            if not (same_epoch_fresh or post_pause_fresh):
+                return None
+            evidence_mode = ("PRIOR_VERIFIED_PAUSE" if post_pause_fresh
+                             else "PRIOR_COMMITTED_AUDIO")
+
         return {
             "surah": key[0], "ayah": key[1],
             "missing_word_index": expected,
@@ -2364,6 +2403,7 @@ class QuranWordProgress:
             "right_anchor": right_token,
             "right_anchor_unique": globally_unique,
             "second_right_anchor": bool(second_right),
+            "evidence_mode": evidence_mode,
             "observed_in_asr": False,
             "can_prove_spoken": False,
             "gap_kind": "WITHIN_AYAH" if floor >= 0 else "NEXT_AYAH_FIRST_WORD",
