@@ -2796,7 +2796,10 @@ class QuranWordProgress:
         return messages
 
 
-word_progress = QuranWordProgress()
+INITIAL_LOCK_EVIDENCE_RECOVERY = True  # Enable only for an approved controlled test.
+from initial_lock_recovery import install as _install_initial_lock_recovery
+word_progress = (_install_initial_lock_recovery(globals())()
+                 if INITIAL_LOCK_EVIDENCE_RECOVERY else QuranWordProgress())
 
 
 def audio_context_hold(decision, reason, transcription=""):
@@ -3106,6 +3109,13 @@ async def upload_audio_context(
                 # Process the FULL re-decoded transcript against the Quran.
                 # The old incremental string diff was not word/ayah aware and
                 # could mistake repeated ASR context for backward recitation.
+                if INITIAL_LOCK_EVIDENCE_RECOVERY:
+                    word_progress.set_recognition_source(
+                        "BASMALA_ACOUSTIC_RECOVERY" if recovery_used else "PRIMARY_ASR",
+                        int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
+                        else state.inference_window_start_sample,
+                        int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
+                        else state.inference_window_length_samples)
                 messages = word_progress.process(transcription)
                 state.last_transcription = transcription
                 state.last_normalized_hypothesis = norm
@@ -3123,7 +3133,8 @@ async def upload_audio_context(
                 max(0, int(m.get("matched_end_word", 0)) -
                     int(m.get("matched_start_word", 0)) -
                     len(m.get("context_inferred_word_indices", ())))
-                for m in messages
+                for m in (word_progress.recognition_progress_messages(messages)
+                          if INITIAL_LOCK_EVIDENCE_RECOVERY else messages)
                 if (m.get("safety") == "SAFE_TO_DISPLAY" and
                     (m.get("display_mode") == "INCREMENTAL_WORDS" or
                      m.get("decision") == "BASMALA_DISPLAY"))
@@ -3194,6 +3205,10 @@ async def upload_audio_context(
             "result": result,
             "messages": messages
         }
+        if INITIAL_LOCK_EVIDENCE_RECOVERY:
+            response_payload["historical_recovered_word_count"] = sum(
+                m["matched_end_word"] - m["matched_start_word"] for m in messages
+                if m.get("decision") == "INITIAL_RECORDED_EVIDENCE_RECOVERY")
         state.last_sequence_response = response_payload
         return response_payload
 
