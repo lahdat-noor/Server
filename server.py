@@ -2496,8 +2496,11 @@ class QuranWordProgress:
 
 INITIAL_LOCK_EVIDENCE_RECOVERY = True  # Enable only for an approved controlled test.
 from initial_lock_recovery import install as _install_initial_lock_recovery
-word_progress = (_install_initial_lock_recovery(globals())()
-                 if INITIAL_LOCK_EVIDENCE_RECOVERY else QuranWordProgress())
+from integrated_tracking import install as _install_integrated_tracking
+from text_first_tracking import install as _install_text_first_tracking
+word_progress = (_install_text_first_tracking(globals(), _install_integrated_tracking(globals(),
+    _install_initial_lock_recovery(globals())))()
+    if INITIAL_LOCK_EVIDENCE_RECOVERY else QuranWordProgress())
 
 
 def audio_context_hold(decision, reason, transcription=""):

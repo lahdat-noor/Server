@@ -1,0 +1,330 @@
+"""Isolated publication wrapper. E owns location, cursor and ASR accounting.
+
+No model/audio changes. Early text has no invented verse coordinates. Recovery and
+contiguous advancement remain exclusively authorized by working E.
+"""
+from collections import defaultdict
+from copy import deepcopy
+import unicodedata
+
+
+def install(env, WorkingE):
+    db=env['AYAH_WORDS'];norm=env['normalize_arabic']
+    positions=defaultdict(list)
+    for key,(tokens,_) in db.items():
+        for j,token in enumerate(tokens):positions[token].append((*key,j))
+
+    def occurrences(words):
+        return [(s,a,j) for s,a,j in positions.get(words[0],[]) if
+                db[(s,a)][0][j:j+len(words)]==words] if words else []
+
+    def lexical(token):
+        # Drop separate pause-symbol components, retaining canonical letters
+        # and their original diacritics. Never normalize arbitrary ASR to text.
+        return ' '.join(p for p in token.split() if any(unicodedata.category(c).startswith('L') for c in p))
+
+    class TextFirstQuranTracker(WorkingE):
+        def reset(self):
+            super().reset()
+            self._publication_active=False
+            self._publication_session=None
+            self._publication_progress=[]
+            self._publication_sequence=None
+            self._pre_paths={}
+            self._pre_records=[]
+            self._pre_resolved=False
+            self._publication_counter=0
+            self._published=set()
+            self._frontiers={}
+            self._audio_anchors={}
+            self._open_publication_gaps=defaultdict(set)
+            self._last_publication_order={}
+            self._conflict_until=None
+            self._publication_scope_hold=False
+            self.publication_events=[]
+            self._historical_pending={}
+            self._history_waiting_messages=[]
+            self._historical_context_gaps={}
+
+        def _pub_log(self,event,**data):
+            self.publication_events.append(dict(event=event,**deepcopy(data)))
+
+        def recognition_progress_messages(self,messages):
+            # Return E's ORIGINAL accounting view even after display dedup or
+            # extra publication. Preview/forward display never changes windows.
+            state=env['continuous_audio_context']
+            return self._publication_progress if self._publication_sequence==(state.session_id,state.next_sequence-1) else []
+
+        def _identity(self,key):return (self.occurrence_id,*key)
+
+        def _commit(self,key,start,stop,source=None):
+            identity=self._identity(key)
+            self._published.update((*identity,j) for j in range(start,stop))
+            self._frontiers[identity]=max(stop-1,self._frontiers.get(identity,-1))
+            self._last_publication_order[self.occurrence_id]=(*key,stop-1)
+            if source:
+                self._audio_anchors[identity]=(source['sequence_number'],source['audio_context_epoch'],source['inference_window_end_sample'])
+
+        def _early(self,hypothesis):
+            words=norm(hypothesis).split()
+            if self._pre_resolved:
+                self._pub_log('EARLY_HOLD',reason='OLD_PREVIEW_SCOPE_ENDED');return []
+            if self._pre_records:
+                last=self._pre_records[-1]['source']
+                if (last['audio_context_epoch']!=self._source['audio_context_epoch'] or
+                        last['sequence_number']>=self._source['sequence_number'] or
+                        last['inference_window_end_sample']>=self._source['inference_window_end_sample']):
+                    self._pub_log('EARLY_HOLD',reason='NO_FRESH_SAME_EPOCH_SOURCE');return []
+            if env['contains_basmala'](hypothesis):
+                self._pub_log('EARLY_HOLD',reason='BASMALA_REMAINS_E_OWNED');return []
+            options=occurrences(words)
+            if not options:
+                self._pub_log('EARLY_HOLD',reason='NO_WHOLE_QUERY_ORDERED_QURAN_SPAN');return []
+            if not self._pre_paths:
+                if len(words)<4 or len(options)>8:
+                    self._pub_log('EARLY_HOLD',reason='INITIAL_TEXT_GATE',words=len(words),candidates=len(options));return []
+                paths={p:dict(frontier=p[2],published=[]) for p in options}
+            else:
+                paths={};repeats=False
+                for root,path in self._pre_paths.items():
+                    compatible=[p for p in options if p[:2]==root[:2] and p[2]<=path['frontier'] and
+                                p[2]+len(words)>=path['frontier']]
+                    if len(compatible)!=1:continue
+                    match=compatible[0];end=match[2]+len(words)
+                    if end<=path['frontier']:repeats=True;continue
+                    paths[root]=deepcopy(path)
+                    paths[root]['query_start']=match[2]
+                if repeats or not paths:
+                    self._pub_log('EARLY_HOLD',reason='REPEAT_CONFLICT_OR_NO_ADJACENT_EXTENSION');return []
+            # Every surviving path must agree on the lexical display text.
+            extensions={}
+            for root,path in paths.items():
+                start=path['frontier'];query_start=path.get('query_start',root[2]);end=query_start+len(words)
+                extensions[root]=[lexical(w) for w in db[root[:2]][1][start:end]]
+            values=list(extensions.values())
+            if not values or not values[0] or any(v!=values[0] for v in values[1:]):
+                self._pub_log('EARLY_HOLD',reason='CANDIDATES_DISAGREE_ON_DISPLAY');return []
+            count=len(values[0]);text=' '.join(values[0]);mapping=[]
+            for root,path in paths.items():
+                begin=path['frontier'];end=begin+count
+                path['published']+=list(range(begin,end));path['frontier']=end
+                path.pop('query_start',None)
+                mapping.append(dict(surah=root[0],ayah=root[1],root_start=root[2],start_word=begin,end_word=end))
+            self._pre_paths=paths;self._publication_counter+=1
+            publication_id=f"{self._scope}:{self._publication_counter}"
+            record=dict(publication_id=publication_id,source=deepcopy(self._source),candidate_positions=mapping,text=text)
+            self._pre_records.append(record)
+            self._pub_log('EARLY_TEXT_PUBLISHED',**record)
+            return [dict(mode='QURAN',surah=None,ayah=None,surah_name=None,text=text,display_text=text,canonical_text=text,
+                matched_start_word=0,matched_end_word=count,display_mode='FULL_PHRASE',
+                decision='E_TEXT_CONFIRMED_LOCATION_PENDING',safety='SAFE_TO_DISPLAY',score=100.0,overlap_count=count,
+                transcription=hypothesis,safety_reason='Ordered ASR phrase with canonical display consensus; location unconfirmed, not calibrated acoustic confidence',
+                tracker_reason='Text published without committing a Quran location',location_status='PENDING',
+                word_span_scope='STANDALONE_PHRASE_NOT_VERSE_OFFSETS',publication_id=publication_id,
+                candidate_word_positions=mapping,original_recognition_source=deepcopy(self._source),
+                context_inferred_word_indices=[],has_unverified_context_words=False,caption_basis='ORDERED_ASR_CANONICAL_TEXT_CONSENSUS',
+                counts_as_current_update_progress=False,current_recognized_word_count=0,
+                acoustic_word_timestamps=None,independent_acoustic_verification=False)]
+
+        def _reconcile(self,messages):
+            if self._pre_resolved or not self._pre_records:return
+            keys={(m.get('surah'),m.get('ayah')) for m in messages if m.get('safety')=='SAFE_TO_DISPLAY' and m.get('surah')}
+            winners=[(root,path) for root,path in self._pre_paths.items() if root[:2] in keys]
+            if len(winners)!=1:
+                self._pub_log('PRELOCK_MAPPING_CONFLICT',confirmed_location=[self.surah,self.ayah],
+                    candidate_roots=[list(k) for k in self._pre_paths],reason='NO_UNIQUE_CANONICAL_MAPPING; NEVER_RELABEL_PREVIOUS_TEXT')
+                last=self._pre_records[-1]['source']
+                self._conflict_until=(last['audio_context_epoch'],last['inference_window_end_sample'])
+                self._pre_resolved=True
+                return
+            root,path=winners[0]
+            for record in self._pre_records:
+                supported=[m for m in record['candidate_positions'] if (m['surah'],m['ayah'],m['root_start'])==root]
+                if len(supported)!=1:raise AssertionError('missing preview reconciliation proof')
+                span=supported[0]
+                self._commit(root[:2],span['start_word'],span['end_word'],record['source'])
+                self._pub_log('PRELOCK_TEXT_MAPPED_WITHOUT_RETRANSMISSION',publication_id=record['publication_id'],
+                    location=list(root[:2]),start=span['start_word'],stop=span['end_word'],
+                    original_source=record['source'],location_confirmation=self._source)
+            self._pre_resolved=True
+
+        def _trim(self,message,start,stop):
+            m=deepcopy(message);key=(m['surah'],m['ayah'])
+            m.update(matched_start_word=start,matched_end_word=stop,
+                text=' '.join(db[key][1][start:stop]),display_text=' '.join(db[key][1][start:stop]),overlap_count=stop-start)
+            for field in ['context_inferred_word_indices','historically_recovered_word_indices','orthographic_variant_word_indices']:
+                m[field]=[j for j in m.get(field,[]) if start<=j<stop]
+            m['evidence_records']=[s for s in m.get('evidence_records',[]) if any(start<=p['canonical_word_index']<stop for p in s['matched_canonical_positions'])]
+            current={p['canonical_word_index'] for s in m['evidence_records']
+                if s['sequence_number']==self._source['sequence_number'] and s['audio_context_epoch']==self._source['audio_context_epoch']
+                for p in s['matched_canonical_positions'] if start<=p['canonical_word_index']<stop}
+            m['current_recognized_word_count']=0 if m.get('decision')=='INITIAL_RECORDED_EVIDENCE_RECOVERY' else len(current)
+            m['counts_as_current_update_progress']=False # display copy; accounting is kept separately
+            m['has_unverified_context_words']=bool(m['context_inferred_word_indices'])
+            if message.get('context_inferred_word_indices') and not m['context_inferred_word_indices']:
+                m['safety_reason']='Only ASR-supported words in this published span; older context-inferred offsets were suppressed'
+                m['tracker_reason']='No late insertion after newer publication; underlying E recovery decision retained separately'
+                m['source_tracking_decision']=message['decision']
+            m['caption_basis']=('QURAN_REFERENCE_WITH_CONTEXT_RECOVERY' if m['context_inferred_word_indices'] else
+                'ASR_ORTHOGRAPHIC_VARIANT_WITH_EXACT_NEIGHBORS' if m['orthographic_variant_word_indices'] else 'EXACT_ASR_CANONICAL_WORDS')
+            m['publication_kind']='LOCATED_INCREMENTAL_SPAN'
+            # E alone authorizes recovery. Canonical inference is display
+            # policy, never an additional acoustic observation or progress vote.
+            inferred=set(m['context_inferred_word_indices'])
+            conjunction=set(self.contextual_waw_recovered.get(key,set()))
+            m['word_evidence_labels']=[dict(canonical_word_index=j,
+                label='CONTEXT_INFERRED' if j in inferred else
+                    'CONTEXTUAL_CONJUNCTION_RECOVERY' if j in conjunction else
+                    'ASR_ORTHOGRAPHIC_VARIANT' if j in m['orthographic_variant_word_indices'] else 'ASR_OBSERVED',
+                directly_asr_observed=j not in inferred|conjunction,
+                independent_acoustic_verification=False) for j in range(start,stop)]
+            m['context_recovery_records']=[dict(canonical_word_index=j,label='CONTEXT_INFERRED',
+                canonical_word=db[key][1][j],observed_in_asr=False,can_prove_spoken=False,
+                authority='E_BOUNDED_CONTEXT_RECOVERY_WITH_ADAPTIVE_SINGLE_WORD_VALIDATION',
+                rules=deepcopy([r for r in self.last_context_gap_candidates+m.get('adaptive_context_recovery_rules',[])+([m['pending_ayah_recovery']] if m.get('pending_ayah_recovery') else [])
+                    if (r['surah'],r['ayah'],r['missing_word_index'])==(*key,j)]),
+                context_confirmation=deepcopy(self._source)) for j in sorted(inferred)]
+            m['publication_diagnostics']=deepcopy(self.publication_events)
+            return m
+
+        def _reconcile_historical_spans(self,messages):
+            # Reuse E-authorized locations and ORIGINAL source records. This
+            # does not manufacture acoustic observations or mutate E's cursor.
+            groups={key:deepcopy(ms) for key,ms in self._historical_pending.items()}
+            regular=[]
+            for m in messages:
+                key=(m.get('surah'),m.get('ayah'))
+                if m.get('decision')=='INITIAL_RECORDED_EVIDENCE_RECOVERY':groups.setdefault(key,[]).append(m)
+                else:regular.append(m)
+            if not groups:return messages
+            proofs={pos:item['latest'] for pos,item in self.ledger.positions.items()}
+            options={pos:[item['first'],item['latest']] for pos,item in self.ledger.positions.items()}
+            for ms in groups.values():
+                for m in ms:
+                    for src in m.get('evidence_records',[]):
+                        for pos in src['matched_canonical_positions']:
+                            proofs[(pos['surah'],pos['ayah'],pos['canonical_word_index'])]=src
+                            options.setdefault((pos['surah'],pos['ayah'],pos['canonical_word_index']),[]).append(src)
+            output=[]
+            for key,ms in sorted(groups.items()):
+                observed={j for m in ms for j in range(m['matched_start_word'],m['matched_end_word'])}
+                # A later full EXACT hypothesis may resolve a held historical
+                # gap. Never concatenate overlapping partial queries to do so.
+                query=norm(self._source['hypothesis']).split()
+                if key in self._historical_pending and query==db[key][0]:
+                    ledger=type(self.ledger)();obs=ledger.observe(query,self._source)
+                    ledger.record(key,db[key][0],obs)
+                    for pos,item in ledger.positions.items():
+                        proofs[pos]=item['first'];options.setdefault(pos,[]).append(item['first'])
+                    observed=set(range(len(query)))
+                if not observed:continue
+                missing=set(range(len(db[key][0])))-observed
+                rule=None
+                if len(missing)==1:
+                    rule=self.adaptive_recovery.historical_rule(self,key,observed,options)
+                if missing and not rule:
+                    self._historical_pending[key]=deepcopy(ms)
+                    self._pub_log('HISTORICAL_CONTEXT_HOLD',location=list(key),missing=sorted(missing),reason='NO_UNAMBIGUOUS_SINGLE_WORD_RULE')
+                    continue
+                self._historical_pending.pop(key,None)
+                stop=max(observed)+1
+                m=deepcopy(ms[0]);inf=[rule['missing_word_index']] if rule else []
+                self._historical_context_gaps[key]=set(inf)
+                records=[]
+                recorded=set()
+                for j in sorted(observed):
+                    for src in options.get((*key,j),[]):
+                        identity=(j,src['session_id'],src['sequence_number'],src['audio_context_epoch'],
+                            src['inference_window_start_sample'],src['inference_window_end_sample'],src['hypothesis_sha256'])
+                        if identity in recorded:continue
+                        recorded.add(identity)
+                        # Keep a separate proof per word; preserve the original
+                        # hypothesis and token coordinates without relabeling it.
+                        src=deepcopy(src)
+                        src['matched_canonical_positions']=[p for p in src['matched_canonical_positions']
+                            if (p['surah'],p['ayah'],p['canonical_word_index'])==(*key,j)]
+                        records.append(src)
+                m.update(matched_start_word=0,matched_end_word=stop,text=' '.join(db[key][1][:stop]),display_text=' '.join(db[key][1][:stop]),
+                    overlap_count=stop,evidence_records=records,context_inferred_word_indices=inf,
+                    historically_recovered_word_indices=sorted(observed),counts_as_current_update_progress=False,
+                    current_recognized_word_count=0,has_unverified_context_words=bool(inf),
+                    adaptive_context_recovery_rules=[rule] if rule else [],location_confirmation=deepcopy(self._source))
+                if rule:
+                    m.update(safety_reason='One historical canonical word recovered from unambiguous ordered context; not acoustically verified',
+                        caption_basis='QURAN_REFERENCE_WITH_CONTEXT_RECOVERY',observed_in_asr=False,can_prove_spoken=False)
+                    self._pub_log('HISTORICAL_CONTEXT_RECOVERED',rule=rule)
+                output.append(m)
+            quran=[m for m in regular if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
+            other=[m for m in regular if m not in quran]
+            ordered=sorted(self._history_waiting_messages+output+quran,key=lambda m:(m['surah'],m['ayah'],m['matched_start_word']))
+            self._history_waiting_messages=[]
+            if self._historical_pending:
+                boundary=min(self._historical_pending)
+                ready=[]
+                for m in ordered:
+                    if (m['surah'],m['ayah'])>=boundary:self._history_waiting_messages.append(deepcopy(m))
+                    else:ready.append(m)
+                ordered=ready
+                self._pub_log('HISTORICAL_ORDER_HOLD',location=list(boundary),held_messages=len(self._history_waiting_messages))
+            return other+ordered
+
+        def _filter_and_commit(self,messages):
+            output=[]
+            for m in messages:
+                if m.get('safety')!='SAFE_TO_DISPLAY' or not m.get('surah'):
+                    output.append(m);continue
+                key=(m['surah'],m['ayah']);identity=self._identity(key)
+                previous=self._last_publication_order.get(self.occurrence_id)
+                offsets=[j for j in range(m['matched_start_word'],m['matched_end_word']) if
+                    (*identity,j) not in self._published and (previous is None or (*key,j)>previous)]
+                suppressed=sorted(set(range(m['matched_start_word'],m['matched_end_word']))-set(offsets))
+                if suppressed:self._pub_log('OLD_OR_ALREADY_PUBLISHED_SUPPRESSED',location=list(key),positions=suppressed)
+                while offsets:
+                    start=offsets.pop(0);stop=start+1
+                    while offsets and offsets[0]==stop:offsets.pop(0);stop+=1
+                    part=self._trim(m,start,stop);output.append(part)
+                    if part.get('decision')=='INITIAL_RECORDED_EVIDENCE_RECOVERY':
+                        # Native fields count accepted canonical positions, not
+                        # acoustic proofs. Register the inferred classification
+                        # consistently; leave the ASR ledger and audio cache alone.
+                        inferred=set(part.get('context_inferred_word_indices',[]))
+                        self.contextual_gap_recovered.setdefault(key,set()).update(inferred)
+                        self.confirmed.setdefault(key,set()).update(inferred)
+                        self._overlay_issued.update((*key,j) for j in inferred)
+                    self._commit(key,start,stop,self._source)
+            return output
+
+        def process(self,hypothesis):
+            if self._publication_active:return super().process(hypothesis)
+            state=env['continuous_audio_context']
+            if self._publication_session is not None and self._publication_session!=state.session_id:
+                self.reset();env['tracker'].reset()
+            self._publication_session=state.session_id
+            self.publication_events=[];self._publication_active=True
+            try:
+                messages=super().process(hypothesis)
+                self._publication_progress=deepcopy(super().recognition_progress_messages(messages))
+                self._publication_sequence=(state.session_id,state.next_sequence-1)
+                if self._pre_records and not self._pre_resolved and self._pre_records[-1]['source']['audio_context_epoch']!=self._source['audio_context_epoch']:
+                    self._pre_resolved=True
+                    self._publication_scope_hold=True
+                    self._pub_log('PRELOCK_EPOCH_HOLD',reason='OLD_UNLOCATED_TEXT_NOT_MAPPED_ACROSS_AUDIO_CLOCKS')
+                if self._publication_scope_hold:
+                    return [m for m in messages if not m.get('surah')]
+                if self.surah is None:
+                    return messages+self._early(hypothesis)
+                self._reconcile(messages)
+                if self._conflict_until:
+                    epoch,end=self._conflict_until
+                    if self._source['audio_context_epoch']==epoch and self._source['inference_window_start_sample']<end:
+                        self._pub_log('CONFLICT_OVERLAP_HOLD',reason='CANNOT_DISTINGUISH_REVISION_FROM_NEW_PHRASE')
+                        return [m for m in messages if not m.get('surah')]
+                    self._conflict_until=None
+                output=self._filter_and_commit(self._reconcile_historical_spans(messages))
+                for message in output:
+                    message['publication_open_gaps']={f'{occ}:{s}:{a}':sorted(js) for (occ,s,a),js in self._open_publication_gaps.items() if js}
+                    message['publication_underlying_cursor']=[self.surah,self.ayah]
+                return output
+            finally:self._publication_active=False
+
+    return TextFirstQuranTracker
