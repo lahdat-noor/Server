@@ -1,0 +1,230 @@
+"""Publication lifecycle only. Recognition remains single-admission/global.
+
+Registry operations are the future shared-store boundary. Each context has its
+own lock; a shared deployment would also need distributed send/stop exclusion.
+Do not increase workers/replicas until recognition state is isolated too.
+"""
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import re
+import secrets
+import threading
+import time
+
+
+class SessionError(Exception):
+    def __init__(self, status, message):
+        self.status = status
+        super().__init__(message)
+
+
+def fingerprint(authorization):
+    return hashlib.sha256((authorization or "").encode()).hexdigest()
+
+
+@dataclass
+class AudioClaim:
+    capability: str = field(repr=False)
+    deadline: float
+    stopped_token_hash: str = None
+    stopped_broadcast_id: str = None
+
+
+@dataclass
+class StopAcknowledgement:
+    audio_id: str
+    broadcast_id: str
+    state: str = "stopped"
+
+
+@dataclass
+class SessionContext:
+    audio_id: str
+    imam_id: str
+    mosque_id: str
+    broadcast_id: str
+    token_hash: str
+    capability: str = field(repr=False)
+    expires_at: float
+    lease_until: float
+    state: str = "active"
+    uncertain: bool = False
+    closed_at: float = 0.0
+    lock: object = field(default_factory=threading.RLock, repr=False)
+
+
+class SessionRegistry:
+    LEASE_SECONDS = 60
+    MAX_CONTEXT_SECONDS = 3600
+    TOMBSTONE_SECONDS = 900
+
+    def __init__(self):
+        self._contexts = {}
+        self._audio_claims = {}
+        self._lock = threading.RLock()
+
+    def create_audio(self, audio_id, capability=None):
+        # Reset proof is returned only to the resetting client over HTTPS. An
+        # audio UUID or client-chosen secret alone cannot claim another's ASR.
+        capability = capability or secrets.token_hex(32)
+        with self._lock:
+            self._audio_claims[audio_id] = AudioClaim(capability, time.monotonic() + 300)
+        return capability
+
+    def _expire(self, ctx):
+        if ctx.state == "active" and (time.time() >= ctx.expires_at or
+                                       time.monotonic() >= ctx.lease_until):
+            ctx.state = "expired"
+            ctx.closed_at = time.monotonic()
+
+    def cleanup(self):
+        # Registry -> context is the only nested lock order.
+        with self._lock:
+            for sid, claim in list(self._audio_claims.items()):
+                if time.monotonic() >= claim.deadline:
+                    del self._audio_claims[sid]
+            for sid, ctx in list(self._contexts.items()):
+                with ctx.lock:
+                    self._expire(ctx)
+                    if ctx.state != "active" and time.monotonic() - ctx.closed_at > self.TOMBSTONE_SECONDS:
+                        del self._contexts[sid]
+
+    @staticmethod
+    def _proof(ctx, authorization, capability):
+        if (not capability or not hmac.compare_digest(ctx.capability, capability) or
+                not hmac.compare_digest(ctx.token_hash, fingerprint(authorization))):
+            raise SessionError(401, "Invalid scoped publishing credentials")
+
+    def find(self, audio_id):
+        with self._lock:
+            return self._contexts.get(audio_id)
+
+    def has_active(self):
+        self.cleanup()
+        with self._lock:
+            return any(ctx.state == "active" for ctx in self._contexts.values())
+
+    def owns_recognition(self):
+        self.cleanup()
+        with self._lock:
+            return any(ctx.state == "active" or (ctx.state == "stopped" and
+                       time.monotonic() < ctx.lease_until and time.time() < ctx.expires_at)
+                       for ctx in self._contexts.values())
+
+    def register(self, audio_id, owner, mosque, broadcast_id, authorization, capability, expires_at):
+        if not re.fullmatch(r"[0-9a-f]{64}", capability or ""):
+            raise SessionError(400, "A fresh 256-bit-format publishing capability is required")
+        if expires_at <= time.time():
+            raise SessionError(401, "Registration token expired")
+        self.cleanup()
+        with self._lock:
+            existing = self._contexts.get(audio_id)
+            if existing is not None:
+                with existing.lock:
+                    self._proof(existing, authorization, capability)
+                    self._expire(existing)
+                    if (existing.imam_id, existing.mosque_id, existing.broadcast_id) != (owner, mosque, broadcast_id):
+                        raise SessionError(403, "Publishing context cannot be reassigned")
+                    if existing.state != "active":
+                        raise SessionError(409, "Publishing context ended; reset for a new audio session")
+                    # Duplicate Start is idempotent and cannot extend token expiry.
+                    return existing
+            claim = self._audio_claims.get(audio_id)
+            if claim is None or not hmac.compare_digest(claim.capability, capability):
+                raise SessionError(401, "Reset-issued audio-session proof is required")
+            if claim.stopped_token_hash is not None:
+                raise SessionError(409, "Audio registration was cancelled by Stop; reset required")
+            for ctx in self._contexts.values():
+                with ctx.lock:
+                    self._expire(ctx)
+                    if ctx.state == "active":
+                        raise SessionError(409, "Single-broadcast server is already in use")
+            ctx = SessionContext(audio_id, owner, mosque, broadcast_id,
+                                 fingerprint(authorization), capability,
+                                 min(expires_at, time.time() + self.MAX_CONTEXT_SECONDS),
+                                 time.monotonic() + self.LEASE_SECONDS)
+            self._contexts[audio_id] = ctx
+            return ctx
+
+    def access(self, audio_id, authorization, capability, mosque=None, renew=True):
+        ctx = self.find(audio_id)
+        if ctx is None:
+            return None
+        with ctx.lock:
+            self._proof(ctx, authorization, capability)
+            if mosque is not None and ctx.mosque_id != mosque:
+                raise SessionError(403, "Wrong publishing mosque")
+            self._expire(ctx)
+            if renew and ctx.state in ("active", "stopped") and time.time() < ctx.expires_at:
+                ctx.lease_until = time.monotonic() + self.LEASE_SECONDS
+            return ctx
+
+    def guard_audio(self, audio_id, authorization, capability):
+        """Proof remains required for drain, but drain need not be publishable."""
+        return self.access(audio_id, authorization, capability)
+
+    def heartbeat(self, audio_id, broadcast_id, authorization, capability):
+        ctx = self.access(audio_id, authorization, capability, renew=False)
+        if ctx is None:
+            raise SessionError(404, "Publishing context unavailable")
+        with ctx.lock:
+            if ctx.broadcast_id != broadcast_id:
+                raise SessionError(403, "Heartbeat broadcast ID mismatch")
+            self._expire(ctx)
+            if ctx.state != "active":
+                raise SessionError(409, "Publishing context ended; reset/start required")
+            ctx.lease_until = time.monotonic() + self.LEASE_SECONDS
+        return ctx
+
+    def stop(self, audio_id, authorization, capability, broadcast_id=None):
+        with self._lock:
+            ctx = self._contexts.get(audio_id)
+            if ctx is None:
+                # A Stop can overtake registration's remote checks. The reset
+                # capability authenticates cancellation of ONLY this audio claim;
+                # it never grants publication permission or an Imam identity.
+                claim = self._audio_claims.get(audio_id)
+                if claim is None or time.monotonic() >= claim.deadline:
+                    raise SessionError(404, "Publishing context unavailable")
+                if (not capability or not hmac.compare_digest(claim.capability, capability) or
+                        not authorization or not authorization.startswith("Bearer ") or not authorization[7:]):
+                    raise SessionError(401, "Invalid scoped cancellation credentials")
+                if not broadcast_id:
+                    raise SessionError(400, "Exact broadcast ID required for pending Stop")
+                token_hash = fingerprint(authorization)
+                if claim.stopped_token_hash is not None and (
+                        claim.stopped_token_hash != token_hash or claim.stopped_broadcast_id != broadcast_id):
+                    raise SessionError(403, "Pending Stop identity mismatch")
+                claim.stopped_token_hash = token_hash
+                claim.stopped_broadcast_id = broadcast_id
+                return StopAcknowledgement(audio_id, broadcast_id)
+        # The same lock covers the send and Stop. No send starts after Stop ACK.
+        with ctx.lock:
+            self._proof(ctx, authorization, capability)
+            if broadcast_id is not None and ctx.broadcast_id != broadcast_id:
+                raise SessionError(403, "Stop broadcast ID mismatch")
+            ctx.state = "stopped"
+            if not ctx.closed_at:
+                ctx.closed_at = time.monotonic()
+        return ctx
+
+    def prepare_reset(self, previous_id, authorization, capability, current_audio_id=None):
+        """A second Imam cannot reset the active owner's global ASR state."""
+        self.cleanup()
+        with self._lock:
+            for ctx in self._contexts.values():
+                with ctx.lock:
+                    self._expire(ctx)
+                    draining_current = (ctx.audio_id == current_audio_id and ctx.state == "stopped"
+                                        and time.monotonic() < ctx.lease_until and time.time() < ctx.expires_at)
+                    if ctx.state != "active" and not draining_current:
+                        continue
+                    if ctx.audio_id != previous_id:
+                        raise SessionError(409, "Another publishing session is active")
+                    self._proof(ctx, authorization, capability)
+                    ctx.state = "stopped"
+                    ctx.closed_at = time.monotonic()
+
+
+registry = SessionRegistry()

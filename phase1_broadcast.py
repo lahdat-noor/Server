@@ -2,6 +2,11 @@
 import json
 import logging
 import os
+import hashlib
+import time
+import base64
+import math
+from broadcast_sessions import registry, SessionError
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -50,7 +55,21 @@ class SupabaseREST:
             raise PublicationError(401, "Supabase user could not be verified")
         return str(result["id"])
 
-    def authorize_context(self, owner, mosque):
+    def token_expiry(self, authorization, owner):
+        # Called ONLY AFTER Supabase verified this exact token. Claims decoded
+        # here supply an expiry bound; decoding alone never authenticates it.
+        try:
+            payload = authorization[7:].split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            expiry = claims["exp"]
+            if (claims.get("sub") != owner or isinstance(expiry, bool) or
+                    not isinstance(expiry, (int, float)) or not math.isfinite(expiry) or expiry <= time.time()):
+                raise ValueError()
+            return expiry
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise PublicationError(401, "Verified access token has no valid expiry bound") from None
+
+    def authorize_mosque(self, owner, mosque):
         if not isinstance(mosque, str) or not mosque:
             raise PublicationError(403, "Unity-selected mosque is unavailable")
         rows = self.request("GET", "/rest/v1/mosque?" + urlencode({
@@ -58,11 +77,22 @@ class SupabaseREST:
             "select": "mosque_id", "limit": "1"}))
         if not isinstance(rows, list) or not rows or str(rows[0].get("mosque_id")) != mosque:
             raise PublicationError(403, "Selected mosque is not associated with the authenticated Imam")
+    def active_broadcast(self, owner, mosque, expected_id=None):
         query = {"imam_id": "eq." + owner, "mosque_id": "eq." + mosque,
                  "status": "eq.active", "select": "id", "limit": "1"}
+        if expected_id is not None:
+            query["id"] = "eq." + expected_id
         rows = self.request("GET", "/rest/v1/broadcast_sessions?" + urlencode(query))
         if not isinstance(rows, list) or not rows or rows[0].get("id") is None:
             raise PublicationError(409, "Selected authenticated broadcast is not active")
+        broadcast_id = str(rows[0]["id"])
+        if expected_id is not None and broadcast_id != expected_id:
+            raise PublicationError(409, "Bound broadcast is no longer active")
+        return broadcast_id
+
+    def authorize_context(self, owner, mosque):
+        self.authorize_mosque(owner, mosque)
+        return self.active_broadcast(owner, mosque)
 
     def publish(self, mosque, text):
         # Logical REST topic has NO realtime: prefix. Match existing PUBLIC join.
@@ -72,28 +102,45 @@ class SupabaseREST:
 
 
 class SingleImamPublisher:
-    def __init__(self, backend=None, enabled=None):
+    def __init__(self, backend=None, enabled=None, sessions=None):
         self.enabled = (os.getenv("ENABLE_SERVER_QURAN_PUBLISH", "false").lower() == "true"
                         if enabled is None else enabled)
         self.backend = backend or SupabaseREST()
-        # Publication identity only. Original reset/processing globals are not owned here.
-        # Calls occur under the existing model_lock; no extra audio admission/worker.
-        self.binding = None
-        self.uncertain = False
+        self.sessions = registry if sessions is None else sessions
+
+    def register(self, session_id, current_audio_id, authorization, mosque, broadcast_id, capability):
+        start = time.perf_counter()
+        status = "failed"
+        try:
+            if not self.enabled:
+                raise PublicationError(503, "Server publishing disabled; use Unity fallback")
+            if not session_id or session_id != current_audio_id:
+                raise PublicationError(409, "Stale audio session; reset first")
+            if not broadcast_id:
+                raise PublicationError(400, "Exact Unity-activated broadcast ID is required")
+            owner = self.backend.owner(authorization)
+            expiry = self.backend.token_expiry(authorization, owner)
+            self.backend.authorize_mosque(owner, mosque)
+            exact_id = self.backend.active_broadcast(owner, mosque, broadcast_id)
+            ctx = self.sessions.register(session_id, owner, mosque, exact_id, authorization, capability, expiry)
+            status = "registered"
+            return {"success": True, "session_id": ctx.audio_id, "mosque_id": ctx.mosque_id,
+                    "broadcast_id": ctx.broadcast_id, "expires_at": ctx.expires_at,
+                    "lease_seconds": self.sessions.LEASE_SECONDS}
+        finally:
+            log.info("[ServerQuranRegistration] status=%s registration_ms=%.2f",
+                     status, (time.perf_counter() - start) * 1000)
 
     def finish(self, response, session_id, sequence, authorization, mosque,
-               requested=False, publish_audio=True):
+               requested=False, publish_audio=True, capability=None):
         if not isinstance(response, dict) or not response.get("success"):
             return response
-        # Original endpoint caches this dictionary; retries return it without new sends.
-        if "publication" in response:
-            return response
-        if not requested:
+        if "publication" in response or not requested:
             return response
         report = {"attempted": 0, "accepted": 0, "fallback": 0, "unknown": 0, "skipped": 0}
         response["publication"] = report
-        if self.binding is not None and self.binding[0] != session_id:
-            self.binding, self.uncertain = None, False
+        start = time.perf_counter()
+        publish_ms = 0.0
         for index, message in enumerate(response.get("messages", [])):
             text = message.get("text") if message else None
             if not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
@@ -102,45 +149,103 @@ class SingleImamPublisher:
             if not publish_audio:
                 message["publication_owner"] = "skip"
                 report["skipped"] += 1
-                continue  # Drain still processes audio exactly as before.
-            if not self.enabled:
-                message["publication_owner"] = "unity"
-                report["fallback"] += 1
-                continue
-            if self.uncertain:
-                message["publication_owner"] = "unknown"
-                message["publication_error"] = "Prior ambiguous send; stop/start required"
-                report["unknown"] += 1
-                log.error("[ServerQuran] publication blocked after uncertain send seq=%s fragment=%s", sequence, index)
                 continue
             try:
-                owner = self.backend.owner(authorization)
-                context = (session_id, owner, mosque)
-                if self.binding is not None and self.binding != context:
-                    raise PublicationError(403, "Audio session publication context cannot be reassigned")
-                self.backend.authorize_context(owner, mosque)
-            except Exception as exc:
-                # No send has been attempted for this fragment: explicit Unity fallback is safe.
+                ctx = self.sessions.access(session_id, authorization, capability, mosque, renew=False)
+                if ctx is None:
+                    if capability:
+                        message["publication_owner"] = "skip"
+                        message["publication_error"] = "Publishing context unavailable; reset/start required"
+                        report["skipped"] += 1
+                        log.warning("[ServerQuran] scoped context unavailable seq=%s fragment=%s", sequence, index)
+                        continue
+                    raise PublicationError(409, "Publishing was not registered; Unity fallback before send")
+                with ctx.lock:
+                    # Recheck expiry AFTER taking the send lock (and after ASR).
+                    self.sessions._expire(ctx)
+                    if ctx.state != "active":
+                        message["publication_owner"] = "skip"
+                        message["publication_error"] = "Publishing context " + ctx.state + "; reset/start required"
+                        report["skipped"] += 1
+                        log.warning("[ServerQuran] context %s; publication skipped seq=%s fragment=%s", ctx.state, sequence, index)
+                        continue
+                    if ctx.uncertain:
+                        message["publication_owner"] = "unknown"
+                        message["publication_error"] = "Prior ambiguous send; stop/start required"
+                        report["unknown"] += 1
+                        continue
+                    if not self.enabled:
+                        raise PublicationError(503, "Server publishing disabled; Unity fallback before send")
+                    report["attempted"] += 1
+                    send_start = time.perf_counter()
+                    try:
+                        self.backend.publish(ctx.mosque_id, text)
+                        message["publication_owner"] = "server"
+                        report["accepted"] += 1
+                        log.info("[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)", sequence, index)
+                    except Exception:
+                        ctx.uncertain = True
+                        message["publication_owner"] = "unknown"
+                        message["publication_error"] = "Send outcome unknown; no retry/fallback, stop/start required"
+                        report["unknown"] += 1
+                        log.error("[ServerQuran] send outcome unknown seq=%s fragment=%s", sequence, index)
+                    finally:
+                        publish_ms += (time.perf_counter() - send_start) * 1000
+            except (PublicationError, SessionError) as exc:
                 message["publication_owner"] = "unity"
-                message["publication_error"] = str(exc) if isinstance(exc, PublicationError) else "Publication authorization failed"
+                message["publication_error"] = str(exc)
                 report["fallback"] += 1
-                log.warning("[ServerQuran] authorization unavailable; Unity fallback seq=%s fragment=%s status=%s", sequence, index, getattr(exc, "status", 500))
-                continue
-            self.binding = context
-            report["attempted"] += 1
-            try:
-                self.backend.publish(mosque, text)
-                message["publication_owner"] = "server"
-                report["accepted"] += 1
-                log.info("[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)", sequence, index)
-            except Exception as exc:
-                # Any possibly accepted send must NOT be retried by Unity or Python.
-                self.uncertain = True
-                message["publication_owner"] = "unknown"
-                message["publication_error"] = str(exc) if isinstance(exc, PublicationError) else "Unexpected send failure"
-                report["unknown"] += 1
-                log.error("[ServerQuran] send outcome unknown seq=%s fragment=%s; no retry/fallback, stop/start required", sequence, index)
+                log.warning("[ServerQuran] Unity fallback before send seq=%s fragment=%s status=%s", sequence, index, exc.status)
+        total_ms = (time.perf_counter() - start) * 1000
+        report["timing_ms"] = {"auth_ownership": 0.0, "active_broadcast": 0.0,
+                               "rest_publish": round(publish_ms, 2), "publication_total": round(total_ms, 2)}
+        log.info("[ServerQuranTiming] seq=%s auth_ownership_ms=0 active_broadcast_ms=0 rest_publish_ms=%.2f publication_total_ms=%.2f",
+                 sequence, publish_ms, total_ms)
         return response
+
+
+class RequestTimingMiddleware:
+    """ASGI timing includes multipart parsing, processing, publication and response.
+
+    Does not include proxy/network time or event-loop wait before ASGI entry.
+    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        # Legacy diagnostics share the global tracker. Leave them unchanged
+        # when idle, but never let them mutate a registered Imam's ASR state.
+        if scope.get("path") in ("/upload-audio", "/ws-stream"):
+            if registry.owns_recognition():
+                if scope.get("type") == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await send({"type": "http.response.start", "status": 409,
+                                "headers": [(b"content-type", b"application/json")]})
+                    await send({"type": "http.response.body", "body": b'{"success":false,"error":"Registered broadcast owns the single recognition engine"}'})
+                return
+            if scope.get("type") == "websocket":
+                original_receive = receive
+                async def guarded_receive():
+                    message = await original_receive()
+                    if registry.owns_recognition():
+                        return {"type": "websocket.disconnect", "code": 1008}
+                    return message
+                receive = guarded_receive
+        if scope.get("type") != "http" or scope.get("path") != "/upload-audio-context":
+            return await self.app(scope, receive, send)
+        start = time.perf_counter()
+        status = None
+        async def timed_send(message):
+            nonlocal status
+            if message.get("type") == "http.response.start":
+                status = message.get("status")
+            await send(message)
+        try:
+            await self.app(scope, receive, timed_send)
+        finally:
+            log.info("[AudioRequestTiming] status=%s total_http_ms=%.2f", status,
+                     (time.perf_counter() - start) * 1000)
 
 
 publisher = SingleImamPublisher()

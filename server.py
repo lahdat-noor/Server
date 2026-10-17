@@ -12,7 +12,8 @@ import torch
 import soundfile as sf
 from fastapi import FastAPI, File, Form, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from phase1_broadcast import publisher
+from phase1_broadcast import publisher, RequestTimingMiddleware, PublicationError
+from broadcast_sessions import registry, SessionError
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
 
@@ -1620,6 +1621,7 @@ def ensure_message_diagnostics(messages, transcription):
 # =========================================================
 
 app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4.1-context-recovery-v2")
+app.add_middleware(RequestTimingMiddleware)
 model_lock = threading.Lock()
 
 # Ayah-aware prototype: zero-overlap transport, append-only audio between
@@ -2526,16 +2528,58 @@ def home():
     }
 
 @app.post("/reset-session")
-def reset_session():
+def reset_session(authorization: str = Header(None),
+                  x_quran_session: str = Header(None),
+                  quran_previous_session_id: str = Form("")):
     with model_lock:
+        try:
+            registry.prepare_reset(quran_previous_session_id, authorization, x_quran_session,
+                                   continuous_audio_context.session_id)
+        except SessionError as exc:
+            return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
         tracker.reset()
         continuous_audio_context.reset()
         word_progress.reset()
         return {
             "success": True,
             "session_id": continuous_audio_context.session_id,
+            "publishing_token": registry.create_audio(continuous_audio_context.session_id),
             "message": "Quran tracker and audio buffer reset successfully"
         }
+
+
+@app.post("/register-broadcast")
+def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Form(...),
+                       broadcast_session_id: str = Form(...), authorization: str = Header(None),
+                       x_quran_session: str = Header(None)):
+    try:
+        with model_lock:
+            return publisher.register(session_id, continuous_audio_context.session_id, authorization,
+                                      selected_mosque_id, broadcast_session_id, x_quran_session)
+    except (PublicationError, SessionError) as exc:
+        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+
+
+@app.post("/stop-broadcast-publication")
+def stop_broadcast_publication(session_id: str = Form(...), authorization: str = Header(None),
+                               x_quran_session: str = Header(None), broadcast_session_id: str = Form(None)):
+    try:
+        ctx = registry.stop(session_id, authorization, x_quran_session, broadcast_session_id)
+        return {"success": True, "session_id": ctx.audio_id,
+                "broadcast_id": ctx.broadcast_id, "status": ctx.state}
+    except SessionError as exc:
+        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+
+
+@app.post("/heartbeat-broadcast-publication")
+def heartbeat_broadcast_publication(session_id: str = Form(...), broadcast_session_id: str = Form(...),
+                                    authorization: str = Header(None), x_quran_session: str = Header(None)):
+    try:
+        ctx = registry.heartbeat(session_id, broadcast_session_id, authorization, x_quran_session)
+        return {"success": True, "session_id": ctx.audio_id, "broadcast_id": ctx.broadcast_id,
+                "status": ctx.state, "lease_seconds": registry.LEASE_SECONDS}
+    except SessionError as exc:
+        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
 
 # 🌟 1. WebSocket Real-time Streaming Endpoint 🌟
 @app.websocket("/ws-stream")
@@ -2680,6 +2724,7 @@ async def upload_audio_context(
     selected_mosque_id: str = Form(""),
     request_server_publication: bool = Form(False),
     publish_quran: bool = Form(True),
+    x_quran_session: str = Header(None),
 ):
     """Append each NEW audio frame once; transcribe the server-side context.
 
@@ -2712,6 +2757,10 @@ async def upload_audio_context(
                 "success": False,
                 "error": "Stale audio session_id: reset and start a new broadcast"
             })
+        try:
+            registry.guard_audio(session_id, authorization, x_quran_session)
+        except SessionError as exc:
+            return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
         # Idempotency: a retry must not append duplicate audio or repeat Quran
         # transitions. Return the previous successful JSON for the same sequence.
         if (sequence_number == state.next_sequence - 1
@@ -2917,7 +2966,7 @@ async def upload_audio_context(
                 if m.get("decision") == "INITIAL_RECORDED_EVIDENCE_RECOVERY")
         # Transport-only handoff after the ORIGINAL processing, under its ORIGINAL lock.
         publisher.finish(response_payload, session_id, sequence_number, authorization,
-                         selected_mosque_id, request_server_publication, publish_quran)
+                         selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
         state.last_sequence_response = response_payload
         return response_payload
 
