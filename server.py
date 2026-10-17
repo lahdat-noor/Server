@@ -10,8 +10,10 @@ import uuid
 import numpy as np
 import torch
 import soundfile as sf
-from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from phase1_broadcast import publisher, PublicationError
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
 
@@ -2525,20 +2527,36 @@ def home():
     }
 
 @app.post("/reset-session")
-def reset_session():
+def reset_session(publisher_mode: str = Form("unity"), authorization: str = Header(None)):
     with model_lock:
-        tracker.reset()
-        continuous_audio_context.reset()
-        word_progress.reset()
-        return {
-            "success": True,
-            "session_id": continuous_audio_context.session_id,
-            "message": "Quran tracker and audio buffer reset successfully"
-        }
+        def reset():
+            tracker.reset()
+            continuous_audio_context.reset()
+            word_progress.reset()
+            return {
+                "success": True,
+                "session_id": continuous_audio_context.session_id,
+                "message": "Quran tracker and audio buffer reset successfully"
+            }
+        try:
+            return publisher.reserve(authorization, publisher_mode, reset)
+        except PublicationError as exc:
+            return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+
+
+@app.post("/close-audio-session")
+def close_audio_session(session_id: str = Form(...), authorization: str = Header(None)):
+    try:
+        return publisher.close(authorization, session_id)
+    except PublicationError as exc:
+        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
 
 # 🌟 1. WebSocket Real-time Streaming Endpoint 🌟
 @app.websocket("/ws-stream")
 async def websocket_stream_endpoint(websocket: WebSocket):
+    if publisher.enabled:
+        await websocket.close(code=1008, reason="Legacy audio disabled during single-Imam POC")
+        return
     await websocket.accept()
     print("Client connected to WebSocket Audio Stream!")
 
@@ -2672,6 +2690,28 @@ def transcribe_quran_audio_offline(audio_path):
 
 @app.post("/upload-audio-context")
 async def upload_audio_context(
+    audio: UploadFile = File(...), session_id: str = Form(...),
+    sequence_number: int = Form(...), authorization: str = Header(None),
+):
+    if not publisher.enabled:
+        return await _process_audio_context(audio, session_id, sequence_number)
+    # One admitted upload only. Keep the event loop free for the Stop endpoint.
+    if not publisher.upload_lock.acquire(blocking=False):
+        return JSONResponse(status_code=409, content={"success": False, "error": "One audio request at a time"})
+    try:
+        def process():
+            import asyncio
+            publisher.authorize(authorization, session_id)
+            response = asyncio.run(_process_audio_context(audio, session_id, sequence_number))
+            return publisher.finish(response, session_id, sequence_number)
+        return await run_in_threadpool(process)
+    except PublicationError as exc:
+        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+    finally:
+        publisher.upload_lock.release()
+
+
+async def _process_audio_context(
     audio: UploadFile = File(...),
     session_id: str = Form(...),
     sequence_number: int = Form(...),
@@ -2915,6 +2955,8 @@ async def upload_audio_context(
 
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
+    if publisher.enabled:
+        return JSONResponse(status_code=409, content={"success": False, "error": "Legacy upload disabled during single-Imam POC"})
     request_start = time.perf_counter()
     unique_filename = f"chunk_{uuid.uuid4().hex}.wav"
     temp_audio_path = AUDIO_DIR / unique_filename
