@@ -2,8 +2,6 @@
 import json
 import logging
 import os
-import threading
-import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -52,25 +50,19 @@ class SupabaseREST:
             raise PublicationError(401, "Supabase user could not be verified")
         return str(result["id"])
 
-    def mosque(self, owner):
+    def authorize_context(self, owner, mosque):
+        if not isinstance(mosque, str) or not mosque:
+            raise PublicationError(403, "Unity-selected mosque is unavailable")
         rows = self.request("GET", "/rest/v1/mosque?" + urlencode({
-            "imam_id": "eq." + owner, "select": "mosque_id", "limit": "2"}))
-        if not isinstance(rows, list) or len(rows) != 1 or not rows[0].get("mosque_id"):
-            raise PublicationError(403, "Exactly one owned mosque is required for this POC")
-        return str(rows[0]["mosque_id"])
-
-    def active(self, owner, mosque, row_id=None):
+            "imam_id": "eq." + owner, "mosque_id": "eq." + mosque,
+            "select": "mosque_id", "limit": "1"}))
+        if not isinstance(rows, list) or not rows or str(rows[0].get("mosque_id")) != mosque:
+            raise PublicationError(403, "Selected mosque is not associated with the authenticated Imam")
         query = {"imam_id": "eq." + owner, "mosque_id": "eq." + mosque,
-                 "status": "eq.active", "select": "id", "limit": "2"}
-        if row_id is not None:
-            query["id"] = "eq." + str(row_id)
+                 "status": "eq.active", "select": "id", "limit": "1"}
         rows = self.request("GET", "/rest/v1/broadcast_sessions?" + urlencode(query))
-        if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") is None:
-            raise PublicationError(409, "Exactly one authenticated active broadcast is required")
-        # Revalidate ownership too; the database row alone is not authority.
-        if self.mosque(owner) != mosque:
-            raise PublicationError(403, "Mosque ownership changed")
-        return str(rows[0]["id"])
+        if not isinstance(rows, list) or not rows or rows[0].get("id") is None:
+            raise PublicationError(409, "Selected authenticated broadcast is not active")
 
     def publish(self, mosque, text):
         # Logical REST topic has NO realtime: prefix. Match existing PUBLIC join.
@@ -80,103 +72,75 @@ class SupabaseREST:
 
 
 class SingleImamPublisher:
-    def __init__(self, backend=None, enabled=None, clock=time.monotonic):
+    def __init__(self, backend=None, enabled=None):
         self.enabled = (os.getenv("ENABLE_SERVER_QURAN_PUBLISH", "false").lower() == "true"
                         if enabled is None else enabled)
         self.backend = backend or SupabaseREST()
-        self.clock = clock
-        self.lock = threading.RLock()
-        self.upload_lock = threading.Lock()  # Reject concurrent requests, never queue them.
-        self.run = None  # ONE reservation, not a session registry.
-        self.ttl = 120
-        if self.enabled and int(os.getenv("WEB_CONCURRENCY", "1")) != 1:
-            raise RuntimeError("Phase 1 requires exactly one worker and one replica")
+        # Publication identity only. Original reset/processing globals are not owned here.
+        # Calls occur under the existing model_lock; no extra audio admission/worker.
+        self.binding = None
+        self.uncertain = False
 
-    def _live(self):
-        return self.run is not None and self.clock() < self.run["expires"]
-
-    def reserve(self, authorization, mode, reset):
-        if mode not in ("unity", "server"):
-            raise PublicationError(400, "publisher_mode must be unity or server")
-        if not self.enabled:
-            if mode == "server":
-                raise PublicationError(409, "Server publishing is disabled; select Unity mode")
-            return reset()
-        owner = self.backend.owner(authorization)
-        mosque = self.backend.mosque(owner)
-        with self.lock:
-            if self._live() and not self.run["closed"]:
-                raise PublicationError(409, "Single-Imam POC already reserved; stop it or wait for expiry")
-            # Keep a closed run until uploads finish or expire: no global reset races.
-            if not self.upload_lock.acquire(blocking=False):
-                raise PublicationError(409, "Previous audio request still in flight")
-            try:
-                result = reset()
-                self.run = {"id": result["session_id"], "owner": owner, "mosque": mosque,
-                            "row": None, "mode": mode, "closed": False,
-                            "expires": self.clock() + self.ttl}
-            finally:
-                self.upload_lock.release()
-            return dict(result, publisher_mode=mode, association_required=True)
-
-    def authorize(self, authorization, session_id, require_active=True):
-        owner = self.backend.owner(authorization)
-        with self.lock:
-            if not self._live() or self.run["closed"] or self.run["id"] != session_id:
-                raise PublicationError(409, "Audio reservation expired, stopped or stale")
-            if owner != self.run["owner"]:
-                raise PublicationError(403, "Audio reservation belongs to another Imam")
-            if require_active:
-                row = self.backend.active(owner, self.run["mosque"], self.run["row"])
-                self.run["row"] = row
-            self.run["expires"] = self.clock() + self.ttl
-            return self.run["mode"]
-
-    def close(self, authorization, session_id):
-        owner = self.backend.owner(authorization)
-        with self.lock:
-            if self.run is None or self.run["id"] != session_id:
-                raise PublicationError(409, "Unknown audio reservation")
-            if self.run["owner"] != owner:
-                raise PublicationError(403, "Cannot stop another Imam's reservation")
-            self.run["closed"] = True
-            log.info("[ServerQuran] closed; new publication disabled")
-        return {"success": True}
-
-    def finish(self, response, session_id, sequence):
+    def finish(self, response, session_id, sequence, authorization, mosque,
+               requested=False, publish_audio=True):
         if not isinstance(response, dict) or not response.get("success"):
             return response
         # Original endpoint caches this dictionary; retries return it without new sends.
         if "publication" in response:
             return response
-        with self.lock:
-            mode = self.run["mode"] if self.run and self.run["id"] == session_id else "server"
-            response["publisher_mode"] = mode
-            report = {"attempted": 0, "accepted": 0, "failed": 0, "skipped": 0}
-            response["publication"] = report
-            if mode != "server":
-                return response
-            for index, message in enumerate(response.get("messages", [])):
-                text = message.get("text") if message else None
-                if not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
-                        and isinstance(text, str) and text.strip()):
-                    continue
-                if not self._live() or self.run["closed"] or self.run["id"] != session_id:
-                    report["skipped"] += 1
-                    continue
-                try:
-                    self.backend.active(self.run["owner"], self.run["mosque"], self.run["row"])
-                    report["attempted"] += 1
-                    self.backend.publish(self.run["mosque"], text)
-                    report["accepted"] += 1
-                    log.info("[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)", sequence, index)
-                except PublicationError as exc:
-                    report["failed"] += 1
-                    log.warning("[ServerQuran] publication failed seq=%s fragment=%s status=%s; no automatic retry", sequence, index, exc.status)
-                    # Do not send later fragments after a gap or ambiguous timeout.
-                    self.run["closed"] = True
-                    break
+        if not requested:
             return response
+        report = {"attempted": 0, "accepted": 0, "fallback": 0, "unknown": 0, "skipped": 0}
+        response["publication"] = report
+        if self.binding is not None and self.binding[0] != session_id:
+            self.binding, self.uncertain = None, False
+        for index, message in enumerate(response.get("messages", [])):
+            text = message.get("text") if message else None
+            if not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
+                    and isinstance(text, str) and text.strip()):
+                continue
+            if not publish_audio:
+                message["publication_owner"] = "skip"
+                report["skipped"] += 1
+                continue  # Drain still processes audio exactly as before.
+            if not self.enabled:
+                message["publication_owner"] = "unity"
+                report["fallback"] += 1
+                continue
+            if self.uncertain:
+                message["publication_owner"] = "unknown"
+                message["publication_error"] = "Prior ambiguous send; stop/start required"
+                report["unknown"] += 1
+                log.error("[ServerQuran] publication blocked after uncertain send seq=%s fragment=%s", sequence, index)
+                continue
+            try:
+                owner = self.backend.owner(authorization)
+                context = (session_id, owner, mosque)
+                if self.binding is not None and self.binding != context:
+                    raise PublicationError(403, "Audio session publication context cannot be reassigned")
+                self.backend.authorize_context(owner, mosque)
+            except Exception as exc:
+                # No send has been attempted for this fragment: explicit Unity fallback is safe.
+                message["publication_owner"] = "unity"
+                message["publication_error"] = str(exc) if isinstance(exc, PublicationError) else "Publication authorization failed"
+                report["fallback"] += 1
+                log.warning("[ServerQuran] authorization unavailable; Unity fallback seq=%s fragment=%s status=%s", sequence, index, getattr(exc, "status", 500))
+                continue
+            self.binding = context
+            report["attempted"] += 1
+            try:
+                self.backend.publish(mosque, text)
+                message["publication_owner"] = "server"
+                report["accepted"] += 1
+                log.info("[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)", sequence, index)
+            except Exception as exc:
+                # Any possibly accepted send must NOT be retried by Unity or Python.
+                self.uncertain = True
+                message["publication_owner"] = "unknown"
+                message["publication_error"] = str(exc) if isinstance(exc, PublicationError) else "Unexpected send failure"
+                report["unknown"] += 1
+                log.error("[ServerQuran] send outcome unknown seq=%s fragment=%s; no retry/fallback, stop/start required", sequence, index)
+        return response
 
 
 publisher = SingleImamPublisher()

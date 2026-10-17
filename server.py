@@ -12,8 +12,7 @@ import torch
 import soundfile as sf
 from fastapi import FastAPI, File, Form, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
-from phase1_broadcast import publisher, PublicationError
+from phase1_broadcast import publisher
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
 
@@ -2527,36 +2526,20 @@ def home():
     }
 
 @app.post("/reset-session")
-def reset_session(publisher_mode: str = Form("unity"), authorization: str = Header(None)):
+def reset_session():
     with model_lock:
-        def reset():
-            tracker.reset()
-            continuous_audio_context.reset()
-            word_progress.reset()
-            return {
-                "success": True,
-                "session_id": continuous_audio_context.session_id,
-                "message": "Quran tracker and audio buffer reset successfully"
-            }
-        try:
-            return publisher.reserve(authorization, publisher_mode, reset)
-        except PublicationError as exc:
-            return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-
-
-@app.post("/close-audio-session")
-def close_audio_session(session_id: str = Form(...), authorization: str = Header(None)):
-    try:
-        return publisher.close(authorization, session_id)
-    except PublicationError as exc:
-        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+        tracker.reset()
+        continuous_audio_context.reset()
+        word_progress.reset()
+        return {
+            "success": True,
+            "session_id": continuous_audio_context.session_id,
+            "message": "Quran tracker and audio buffer reset successfully"
+        }
 
 # 🌟 1. WebSocket Real-time Streaming Endpoint 🌟
 @app.websocket("/ws-stream")
 async def websocket_stream_endpoint(websocket: WebSocket):
-    if publisher.enabled:
-        await websocket.close(code=1008, reason="Legacy audio disabled during single-Imam POC")
-        return
     await websocket.accept()
     print("Client connected to WebSocket Audio Stream!")
 
@@ -2690,31 +2673,13 @@ def transcribe_quran_audio_offline(audio_path):
 
 @app.post("/upload-audio-context")
 async def upload_audio_context(
-    audio: UploadFile = File(...), session_id: str = Form(...),
-    sequence_number: int = Form(...), authorization: str = Header(None),
-):
-    if not publisher.enabled:
-        return await _process_audio_context(audio, session_id, sequence_number)
-    # One admitted upload only. Keep the event loop free for the Stop endpoint.
-    if not publisher.upload_lock.acquire(blocking=False):
-        return JSONResponse(status_code=409, content={"success": False, "error": "One audio request at a time"})
-    try:
-        def process():
-            import asyncio
-            publisher.authorize(authorization, session_id)
-            response = asyncio.run(_process_audio_context(audio, session_id, sequence_number))
-            return publisher.finish(response, session_id, sequence_number)
-        return await run_in_threadpool(process)
-    except PublicationError as exc:
-        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-    finally:
-        publisher.upload_lock.release()
-
-
-async def _process_audio_context(
     audio: UploadFile = File(...),
     session_id: str = Form(...),
     sequence_number: int = Form(...),
+    authorization: str = Header(None),
+    selected_mosque_id: str = Form(""),
+    request_server_publication: bool = Form(False),
+    publish_quran: bool = Form(True),
 ):
     """Append each NEW audio frame once; transcribe the server-side context.
 
@@ -2950,13 +2915,14 @@ async def _process_audio_context(
             response_payload["historical_recovered_word_count"] = sum(
                 m["matched_end_word"] - m["matched_start_word"] for m in messages
                 if m.get("decision") == "INITIAL_RECORDED_EVIDENCE_RECOVERY")
+        # Transport-only handoff after the ORIGINAL processing, under its ORIGINAL lock.
+        publisher.finish(response_payload, session_id, sequence_number, authorization,
+                         selected_mosque_id, request_server_publication, publish_quran)
         state.last_sequence_response = response_payload
         return response_payload
 
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):
-    if publisher.enabled:
-        return JSONResponse(status_code=409, content={"success": False, "error": "Legacy upload disabled during single-Imam POC"})
     request_start = time.perf_counter()
     unique_filename = f"chunk_{uuid.uuid4().hex}.wav"
     temp_audio_path = AUDIO_DIR / unique_filename
