@@ -957,6 +957,12 @@ def install(env, Accepted):
                 self.phrase_acoustic_anchor[self._phrase_identity(key)]=(key,source['audio_context_epoch'],source['inference_window_end_sample'])
                 position+=n
             self.last_full_ayah=path[-1]
+            # Match native _emit's legacy mirror after the validated full path.
+            # Hold diagnostics and legacy endpoints must see the committed lock.
+            legacy = env['tracker']
+            legacy.last_surah, legacy.last_ayah = path[-1]
+            legacy.last_word_end_index = len(db[path[-1]][0])
+            legacy.last_display_text = ' '.join(db[path[-1]][1])
             self._current_progress_messages=self._current_progress_messages+messages
             self._log('EXACT_OPENING_PATH_TRANSITION',path=[list(k) for k in path],source_sequence=source['sequence_number'],independent_acoustic_votes=0)
             return messages
