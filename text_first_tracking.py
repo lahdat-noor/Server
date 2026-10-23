@@ -180,7 +180,10 @@ def install(env, WorkingE):
                 independent_acoustic_verification=False) for j in range(start,stop)]
             m['context_recovery_records']=[dict(canonical_word_index=j,label='CONTEXT_INFERRED',
                 canonical_word=db[key][1][j],observed_in_asr=False,can_prove_spoken=False,
-                authority='E_BOUNDED_CONTEXT_RECOVERY_WITH_ADAPTIVE_SINGLE_WORD_VALIDATION',
+                authority=('E_BOUNDED_TWO_WORD_GAP_VALIDATION' if any(
+                    r.get('gap_kind')=='WITHIN_AYAH_TWO_WORDS' and r['missing_word_index']==j
+                    for r in m.get('adaptive_context_recovery_rules',[])) else
+                    'E_BOUNDED_CONTEXT_RECOVERY_WITH_ADAPTIVE_SINGLE_WORD_VALIDATION'),
                 rules=deepcopy([r for r in self.last_context_gap_candidates+m.get('adaptive_context_recovery_rules',[])+([m['pending_ayah_recovery']] if m.get('pending_ayah_recovery') else [])
                     if (r['surah'],r['ayah'],r['missing_word_index'])==(*key,j)]),
                 context_confirmation=deepcopy(self._source)) for j in sorted(inferred)]
