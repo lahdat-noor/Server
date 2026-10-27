@@ -1,4 +1,5 @@
 """Opt-in, ONE-Imam transport adapter. No recognition or tracking state here."""
+from contextlib import nullcontext
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from broadcast_sessions import registry, SessionError
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from display_contract import publication_metadata
 
 log = logging.getLogger("uvicorn.error.phase1")
 
@@ -95,10 +97,14 @@ class SupabaseREST:
         return self.active_broadcast(owner, mosque)
 
     def publish(self, mosque, text):
+        return self.publish_display(mosque, text, {})
+
+    def publish_display(self, mosque, text, metadata):
         # Logical REST topic has NO realtime: prefix. Match existing PUBLIC join.
         self.request("POST", "/realtime/v1/api/broadcast", body={"messages": [{
             "topic": "mosque-" + mosque, "event": "prayer_packet", "private": False,
-            "payload": {"action": "SHOW_QURAN", "text": text, "currentState": ""}}]})
+            "payload": {"action": "SHOW_QURAN", "text": text, "currentState": "",
+                        **metadata}}]})
 
 
 class SingleImamPublisher:
@@ -108,7 +114,8 @@ class SingleImamPublisher:
         self.backend = backend or SupabaseREST()
         self.sessions = registry if sessions is None else sessions
 
-    def register(self, session_id, current_audio_id, authorization, mosque, broadcast_id, capability):
+    def register(self, session_id, current_audio_id, authorization, mosque, broadcast_id, capability,
+                 admission_guard=None):
         start = time.perf_counter()
         status = "failed"
         try:
@@ -122,7 +129,10 @@ class SingleImamPublisher:
             expiry = self.backend.token_expiry(authorization, owner)
             self.backend.authorize_mosque(owner, mosque)
             exact_id = self.backend.active_broadcast(owner, mosque, broadcast_id)
-            ctx = self.sessions.register(session_id, owner, mosque, exact_id, authorization, capability, expiry)
+            # Remote authorization happens without model/session locks. Recheck
+            # recognition lifetime atomically with local admission afterwards.
+            with admission_guard() if admission_guard is not None else nullcontext():
+                ctx = self.sessions.register(session_id, owner, mosque, exact_id, authorization, capability, expiry)
             status = "registered"
             return {"success": True, "session_id": ctx.audio_id, "mosque_id": ctx.mosque_id,
                     "broadcast_id": ctx.broadcast_id, "expires_at": ctx.expires_at,
@@ -179,7 +189,12 @@ class SingleImamPublisher:
                     report["attempted"] += 1
                     send_start = time.perf_counter()
                     try:
-                        self.backend.publish(ctx.mosque_id, text)
+                        publish_display = getattr(self.backend, 'publish_display', None)
+                        if publish_display is not None:
+                            publish_display(ctx.mosque_id, text, publication_metadata(message))
+                        else:
+                            # Preserve existing two-argument transport adapters.
+                            self.backend.publish(ctx.mosque_id, text)
                         message["publication_owner"] = "server"
                         report["accepted"] += 1
                         log.info("[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)", sequence, index)

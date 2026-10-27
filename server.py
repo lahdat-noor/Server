@@ -1,4 +1,5 @@
 from pathlib import Path
+from contextlib import nullcontext
 import re
 import threading
 import time
@@ -14,6 +15,8 @@ from fastapi import FastAPI, File, Form, Header, UploadFile, WebSocket, WebSocke
 from fastapi.responses import JSONResponse
 from phase1_broadcast import publisher, RequestTimingMiddleware, PublicationError
 from broadcast_sessions import registry, SessionError
+from recognition_sessions import (RecognitionSession, RecognitionSessions,
+    RecognitionSessionError, current_recognition as _bound_recognition)
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
 
@@ -228,14 +231,14 @@ def evaluate_locked_next_ayah_fuzzy_rescue(chunk_text, selected_match):
 
     This cannot create a surah lock, change surahs, or move backward.
     """
-    if selected_match is None or tracker.last_surah is None or tracker.last_ayah is None:
+    if selected_match is None or current_recognition().tracker.last_surah is None or current_recognition().tracker.last_ayah is None:
         return {"accepted": False, "reason": "Fuzzy rescue unavailable without an existing surah lock"}
 
     selected_surah = int(selected_match["surah"])
     selected_ayah = int(selected_match["ayah"])
     base_score = float(selected_match.get("score", 0.0))
 
-    if selected_surah != int(tracker.last_surah) or selected_ayah != int(tracker.last_ayah) + 1:
+    if selected_surah != int(current_recognition().tracker.last_surah) or selected_ayah != int(current_recognition().tracker.last_ayah) + 1:
         return {"accepted": False, "reason": "Fuzzy rescue is limited to the immediate next ayah"}
 
     input_words = normalize_arabic(chunk_text).split()
@@ -560,17 +563,17 @@ def find_reliable_locked_match(chunk_text, candidate_result=None):
     A high fuzzy score on ONE common word does not count as continuity evidence.
     Check allowed nearby ayahs and their existing safety/transition guards.
     """
-    if tracker.last_surah is None or tracker.last_ayah is None:
+    if current_recognition().tracker.last_surah is None or current_recognition().tracker.last_ayah is None:
         return None
     if candidate_result is None:
         candidate_result = locate_verse_from_db(
             chunk_text, min_score=75,
-            allowed_surahs=[tracker.last_surah],
-            min_ayah=max(1, tracker.last_ayah - 5),
-            max_ayah=tracker.last_ayah + MAX_AYAH_CATCH_UP_GAP
+            allowed_surahs=[current_recognition().tracker.last_surah],
+            min_ayah=max(1, current_recognition().tracker.last_ayah - 5),
+            max_ayah=current_recognition().tracker.last_ayah + MAX_AYAH_CATCH_UP_GAP
         )
     for candidate in candidate_result.get("top_candidates", []):
-        if int(candidate["surah"]) != int(tracker.last_surah):
+        if int(candidate["surah"]) != int(current_recognition().tracker.last_surah):
             continue
         score = float(candidate.get("score", 0))
         overlap = int(candidate.get("overlap_count", 0))
@@ -589,25 +592,25 @@ def find_reliable_locked_match(chunk_text, candidate_result=None):
 
 
 def locate_verse_with_tracker_context(transcribed_text, min_score=85):
-    if tracker.pending_candidate_surahs and tracker.last_surah is None:
+    if current_recognition().tracker.pending_candidate_surahs and current_recognition().tracker.last_surah is None:
         pending_result = locate_verse_from_db(
             transcribed_text, min_score=min_score,
-            allowed_surahs=tracker.pending_candidate_surahs, min_ayah=2, max_ayah=4
+            allowed_surahs=current_recognition().tracker.pending_candidate_surahs, min_ayah=2, max_ayah=4
         )
         if pending_result["best_match"] is not None:
             return pending_result
 
-    if tracker.last_surah is not None and tracker.last_ayah is not None:
+    if current_recognition().tracker.last_surah is not None and current_recognition().tracker.last_ayah is not None:
         contextual_result = locate_verse_from_db(
             transcribed_text, min_score=min_score,
-            allowed_surahs=[tracker.last_surah],
-            min_ayah=max(1, tracker.last_ayah - 5),
-            max_ayah=tracker.last_ayah + MAX_AYAH_CATCH_UP_GAP
+            allowed_surahs=[current_recognition().tracker.last_surah],
+            min_ayah=max(1, current_recognition().tracker.last_ayah - 5),
+            max_ayah=current_recognition().tracker.last_ayah + MAX_AYAH_CATCH_UP_GAP
         )
         # Requiring a SAFE, multi-word (or unique-token) local match avoids
         # trapping the reader in the old surah on one ubiquitous word.
         if find_reliable_locked_match(transcribed_text, contextual_result) is not None:
-            tracker.pending_surah_transition = None
+            current_recognition().tracker.pending_surah_transition = None
             return contextual_result
         # A weak/no local match permits discovery, but NOT automatic acceptance.
         return locate_verse_from_db(transcribed_text, min_score=min_score)
@@ -627,7 +630,7 @@ def verify_cross_surah_candidate(chunk_text, selected_match):
     # locate_verse_with_tracker_context() entirely.
     local_match = find_reliable_locked_match(chunk_text)
     if local_match is not None:
-        tracker.pending_surah_transition = None
+        current_recognition().tracker.pending_surah_transition = None
         return False, ("Reliable locked-surah match takes priority: "
                        f"{local_match['surah']}:{local_match['ayah']} "
                        f"score={local_match['score']:.2f}")
@@ -638,7 +641,7 @@ def verify_cross_surah_candidate(chunk_text, selected_match):
             and overlap >= CROSS_SURAH_FAST_MIN_CONSECUTIVE_WORDS
             and consecutive >= CROSS_SURAH_FAST_MIN_CONSECUTIVE_WORDS
             and unique_tokens):
-        tracker.pending_surah_transition = None
+        current_recognition().tracker.pending_surah_transition = None
         return True, ("FAST_CROSS_SURAH_CONFIRM | unique=" + ",".join(unique_tokens)
                       + f" | consecutive={consecutive} | score={score:.2f}")
 
@@ -647,18 +650,18 @@ def verify_cross_surah_candidate(chunk_text, selected_match):
     distinctive = bool(unique_tokens)
     strong = score >= 92 and (overlap >= 3 or (overlap >= 2 and distinctive))
     if not strong:
-        tracker.pending_surah_transition = None
+        current_recognition().tracker.pending_surah_transition = None
         return False, "New-surah evidence insufficient (needs strong distinctive multi-word match)"
 
-    pending = tracker.pending_surah_transition
+    pending = current_recognition().tracker.pending_surah_transition
     if pending and pending["surah"] == target_surah and abs(pending["ayah"] - target_ayah) <= 2:
         fresh_words = words - pending["tokens"]
         candidate_words = set(normalize_arabic(selected_match.get("plain_text", "")).split())
         fresh_evidence = fresh_words & candidate_words
         if fresh_evidence:
-            tracker.pending_surah_transition = None
+            current_recognition().tracker.pending_surah_transition = None
             return True, "DELAYED_CROSS_SURAH_CONFIRM | new non-overlap Quran words"
-    tracker.pending_surah_transition = {
+    current_recognition().tracker.pending_surah_transition = {
         "surah": target_surah, "ayah": target_ayah, "tokens": words
     }
     return False, "New-surah candidate pending independent word evidence"
@@ -666,12 +669,12 @@ def verify_cross_surah_candidate(chunk_text, selected_match):
 
 def hold_current_surah(chunk_text, reason):
     return ensure_message_diagnostics([{
-        "mode": "QURAN", "surah": tracker.last_surah, "ayah": tracker.last_ayah,
+        "mode": "QURAN", "surah": current_recognition().tracker.last_surah, "ayah": current_recognition().tracker.last_ayah,
         "text": None, "display_text": None,
         "decision": "CROSS_SURAH_PENDING_OR_REJECTED", "safety": "DO_NOT_DISPLAY",
-        "last_confirmed_surah": tracker.last_surah,
-        "last_confirmed_ayah": tracker.last_ayah,
-        "last_confirmed_text": tracker.last_display_text,
+        "last_confirmed_surah": current_recognition().tracker.last_surah,
+        "last_confirmed_ayah": current_recognition().tracker.last_ayah,
+        "last_confirmed_text": current_recognition().tracker.last_display_text,
         "safety_reason": reason, "tracker_reason": "Previous Quran position preserved"
     }], chunk_text)
 
@@ -1028,22 +1031,22 @@ class SequentialTracker:
             "display_text": self.last_display_text
         }
 
-tracker = SequentialTracker(max_forward_jump=1, resync_score=98)
+
 
 def process_quran_opening(chunk_text):
-    if tracker.last_surah is not None:
+    if current_recognition().tracker.last_surah is not None:
         return None  # Opening letters must not bypass a locked surah.
     canonical_opening = detect_quran_opening(chunk_text)
     if canonical_opening is None:
         return None
 
     if canonical_opening == "حم عسق":
-        tracker.last_surah = 42
-        tracker.last_ayah = 2
-        tracker.last_display_text = "عٓسٓقٓ"
-        tracker.last_word_end_index = None
-        tracker.clear_pending_opening()
-        tracker.clear_pending_initial_match()
+        current_recognition().tracker.last_surah = 42
+        current_recognition().tracker.last_ayah = 2
+        current_recognition().tracker.last_display_text = "عٓسٓقٓ"
+        current_recognition().tracker.last_word_end_index = None
+        current_recognition().tracker.clear_pending_opening()
+        current_recognition().tracker.clear_pending_initial_match()
 
         return [
             {
@@ -1061,15 +1064,15 @@ def process_quran_opening(chunk_text):
         ]
 
     if canonical_opening == "عسق":
-        if tracker.pending_opening != "حم" or 42 not in tracker.pending_candidate_surahs:
+        if current_recognition().tracker.pending_opening != "حم" or 42 not in current_recognition().tracker.pending_candidate_surahs:
             return None
 
-        tracker.last_surah = 42
-        tracker.last_ayah = 2
-        tracker.last_display_text = "عٓسٓقٓ"
-        tracker.last_word_end_index = None
-        tracker.clear_pending_opening()
-        tracker.clear_pending_initial_match()
+        current_recognition().tracker.last_surah = 42
+        current_recognition().tracker.last_ayah = 2
+        current_recognition().tracker.last_display_text = "عٓسٓقٓ"
+        current_recognition().tracker.last_word_end_index = None
+        current_recognition().tracker.clear_pending_opening()
+        current_recognition().tracker.clear_pending_initial_match()
 
         return [{
             "mode": "QURAN", "surah": 42, "surah_name": "الشورى", "ayah": 2,
@@ -1086,7 +1089,7 @@ def process_quran_opening(chunk_text):
     display_text = opening_info["display"]
 
     if len(candidate_surahs) > 1:
-        tracker.set_pending_opening(canonical_opening, candidate_surahs)
+        current_recognition().tracker.set_pending_opening(canonical_opening, candidate_surahs)
         return [{
             "mode": "QURAN", "surah": None, "ayah": 1,
             "text": display_text, "display_text": display_text, "canonical_text": display_text,
@@ -1095,12 +1098,12 @@ def process_quran_opening(chunk_text):
         }]
 
     confirmed_surah = candidate_surahs[0]
-    tracker.last_surah = confirmed_surah
-    tracker.last_ayah = 1
-    tracker.last_display_text = display_text
-    tracker.last_word_end_index = None
-    tracker.clear_pending_opening()
-    tracker.clear_pending_initial_match()
+    current_recognition().tracker.last_surah = confirmed_surah
+    current_recognition().tracker.last_ayah = 1
+    current_recognition().tracker.last_display_text = display_text
+    current_recognition().tracker.last_word_end_index = None
+    current_recognition().tracker.clear_pending_opening()
+    current_recognition().tracker.clear_pending_initial_match()
 
     surah_rows = quran_df[quran_df["sora"] == confirmed_surah]
     surah_name = surah_rows.iloc[0]["sora_name_ar"] if not surah_rows.empty else None
@@ -1120,9 +1123,9 @@ def select_current_ayah(locator_result, min_score=80, chunk_text=""):
     if not candidates:
         return None
 
-    if tracker.pending_candidate_surahs:
+    if current_recognition().tracker.pending_candidate_surahs:
         pending_candidates = [
-            c for c in candidates if c["surah"] in tracker.pending_candidate_surahs
+            c for c in candidates if c["surah"] in current_recognition().tracker.pending_candidate_surahs
         ]
         if pending_candidates:
             pending_candidates = sorted(pending_candidates, key=lambda item: (item["score"], item["overlap_count"]), reverse=True)
@@ -1130,8 +1133,8 @@ def select_current_ayah(locator_result, min_score=80, chunk_text=""):
             if best_pending["score"] >= 75:
                 return best_pending
 
-    if tracker.last_surah is not None:
-        locked_candidates = [c for c in candidates if c["surah"] == tracker.last_surah]
+    if current_recognition().tracker.last_surah is not None:
+        locked_candidates = [c for c in candidates if c["surah"] == current_recognition().tracker.last_surah]
         if locked_candidates:
             locked_candidates = sorted(locked_candidates, key=lambda item: (item["score"], item["overlap_count"]), reverse=True)
             reliable_local = find_reliable_locked_match(
@@ -1152,19 +1155,19 @@ def contextual_safety_gate(selected_match, strict_score=85, context_score=75, re
     ayah = selected_match["ayah"]
     overlap_count = int(selected_match.get("overlap_count", 0))
 
-    if tracker.pending_candidate_surahs and surah in tracker.pending_candidate_surahs:
+    if current_recognition().tracker.pending_candidate_surahs and surah in current_recognition().tracker.pending_candidate_surahs:
         if score >= context_score and overlap_count >= 1:
             return {"decision": "SAFE_TO_DISPLAY", "reason": f"Match confirmed by pending Quran opening, score={score}", "best_score": score}
         return {"decision": "DO_NOT_DISPLAY", "reason": f"Pending opening needs stronger evidence, score={score}", "best_score": score}
 
-    if tracker.last_surah is None:
+    if current_recognition().tracker.last_surah is None:
         if score >= 80 and overlap_count >= 1:
             return {"decision": "SAFE_TO_DISPLAY", "reason": f"First match accepted with evidence, score={score}", "best_score": score}
         return {"decision": "DO_NOT_DISPLAY", "reason": f"First match rejected: score={score}, overlap={overlap_count}", "best_score": score}
 
-    if surah == tracker.last_surah:
-        ayah_diff = ayah - tracker.last_ayah
-        if 0 <= ayah_diff <= tracker.max_forward_jump and score >= context_score and overlap_count >= 1:
+    if surah == current_recognition().tracker.last_surah:
+        ayah_diff = ayah - current_recognition().tracker.last_ayah
+        if 0 <= ayah_diff <= current_recognition().tracker.max_forward_jump and score >= context_score and overlap_count >= 1:
             return {"decision": "SAFE_TO_DISPLAY", "reason": f"Contextual safe match: same surah, score={score}", "best_score": score}
 
         if 2 <= ayah_diff <= MAX_AYAH_CATCH_UP_GAP and score >= strict_score and overlap_count >= 1:
@@ -1223,23 +1226,23 @@ def process_chunk_text(chunk_text):
     # chunk.  Before the first surah is locked, strip only that known prefix.
     # If the chunk contains nothing except the repeated tail, HOLD instead of
     # searching the Quran and accidentally locking onto Al-Fatiha.
-    if tracker.last_surah is None and tracker.post_basmala_guard_remaining > 0:
+    if current_recognition().tracker.last_surah is None and current_recognition().tracker.post_basmala_guard_remaining > 0:
         cleaned_text, stripped_tail, stripped_prefix = strip_post_basmala_overlap(raw_chunk_text)
-        tracker.post_basmala_guard_remaining = max(0, tracker.post_basmala_guard_remaining - 1)
+        current_recognition().tracker.post_basmala_guard_remaining = max(0, current_recognition().tracker.post_basmala_guard_remaining - 1)
 
         if stripped_tail:
             print(
                 f"[POST_BASMALA_GUARD] stripped={stripped_prefix!r} "
-                f"remaining={cleaned_text!r} guard_left={tracker.post_basmala_guard_remaining}"
+                f"remaining={cleaned_text!r} guard_left={current_recognition().tracker.post_basmala_guard_remaining}"
             )
 
             if not cleaned_text:
                 return ensure_message_diagnostics([{
                     "mode": "QURAN", "surah": None, "ayah": None, "text": None,
                     "decision": "POST_BASMALA_TAIL_HOLD", "safety": "DO_NOT_DISPLAY",
-                    "last_confirmed_surah": tracker.last_surah,
-                    "last_confirmed_ayah": tracker.last_ayah,
-                    "last_confirmed_text": tracker.last_display_text,
+                    "last_confirmed_surah": current_recognition().tracker.last_surah,
+                    "last_confirmed_ayah": current_recognition().tracker.last_ayah,
+                    "last_confirmed_text": current_recognition().tracker.last_display_text,
                     "safety_reason": "Repeated basmala tail removed from overlapped chunk",
                     "tracker_reason": "Tracker remains unlocked; waiting for Quran content after basmala"
                 }], raw_chunk_text)
@@ -1247,12 +1250,12 @@ def process_chunk_text(chunk_text):
             # A real ayah started in the same overlapped WAV after the repeated
             # basmala tail.  Search only the new Quran content.
             chunk_text = cleaned_text
-            tracker.post_basmala_guard_remaining = 0
+            current_recognition().tracker.post_basmala_guard_remaining = 0
         else:
             # First non-basmala-tail evidence after the basmala: process it
             # normally and end the temporary guard.
             chunk_text = raw_chunk_text
-            tracker.post_basmala_guard_remaining = 0
+            current_recognition().tracker.post_basmala_guard_remaining = 0
     else:
         chunk_text = raw_chunk_text
 
@@ -1261,9 +1264,9 @@ def process_chunk_text(chunk_text):
 
         # A basmala itself must never lock a surah.  It also invalidates any
         # weak pending evidence that came before it (for example from takbir).
-        if tracker.last_surah is None:
-            tracker.clear_pending_initial_match()
-            tracker.post_basmala_guard_remaining = POST_BASMALA_GUARD_CHUNKS
+        if current_recognition().tracker.last_surah is None:
+            current_recognition().tracker.clear_pending_initial_match()
+            current_recognition().tracker.post_basmala_guard_remaining = POST_BASMALA_GUARD_CHUNKS
 
         return [{
             "mode": "QURAN", "surah": None, "ayah": None, "text": basmala_text,
@@ -1283,15 +1286,15 @@ def process_chunk_text(chunk_text):
         selected = short_matches[0]
         display_phrase = clean_display_text_for_recitation(selected["display_text"], chunk_text)
 
-        previous_surah = tracker.last_surah
-        previous_ayah = tracker.last_ayah
+        previous_surah = current_recognition().tracker.last_surah
+        previous_ayah = current_recognition().tracker.last_ayah
 
         cross_confirmed = False
         if previous_surah is not None and selected["surah"] != previous_surah:
             cross_confirmed, reason = verify_cross_surah_candidate(chunk_text, selected)
             if not cross_confirmed:
                 return hold_current_surah(chunk_text, reason)
-        tracker_result = tracker.check_transition(
+        tracker_result = current_recognition().tracker.check_transition(
             selected, "SAFE_TO_DISPLAY", display_phrase, evidence_text=chunk_text,
             cross_surah_confirmed=cross_confirmed
         )
@@ -1307,10 +1310,10 @@ def process_chunk_text(chunk_text):
                 surah=selected["surah"], from_ayah=previous_ayah, to_ayah=selected["ayah"]
             )
             if catch_up_messages:
-                tracker.last_surah = selected["surah"]
-                tracker.last_ayah = selected["ayah"]
-                tracker.last_display_text = catch_up_messages[-1]["text"]
-                tracker.last_word_end_index = len(selected["display_text"].split())
+                current_recognition().tracker.last_surah = selected["surah"]
+                current_recognition().tracker.last_ayah = selected["ayah"]
+                current_recognition().tracker.last_display_text = catch_up_messages[-1]["text"]
+                current_recognition().tracker.last_word_end_index = len(selected["display_text"].split())
 
                 for message in catch_up_messages:
                     message["score"] = selected["score"]
@@ -1333,7 +1336,7 @@ def process_chunk_text(chunk_text):
         message["tracker_reason"] = tracker_result.get("reason", "")
         return [message]
 
-    if len(short_matches) > 1 and tracker.last_surah is not None:
+    if len(short_matches) > 1 and current_recognition().tracker.last_surah is not None:
         return hold_current_surah(chunk_text, "Ambiguous short Quran text while surah is locked")
 
     if len(short_matches) > 1:
@@ -1350,13 +1353,13 @@ def process_chunk_text(chunk_text):
         return ensure_message_diagnostics([{
             "mode": "QURAN", "surah": None, "ayah": None, "text": None,
             "decision": "NO_CANDIDATES_KEEP_LAST", "safety": "DO_NOT_DISPLAY",
-            "last_confirmed_surah": tracker.last_surah, "last_confirmed_ayah": tracker.last_ayah,
-            "last_confirmed_text": tracker.last_display_text, "safety_reason": "No candidate passed filters",
+            "last_confirmed_surah": current_recognition().tracker.last_surah, "last_confirmed_ayah": current_recognition().tracker.last_ayah,
+            "last_confirmed_text": current_recognition().tracker.last_display_text, "safety_reason": "No candidate passed filters",
             "tracker_reason": "Tracker state preserved"
         }], chunk_text)
 
     cross_confirmed = False
-    if tracker.last_surah is not None and selected["surah"] != tracker.last_surah:
+    if current_recognition().tracker.last_surah is not None and selected["surah"] != current_recognition().tracker.last_surah:
         cross_confirmed, reason = verify_cross_surah_candidate(chunk_text, selected)
         if not cross_confirmed:
             return hold_current_surah(chunk_text, reason)
@@ -1368,16 +1371,16 @@ def process_chunk_text(chunk_text):
     # version.  Once a surah is locked, the existing contextual tracker below
     # continues to behave exactly as before.
     initial_lock_result = None
-    if tracker.last_surah is None and not tracker.pending_candidate_surahs:
+    if current_recognition().tracker.last_surah is None and not current_recognition().tracker.pending_candidate_surahs:
         initial_lock_result = evaluate_initial_lock_evidence(
             chunk_text,
             selected,
-            pending_match=tracker.pending_initial_match,
+            pending_match=current_recognition().tracker.pending_initial_match,
             top_candidates=locator_result.get("top_candidates", []),
         )
 
         if initial_lock_result["status"] == "PENDING":
-            tracker.set_pending_initial_match(selected, chunk_text)
+            current_recognition().tracker.set_pending_initial_match(selected, chunk_text)
             print(
                 f"[QURAN_INITIAL_PENDING] surah={selected['surah']} ayah={selected['ayah']} "
                 f"score={selected['score']:.2f} overlap={selected.get('overlap_count', 0)} | "
@@ -1402,7 +1405,7 @@ def process_chunk_text(chunk_text):
         if initial_lock_result["status"] == "REJECT":
             # If the next useful chunk disagrees with a previous pending candidate,
             # do not keep stale evidence around indefinitely.
-            tracker.clear_pending_initial_match()
+            current_recognition().tracker.clear_pending_initial_match()
             print(
                 f"[QURAN_INITIAL_REJECT] surah={selected['surah']} ayah={selected['ayah']} "
                 f"score={selected['score']:.2f} overlap={selected.get('overlap_count', 0)} | "
@@ -1469,9 +1472,9 @@ def process_chunk_text(chunk_text):
     official_word_count = len(official_words)
     is_long_ayah = official_word_count > 10
 
-    previous_surah = tracker.last_surah
-    previous_ayah = tracker.last_ayah
-    previous_word_end = tracker.last_word_end_index
+    previous_surah = current_recognition().tracker.last_surah
+    previous_ayah = current_recognition().tracker.last_ayah
+    previous_word_end = current_recognition().tracker.last_word_end_index
 
     display_start = None
     display_end = None
@@ -1516,7 +1519,7 @@ def process_chunk_text(chunk_text):
             display_phrase = " ".join(official_words[catch_up_start:catch_up_end])
             word_catch_up = True
 
-    tracker_result = tracker.check_transition(
+    tracker_result = current_recognition().tracker.check_transition(
         selected, safety_result["decision"], display_phrase, evidence_text=chunk_text,
         cross_surah_confirmed=cross_confirmed
     )
@@ -1532,10 +1535,10 @@ def process_chunk_text(chunk_text):
             surah=selected["surah"], from_ayah=previous_ayah, to_ayah=selected["ayah"]
         )
         if catch_up_messages:
-            tracker.last_surah = selected["surah"]
-            tracker.last_ayah = selected["ayah"]
-            tracker.last_display_text = catch_up_messages[-1]["text"]
-            tracker.last_word_end_index = len(selected["display_text"].split())
+            current_recognition().tracker.last_surah = selected["surah"]
+            current_recognition().tracker.last_ayah = selected["ayah"]
+            current_recognition().tracker.last_display_text = catch_up_messages[-1]["text"]
+            current_recognition().tracker.last_word_end_index = len(selected["display_text"].split())
 
             for message in catch_up_messages:
                 message["score"] = selected["score"]
@@ -1560,10 +1563,10 @@ def process_chunk_text(chunk_text):
             )
 
             if multi_ayah_messages:
-                tracker.last_surah = selected["surah"]
-                tracker.last_ayah = final_confirmed_ayah
-                tracker.last_display_text = multi_ayah_messages[-1]["text"]
-                tracker.last_word_end_index = None
+                current_recognition().tracker.last_surah = selected["surah"]
+                current_recognition().tracker.last_ayah = final_confirmed_ayah
+                current_recognition().tracker.last_display_text = multi_ayah_messages[-1]["text"]
+                current_recognition().tracker.last_word_end_index = None
 
                 for message in multi_ayah_messages:
                     message["decision"] = "MULTI_AYAH_CHUNK_DISPLAY"
@@ -1578,9 +1581,9 @@ def process_chunk_text(chunk_text):
 
     if final_safety == "SAFE_TO_DISPLAY" and is_long_ayah and display_end is not None:
         if previous_surah == selected["surah"] and previous_ayah == selected["ayah"]:
-            tracker.last_word_end_index = max(previous_word_end or 0, display_end)
+            current_recognition().tracker.last_word_end_index = max(previous_word_end or 0, display_end)
         else:
-            tracker.last_word_end_index = display_end
+            current_recognition().tracker.last_word_end_index = display_end
 
     message = build_quran_json(
         selected, tracker_result["display_text"], final_safety, tracker_result["tracker_decision"],
@@ -1658,7 +1661,7 @@ from audio_context import (
 
 
 
-continuous_audio_context = ContinuousAudioContext()
+
 
 
 def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_number):
@@ -1675,7 +1678,7 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
     # EMPTY for a clearly spoken basmala. A conservative acoustic fallback is
     # permitted only before any surah lock, and only when there is a recent
     # substantial speech island (never on RMS alone).
-    if word_progress.surah is not None:
+    if current_recognition().word_progress.surah is not None:
         return None
     text_cue = has_partial_basmala_cue(first_transcription)
     empty_cue = (not normalize_arabic(first_transcription).strip() and
@@ -1690,9 +1693,9 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
             int(BASMALA_RECOVERY_MIN_NEW_AUDIO_SECONDS * AUDIO_CONTEXT_SAMPLE_RATE)):
         return None
     # Do not reuse sound that has already yielded a displayed basmala.
-    if (word_progress.last_basmala_epoch == state.context_epoch and
+    if (current_recognition().word_progress.last_basmala_epoch == state.context_epoch and
             state.inference_window_start_sample <
-            word_progress.last_basmala_window_end_sample):
+            current_recognition().word_progress.last_basmala_window_end_sample):
         return None
     candidate = select_recent_speech_island(state.samples)
     if candidate is None:
@@ -1877,11 +1880,11 @@ class QuranWordProgress:
         if previous is None or previous[0] == key:
             return True
         _, prior_epoch, prior_window_end = previous
-        if prior_epoch != continuous_audio_context.context_epoch:
+        if prior_epoch != current_recognition().continuous_audio_context.context_epoch:
             return True
-        if continuous_audio_context.inference_window_start_sample <= prior_window_end:
+        if current_recognition().continuous_audio_context.inference_window_start_sample <= prior_window_end:
             print(f"[REPEATED_PHRASE_HOLD] candidate={key} reused={previous[0]} "
-                  f"window_start={continuous_audio_context.inference_window_start_sample} "
+                  f"window_start={current_recognition().continuous_audio_context.inference_window_start_sample} "
                   f"prior_end={prior_window_end}")
             return False
         return True
@@ -2123,7 +2126,7 @@ class QuranWordProgress:
             # committed the left anchor. At least one fresh transport packet
             # must have arrived; no forced waiting or extra model call is added.
             prior_anchor = self.phrase_acoustic_anchor.get(self._phrase_identity(left_verse))
-            state = continuous_audio_context
+            state = current_recognition().continuous_audio_context
             if prior_anchor is None or prior_anchor[0] != left_verse:
                 return None
             # The normal ayah-boundary silence handler may safely reset the
@@ -2287,17 +2290,17 @@ class QuranWordProgress:
         pending.difference_update(new_positions)
         self.last_emitted_offset[key] = new_positions[-1]
         self.phrase_acoustic_anchor[self._phrase_identity(key)] = (
-            key, continuous_audio_context.context_epoch,
-            len(continuous_audio_context.samples))
+            key, current_recognition().continuous_audio_context.context_epoch,
+            len(current_recognition().continuous_audio_context.samples))
         output.append(self._message_for(
             key, new_positions[0], new_positions[-1] + 1,
             original_transcript, decision))
         if len(previous) == len(AYAH_WORDS[key][0]):
             self.last_full_ayah = key
-        tracker.last_surah = key[0]
-        tracker.last_ayah = key[1]
-        tracker.last_word_end_index = new_positions[-1] + 1
-        tracker.last_display_text = " ".join(AYAH_WORDS[key][1])
+        current_recognition().tracker.last_surah = key[0]
+        current_recognition().tracker.last_ayah = key[1]
+        current_recognition().tracker.last_word_end_index = new_positions[-1] + 1
+        current_recognition().tracker.last_display_text = " ".join(AYAH_WORDS[key][1])
         print(f"[WORD_CONTIGUOUS_EMIT] verse={key} offsets={new_positions}")
         return output
 
@@ -2309,7 +2312,7 @@ class QuranWordProgress:
         the NEW inference window no longer overlaps the previous display's
         audio. Genuine rapid repeats may therefore be conservatively held.
         """
-        state = continuous_audio_context
+        state = current_recognition().continuous_audio_context
         if (self.last_basmala_epoch == state.context_epoch and
                 state.inference_window_start_sample <
                 self.last_basmala_window_end_sample):
@@ -2342,7 +2345,7 @@ class QuranWordProgress:
         if not words:
             return []
 
-        # Recognize the full basmala BEFORE the Quran verse tracker. The
+        # Recognize the full basmala BEFORE the Quran verse current_recognition().tracker. The
         # phrase may occur alone or together with the next Quran verse.
         # Retain the order of any real Quran words before/after the phrase.
         for phrase in ("بسم الله الرحمن الرحيم", "بسم الله الرحمان الرحيم"):
@@ -2358,7 +2361,7 @@ class QuranWordProgress:
         # A partial tail of a recently displayed basmala is not enough to
         # start Al-Fatiha. The guard ends once the previous acoustic view is
         # no longer part of the current inference window.
-        state = continuous_audio_context
+        state = current_recognition().continuous_audio_context
         if (self.surah is None and
                 self.last_basmala_epoch == state.context_epoch and
                 state.inference_window_start_sample <
@@ -2380,7 +2383,7 @@ class QuranWordProgress:
             first_lock_is_short_opening = (first[1] == 1 and
                                            len(AYAH_WORDS[first][0]) == 1)
             self.surah, self.ayah = first
-            tracker.last_surah, tracker.last_ayah = first
+            current_recognition().tracker.last_surah, current_recognition().tracker.last_ayah = first
             print(f"[WORD_LOCK] surah={first[0]} ayah={first[1]}")
             # Initial lock may land on verse 2 when verse 1 has a single word.
             # Recover it only if the SAME decoded audio explicitly contains
@@ -2501,19 +2504,72 @@ INITIAL_LOCK_EVIDENCE_RECOVERY = True  # Enable only for an approved controlled 
 from initial_lock_recovery import install as _install_initial_lock_recovery
 from integrated_tracking import install as _install_integrated_tracking
 from text_first_tracking import install as _install_text_first_tracking
-word_progress = (_install_text_first_tracking(globals(), _install_integrated_tracking(globals(),
-    _install_initial_lock_recovery(globals())))()
-    if INITIAL_LOCK_EVIDENCE_RECOVERY else QuranWordProgress())
+def _create_recognition_session():
+    session = RecognitionSession(
+        SequentialTracker(max_forward_jump=1, resync_score=98), ContinuousAudioContext())
+    # Build the installer chain PER SESSION: IntegratedQuranTracker captures an
+    # AdaptiveSingleWordRecovery instance (including a mutable cache) in a closure.
+    env = {name: globals()[name] for name in (
+        'AYAH_LOOKUP', 'AYAH_WORDS', 'QURAN_TOKEN_POSITION_INDEX',
+        'ENABLE_SINGLE_WORD_CONTEXT_BACKFILL',
+        'ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS', 'QuranWordProgress',
+        'ayah_evidence', 'contains_basmala', 'normalize_arabic',
+        'strip_post_basmala_overlap')}
+    env.update(tracker=session.tracker,
+               continuous_audio_context=session.continuous_audio_context)
+    session.environment = env
+    with session.activate():
+        cls = (_install_text_first_tracking(env, _install_integrated_tracking(env,
+            _install_initial_lock_recovery(env)))
+            if INITIAL_LOCK_EVIDENCE_RECOVERY else QuranWordProgress)
+        session.word_progress = cls()
+    env['word_progress'] = session.word_progress
+    return session
+
+
+recognition_sessions = RecognitionSessions(_create_recognition_session)
+# Identifier-free legacy routes retain a separate compatibility context. It is
+# never selected as a fallback for a missing/invalid contextual session ID.
+legacy_recognition = _create_recognition_session()
+# Preserve identifier-free legacy route implementations and their global names.
+tracker = legacy_recognition.tracker
+continuous_audio_context = legacy_recognition.continuous_audio_context
+word_progress = legacy_recognition.word_progress
+
+
+def current_recognition():
+    try:
+        return _bound_recognition()
+    except RuntimeError:
+        # Only identifier-free legacy helpers use this context. Contextual routes
+        # validate their explicit session ID before entering any recognition code.
+        return legacy_recognition
+
+
+
+def _recognition_is_protected(session_id):
+    ctx = registry.find(session_id)
+    if ctx is None:
+        return False
+    with ctx.lock:
+        registry._expire(ctx)
+        return (ctx.state == 'active' or (ctx.state == 'stopped' and
+                time.monotonic() < ctx.lease_until and time.time() < ctx.expires_at))
+
+
+def _cleanup_recognition_sessions():
+    registry.cleanup()
+    return recognition_sessions.cleanup(_recognition_is_protected)
 
 
 def audio_context_hold(decision, reason, transcription=""):
     return ensure_message_diagnostics([{
-        "mode": "QURAN", "surah": tracker.last_surah,
-        "ayah": tracker.last_ayah, "text": None, "display_text": None,
+        "mode": "QURAN", "surah": current_recognition().tracker.last_surah,
+        "ayah": current_recognition().tracker.last_ayah, "text": None, "display_text": None,
         "decision": decision, "safety": "DO_NOT_DISPLAY",
-        "last_confirmed_surah": tracker.last_surah,
-        "last_confirmed_ayah": tracker.last_ayah,
-        "last_confirmed_text": tracker.last_display_text,
+        "last_confirmed_surah": current_recognition().tracker.last_surah,
+        "last_confirmed_ayah": current_recognition().tracker.last_ayah,
+        "last_confirmed_text": current_recognition().tracker.last_display_text,
         "safety_reason": reason,
         "tracker_reason": "Existing Quran position preserved"
     }], transcription)
@@ -2531,21 +2587,36 @@ def home():
 def reset_session(authorization: str = Header(None),
                   x_quran_session: str = Header(None),
                   quran_previous_session_id: str = Form("")):
+    previous = quran_previous_session_id if isinstance(quran_previous_session_id, str) else ""
     with model_lock:
         try:
-            registry.prepare_reset(quran_previous_session_id, authorization, x_quran_session,
-                                   continuous_audio_context.session_id)
-        except SessionError as exc:
+            if previous:
+                # Validate recognition proof before touching publication state.
+                # Hold this session across retirement, excluding a registration
+                # that finishes remote authorization while reset is in progress.
+                recognition_sessions.require_reset_proof(previous, x_quran_session)
+            with (recognition_sessions.use(previous) if previous else nullcontext()):
+                registry.prepare_reset(previous, authorization, x_quran_session, previous or None)
+                registry.cleanup()
+                recognition_sessions.cleanup(
+                    lambda sid: sid == previous or _recognition_is_protected(sid))
+                session = recognition_sessions.create(replace_id=previous or None)
+                session.capability = registry.create_audio(session.session_id)
+                if not previous:
+                    # Compatibility only: an identifier-free legacy reset never
+                    # touches any existing identified recognition session.
+                    with legacy_recognition.lock, legacy_recognition.activate():
+                        legacy_recognition.tracker.reset()
+                        legacy_recognition.continuous_audio_context.reset()
+                        legacy_recognition.word_progress.reset()
+                return {
+                    "success": True,
+                    "session_id": session.session_id,
+                    "publishing_token": session.capability,
+                    "message": "Quran tracker and audio buffer reset successfully"
+                }
+        except (SessionError, RecognitionSessionError) as exc:
             return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-        tracker.reset()
-        continuous_audio_context.reset()
-        word_progress.reset()
-        return {
-            "success": True,
-            "session_id": continuous_audio_context.session_id,
-            "publishing_token": registry.create_audio(continuous_audio_context.session_id),
-            "message": "Quran tracker and audio buffer reset successfully"
-        }
 
 
 @app.post("/register-broadcast")
@@ -2553,10 +2624,11 @@ def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Fo
                        broadcast_session_id: str = Form(...), authorization: str = Header(None),
                        x_quran_session: str = Header(None)):
     try:
-        with model_lock:
-            return publisher.register(session_id, continuous_audio_context.session_id, authorization,
-                                      selected_mosque_id, broadcast_session_id, x_quran_session)
-    except (PublicationError, SessionError) as exc:
+        recognition_sessions.get(session_id)
+        return publisher.register(session_id, session_id, authorization,
+                                  selected_mosque_id, broadcast_session_id, x_quran_session,
+                                  admission_guard=lambda: recognition_sessions.use(session_id))
+    except (PublicationError, SessionError, RecognitionSessionError) as exc:
         return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
 
 
@@ -2750,225 +2822,235 @@ async def upload_audio_context(
         return JSONResponse(status_code=400, content={"success": False, "error": "No audio samples"})
     # The Unity queue is sequential; holding model_lock serializes matching and
     # prevents reset-session from racing with a transcription.
-    with model_lock:
-        state = continuous_audio_context
-        if session_id != state.session_id:
-            return JSONResponse(status_code=409, content={
-                "success": False,
-                "error": "Stale audio session_id: reset and start a new broadcast"
-            })
-        try:
-            registry.guard_audio(session_id, authorization, x_quran_session)
-        except SessionError as exc:
-            return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-        # Idempotency: a retry must not append duplicate audio or repeat Quran
-        # transitions. Return the previous successful JSON for the same sequence.
-        if (sequence_number == state.next_sequence - 1
-                and state.last_sequence_response is not None):
-            return state.last_sequence_response
-        if sequence_number != state.next_sequence:
-            return JSONResponse(status_code=409, content={
-                "success": False,
-                "error": f"Expected sequence {state.next_sequence}, received {sequence_number}"
-            })
-        state.next_sequence += 1
-        complete_context = state.append(samples)
-        new_rms = float(np.sqrt(np.mean(np.square(samples))))
-        context_seconds = len(complete_context) / AUDIO_CONTEXT_SAMPLE_RATE
-        # Always initialize per-request metadata. Silent requests do not call ASR.
-        state.inference_window_start_sample = 0
-        state.inference_window_length_samples = 0
-        state.inference_window_mode = "SILENCE_SKIPPED"
-        state.truncated_inference = False
-        inference_seconds = 0.0
-        primary_inference_seconds = 0.0
-        recovery_inference_seconds = 0.0
-        recovery_used = False
-        recovery_trigger = None
-        recovery_window_start_seconds = None
-        recovery_window_seconds = None
-        primary_transcription = ""
-        transcription = ""
-        decision = ""
-        asr_error = None
-
-        # Every incoming packet is already appended, including SILENCE and
-        # audio for which FastConformer previously returned EMPTY.
-        # We may skip a *silent-only inference*, but never drop that audio.
-        if new_rms < SILENCE_RMS_THRESHOLD:
-            messages = audio_context_hold(
-                "AUDIO_CONTEXT_SILENCE", "Silent packet stored; Quran state preserved")
-            decision = "AUDIO_CONTEXT_SILENCE"
-        else:
-            temp_path = AUDIO_DIR / f"context_{uuid.uuid4().hex}.wav"
+    try:
+        with model_lock, recognition_sessions.use(session_id):
+            state = current_recognition().continuous_audio_context
+            if session_id != state.session_id:
+                return JSONResponse(status_code=409, content={
+                    "success": False,
+                    "error": "Stale audio session_id: reset and start a new broadcast"
+                })
             try:
-                inference_audio = state.inference_audio()
-                if state.truncated_inference:
-                    print(f"[ROLLING_ASR_WINDOW] seq={sequence_number} "
-                          f"mode={state.inference_window_mode} "
-                          f"start={state.inference_window_start_sample / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
-                          f"duration={len(inference_audio) / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
-                          f"retained_source={context_seconds:.2f}s")
-                sf.write(str(temp_path), inference_audio, AUDIO_CONTEXT_SAMPLE_RATE,
-                         subtype="PCM_16")
-                asr_start = time.perf_counter()
-                with torch.inference_mode():
-                    hypotheses = recognizer_model.transcribe([str(temp_path)])
-                inference_seconds = time.perf_counter() - asr_start
-                if hypotheses:
-                    hypothesis = hypotheses[0]
-                    if isinstance(hypothesis, list) and hypothesis:
-                        hypothesis = hypothesis[0]
-                    transcription = str(
-                        hypothesis.text if hasattr(hypothesis, "text") else hypothesis
-                    ).strip()
-            except Exception as exception:
-                asr_error = str(exception)
-                print(f"[AYAH_CONTEXT_ASR_ERROR] seq={sequence_number}: {asr_error}")
-            finally:
-                try:
-                    temp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            # Do not change the normal ASR window or Quran word tracker.
-            # Only a strong *partial* basmala cue before the initial Quran lock
-            # activates an optional retry on the last isolated speech island.
-            primary_transcription = transcription
-            primary_inference_seconds = inference_seconds
-            if asr_error is None:
-                rescue = attempt_basmala_acoustic_recovery(
-                    state, primary_transcription, sequence_number)
-                if rescue is not None:
-                    recovery_trigger = ("PARTIAL_TEXT" if has_partial_basmala_cue(primary_transcription)
-                                        else "EMPTY_ISOLATED_SPEECH")
-                    recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
-                    inference_seconds += recovery_inference_seconds
-                    recovery_window_start_seconds = round(recovery_start, 3)
-                    recovery_window_seconds = round(recovery_duration, 3)
-                    if contains_basmala(recovered):
-                        # The secondary ASR itself must contain ALL four words.
-                        # Actual display still passes the existing v3 tracker.
-                        transcription = recovered
-                        recovery_used = True
-            norm = normalize_arabic(transcription) if transcription else ""
-            if asr_error is not None:
+                registry.guard_audio(session_id, authorization, x_quran_session,
+                                     mosque=selected_mosque_id or None)
+            except SessionError as exc:
+                return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+            # Idempotency: a retry must not append duplicate audio or repeat Quran
+            # transitions. Return the previous successful JSON for the same sequence.
+            if (sequence_number == state.next_sequence - 1
+                    and state.last_sequence_response is not None):
+                return state.last_sequence_response
+            if sequence_number != state.next_sequence:
+                return JSONResponse(status_code=409, content={
+                    "success": False,
+                    "error": f"Expected sequence {state.next_sequence}, received {sequence_number}"
+                })
+            state.next_sequence += 1
+            complete_context = state.append(samples)
+            new_rms = float(np.sqrt(np.mean(np.square(samples))))
+            context_seconds = len(complete_context) / AUDIO_CONTEXT_SAMPLE_RATE
+            # Always initialize per-request metadata. Silent requests do not call ASR.
+            state.inference_window_start_sample = 0
+            state.inference_window_length_samples = 0
+            state.inference_window_mode = "SILENCE_SKIPPED"
+            state.truncated_inference = False
+            inference_seconds = 0.0
+            primary_inference_seconds = 0.0
+            recovery_inference_seconds = 0.0
+            recovery_used = False
+            recovery_trigger = None
+            recovery_window_start_seconds = None
+            recovery_window_seconds = None
+            primary_transcription = ""
+            transcription = ""
+            decision = ""
+            asr_error = None
+
+            # Every incoming packet is already appended, including SILENCE and
+            # audio for which FastConformer previously returned EMPTY.
+            # We may skip a *silent-only inference*, but never drop that audio.
+            if new_rms < SILENCE_RMS_THRESHOLD:
                 messages = audio_context_hold(
-                    "ASR_PROCESSING_ERROR", asr_error, transcription)
-                decision = "ASR_PROCESSING_ERROR"
-            elif not norm:
-                messages = audio_context_hold(
-                    "ASR_EMPTY_HYPOTHESIS",
-                    "Buffered audio preserved for re-recognition", transcription)
-                decision = "ASR_EMPTY_HYPOTHESIS"
+                    "AUDIO_CONTEXT_SILENCE", "Silent packet stored; Quran state preserved")
+                decision = "AUDIO_CONTEXT_SILENCE"
             else:
-                # Process the FULL re-decoded transcript against the Quran.
-                # The old incremental string diff was not word/ayah aware and
-                # could mistake repeated ASR context for backward recitation.
-                if INITIAL_LOCK_EVIDENCE_RECOVERY:
-                    word_progress.set_recognition_source(
-                        "BASMALA_ACOUSTIC_RECOVERY" if recovery_used else "PRIMARY_ASR",
-                        int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
-                        else state.inference_window_start_sample,
-                        int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
-                        else state.inference_window_length_samples)
-                messages = word_progress.process(transcription)
-                state.last_transcription = transcription
-                state.last_normalized_hypothesis = norm
-                if not messages:
+                temp_path = AUDIO_DIR / f"context_{uuid.uuid4().hex}.wav"
+                try:
+                    inference_audio = state.inference_audio()
+                    if state.truncated_inference:
+                        print(f"[ROLLING_ASR_WINDOW] seq={sequence_number} "
+                              f"mode={state.inference_window_mode} "
+                              f"start={state.inference_window_start_sample / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
+                              f"duration={len(inference_audio) / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
+                              f"retained_source={context_seconds:.2f}s")
+                    sf.write(str(temp_path), inference_audio, AUDIO_CONTEXT_SAMPLE_RATE,
+                             subtype="PCM_16")
+                    asr_start = time.perf_counter()
+                    with torch.inference_mode():
+                        hypotheses = recognizer_model.transcribe([str(temp_path)])
+                    inference_seconds = time.perf_counter() - asr_start
+                    if hypotheses:
+                        hypothesis = hypotheses[0]
+                        if isinstance(hypothesis, list) and hypothesis:
+                            hypothesis = hypothesis[0]
+                        transcription = str(
+                            hypothesis.text if hasattr(hypothesis, "text") else hypothesis
+                        ).strip()
+                except Exception as exception:
+                    asr_error = str(exception)
+                    print(f"[AYAH_CONTEXT_ASR_ERROR] seq={sequence_number}: {asr_error}")
+                finally:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                # Do not change the normal ASR window or Quran word current_recognition().tracker.
+                # Only a strong *partial* basmala cue before the initial Quran lock
+                # activates an optional retry on the last isolated speech island.
+                primary_transcription = transcription
+                primary_inference_seconds = inference_seconds
+                if asr_error is None:
+                    rescue = attempt_basmala_acoustic_recovery(
+                        state, primary_transcription, sequence_number)
+                    if rescue is not None:
+                        recovery_trigger = ("PARTIAL_TEXT" if has_partial_basmala_cue(primary_transcription)
+                                            else "EMPTY_ISOLATED_SPEECH")
+                        recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
+                        inference_seconds += recovery_inference_seconds
+                        recovery_window_start_seconds = round(recovery_start, 3)
+                        recovery_window_seconds = round(recovery_duration, 3)
+                        if contains_basmala(recovered):
+                            # The secondary ASR itself must contain ALL four words.
+                            # Actual display still passes the existing v3 current_recognition().tracker.
+                            transcription = recovered
+                            recovery_used = True
+                norm = normalize_arabic(transcription) if transcription else ""
+                if asr_error is not None:
                     messages = audio_context_hold(
-                        "AUDIO_CONTEXT_NO_CONFIRMED_WORDS",
-                        "No NEW canonical words confirmed; keeping audio and cursor",
-                        transcription)
-                decision = messages[-1].get("decision", "") if messages else ""
+                        "ASR_PROCESSING_ERROR", asr_error, transcription)
+                    decision = "ASR_PROCESSING_ERROR"
+                elif not norm:
+                    messages = audio_context_hold(
+                        "ASR_EMPTY_HYPOTHESIS",
+                        "Buffered audio preserved for re-recognition", transcription)
+                    decision = "ASR_EMPTY_HYPOTHESIS"
+                else:
+                    # Process the FULL re-decoded transcript against the Quran.
+                    # The old incremental string diff was not word/ayah aware and
+                    # could mistake repeated ASR context for backward recitation.
+                    if INITIAL_LOCK_EVIDENCE_RECOVERY:
+                        current_recognition().word_progress.set_recognition_source(
+                            "BASMALA_ACOUSTIC_RECOVERY" if recovery_used else "PRIMARY_ASR",
+                            int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
+                            else state.inference_window_start_sample,
+                            int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
+                            else state.inference_window_length_samples)
+                    messages = current_recognition().word_progress.process(transcription)
+                    state.last_transcription = transcription
+                    state.last_normalized_hypothesis = norm
+                    if not messages:
+                        messages = audio_context_hold(
+                            "AUDIO_CONTEXT_NO_CONFIRMED_WORDS",
+                            "No NEW canonical words confirmed; keeping audio and cursor",
+                            transcription)
+                    decision = messages[-1].get("decision", "") if messages else ""
 
-            # The NEXT window becomes wider when there are no new ASR-backed
-            # word observations. Canonical backfill is NOT acoustic evidence;
-            # subtract context-inferred indices before counting model progress.
-            new_confirmed_words = sum(
-                max(0, int(m.get("matched_end_word", 0)) -
-                    int(m.get("matched_start_word", 0)) -
-                    len(m.get("context_inferred_word_indices", ())))
-                for m in (word_progress.recognition_progress_messages(messages)
-                          if INITIAL_LOCK_EVIDENCE_RECOVERY else messages)
-                if (m.get("safety") == "SAFE_TO_DISPLAY" and
-                    (m.get("display_mode") == "INCREMENTAL_WORDS" or
-                     m.get("decision") == "BASMALA_DISPLAY"))
-            )
-            state.record_recognition_outcome(new_confirmed_words)
+                # The NEXT window becomes wider when there are no new ASR-backed
+                # word observations. Canonical backfill is NOT acoustic evidence;
+                # subtract context-inferred indices before counting model progress.
+                new_confirmed_words = sum(
+                    max(0, int(m.get("matched_end_word", 0)) -
+                        int(m.get("matched_start_word", 0)) -
+                        len(m.get("context_inferred_word_indices", ())))
+                    for m in (current_recognition().word_progress.recognition_progress_messages(messages)
+                              if INITIAL_LOCK_EVIDENCE_RECOVERY else messages)
+                    if (m.get("safety") == "SAFE_TO_DISPLAY" and
+                        (m.get("display_mode") == "INCREMENTAL_WORDS" or
+                         m.get("decision") == "BASMALA_DISPLAY"))
+                )
+                state.record_recognition_outcome(new_confirmed_words)
 
-        # Reset at an actual acoustic pause after all canonical verse words
-        # have been displayed (some may be context-inferred). Do not infer
-        # sound boundaries or acoustic certainty from score=100.
-        boundary_committed = False
-        key = (word_progress.surah, word_progress.ayah)
-        if (new_rms < SILENCE_RMS_THRESHOLD and
-                word_progress.last_full_ayah == key and key[0] is not None and
-                word_progress.confirmed.get(key) and
-                len(word_progress.confirmed[key]) == len(AYAH_WORDS[key][0])):
-            boundary_committed = state.commit_after_verified_pause()
-            if boundary_committed:
-                word_progress.last_full_ayah = None  # Prevent repeated resets in silence.
-                print(f"[AYAH_CONTEXT_BOUNDARY] confirmed={key} silent-end=yes "
-                      f"epoch={state.context_epoch}")
+            # Reset at an actual acoustic pause after all canonical verse words
+            # have been displayed (some may be context-inferred). Do not infer
+            # sound boundaries or acoustic certainty from score=100.
+            boundary_committed = False
+            key = (current_recognition().word_progress.surah, current_recognition().word_progress.ayah)
+            if (new_rms < SILENCE_RMS_THRESHOLD and
+                    current_recognition().word_progress.last_full_ayah == key and key[0] is not None and
+                    current_recognition().word_progress.confirmed.get(key) and
+                    len(current_recognition().word_progress.confirmed[key]) == len(AYAH_WORDS[key][0])):
+                boundary_committed = state.commit_after_verified_pause()
+                if boundary_committed:
+                    current_recognition().word_progress.last_full_ayah = None  # Prevent repeated resets in silence.
+                    print(f"[AYAH_CONTEXT_BOUNDARY] confirmed={key} silent-end=yes "
+                          f"epoch={state.context_epoch}")
 
-        messages = ensure_message_diagnostics(messages, transcription)
-        result = messages[-1] if messages else None
-        print(f"[AYAH_CONTEXT_ASR] seq={sequence_number} new={len(samples)/16000:.2f}s "
-              f"context={context_seconds:.2f}s "
-              f"window={state.inference_window_length_samples / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
-              f"mode={state.inference_window_mode} "
-              f"next_stall={state.no_new_word_updates} rms={new_rms:.5f} "
-              f"asr={inference_seconds:.2f}s decision={decision} text={transcription!r}")
-        response_payload = {
-            "success": True,
-            "filename": audio.filename,
-            "size_bytes": len(payload),
-            "audio_rms": round(new_rms, 6),
-            "audio_duration_seconds": round(len(samples)/16000.0, 3),
-            "context_duration_seconds": round(context_seconds, 3),
-            "inference_window_seconds": round(
-                state.inference_window_length_samples / AUDIO_CONTEXT_SAMPLE_RATE, 3),
-            "inference_window_start_seconds": round(
-                state.inference_window_start_sample / AUDIO_CONTEXT_SAMPLE_RATE, 3),
-            "inference_window_mode": state.inference_window_mode,
-            "no_new_word_updates": state.no_new_word_updates,
-            "preprocessing_mode": "AYAH_AWARE_ADAPTIVE_ROLLING_16K_PCM"
-                if ENABLE_ADAPTIVE_ROLLING_CONTEXT else "AYAH_AWARE_WORD_CONTEXT_16K_PCM",
-            "buffer_epoch": state.context_epoch,
-            "ayah_buffer_committed": boundary_committed,
-            "inference_context_truncated": state.truncated_inference,
-            "word_cursor_surah": word_progress.surah,
-            "word_cursor_ayah": word_progress.ayah,
-            "confirmed_word_count": len(word_progress.confirmed.get((word_progress.surah, word_progress.ayah), ())),
-            "context_inferred_word_count": len(word_progress.contextual_gap_recovered.get(
-                (word_progress.surah, word_progress.ayah), ())),
-            "emitted_word_cursor": word_progress.last_emitted_offset.get(
-                (word_progress.surah, word_progress.ayah), -1),
-            "contextual_gap_candidates": list(word_progress.last_context_gap_candidates),
-            "contextual_gap_backfill_enabled": ENABLE_SINGLE_WORD_CONTEXT_BACKFILL,
-            "transcription": transcription,
-            "primary_transcription": primary_transcription,
-            "basmala_recovery_used": recovery_used,
-            "basmala_recovery_trigger": recovery_trigger,
-            "basmala_recovery_attempted": recovery_window_start_seconds is not None,
-            "basmala_recovery_window_start_seconds": recovery_window_start_seconds,
-            "basmala_recovery_window_seconds": recovery_window_seconds,
-            "basmala_recovery_inference_seconds": round(recovery_inference_seconds, 3),
-            "primary_inference_seconds": round(primary_inference_seconds, 3),
-            "inference_seconds": round(inference_seconds, 2),
-            "total_seconds": round(time.perf_counter() - start, 2),
-            "result": result,
-            "messages": messages
-        }
-        if INITIAL_LOCK_EVIDENCE_RECOVERY:
-            response_payload["historical_recovered_word_count"] = sum(
-                m["matched_end_word"] - m["matched_start_word"] for m in messages
-                if m.get("decision") == "INITIAL_RECORDED_EVIDENCE_RECOVERY")
-        # Transport-only handoff after the ORIGINAL processing, under its ORIGINAL lock.
-        publisher.finish(response_payload, session_id, sequence_number, authorization,
-                         selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
-        state.last_sequence_response = response_payload
-        return response_payload
+            messages = ensure_message_diagnostics(messages, transcription)
+            result = messages[-1] if messages else None
+            print(f"[AYAH_CONTEXT_ASR] seq={sequence_number} new={len(samples)/16000:.2f}s "
+                  f"context={context_seconds:.2f}s "
+                  f"window={state.inference_window_length_samples / AUDIO_CONTEXT_SAMPLE_RATE:.2f}s "
+                  f"mode={state.inference_window_mode} "
+                  f"next_stall={state.no_new_word_updates} rms={new_rms:.5f} "
+                  f"asr={inference_seconds:.2f}s decision={decision} text={transcription!r}")
+            response_payload = {
+                "success": True,
+                "filename": audio.filename,
+                "size_bytes": len(payload),
+                "audio_rms": round(new_rms, 6),
+                "audio_duration_seconds": round(len(samples)/16000.0, 3),
+                "context_duration_seconds": round(context_seconds, 3),
+                "inference_window_seconds": round(
+                    state.inference_window_length_samples / AUDIO_CONTEXT_SAMPLE_RATE, 3),
+                "inference_window_start_seconds": round(
+                    state.inference_window_start_sample / AUDIO_CONTEXT_SAMPLE_RATE, 3),
+                "inference_window_mode": state.inference_window_mode,
+                "no_new_word_updates": state.no_new_word_updates,
+                "preprocessing_mode": "AYAH_AWARE_ADAPTIVE_ROLLING_16K_PCM"
+                    if ENABLE_ADAPTIVE_ROLLING_CONTEXT else "AYAH_AWARE_WORD_CONTEXT_16K_PCM",
+                "buffer_epoch": state.context_epoch,
+                "ayah_buffer_committed": boundary_committed,
+                "inference_context_truncated": state.truncated_inference,
+                "word_cursor_surah": current_recognition().word_progress.surah,
+                "word_cursor_ayah": current_recognition().word_progress.ayah,
+                "confirmed_word_count": len(current_recognition().word_progress.confirmed.get((current_recognition().word_progress.surah, current_recognition().word_progress.ayah), ())),
+                "context_inferred_word_count": len(current_recognition().word_progress.contextual_gap_recovered.get(
+                    (current_recognition().word_progress.surah, current_recognition().word_progress.ayah), ())),
+                "emitted_word_cursor": current_recognition().word_progress.last_emitted_offset.get(
+                    (current_recognition().word_progress.surah, current_recognition().word_progress.ayah), -1),
+                "contextual_gap_candidates": list(current_recognition().word_progress.last_context_gap_candidates),
+                "contextual_gap_backfill_enabled": ENABLE_SINGLE_WORD_CONTEXT_BACKFILL,
+                "transcription": transcription,
+                "primary_transcription": primary_transcription,
+                "basmala_recovery_used": recovery_used,
+                "basmala_recovery_trigger": recovery_trigger,
+                "basmala_recovery_attempted": recovery_window_start_seconds is not None,
+                "basmala_recovery_window_start_seconds": recovery_window_start_seconds,
+                "basmala_recovery_window_seconds": recovery_window_seconds,
+                "basmala_recovery_inference_seconds": round(recovery_inference_seconds, 3),
+                "primary_inference_seconds": round(primary_inference_seconds, 3),
+                "inference_seconds": round(inference_seconds, 2),
+                "total_seconds": round(time.perf_counter() - start, 2),
+                "result": result,
+                "messages": messages
+            }
+            if INITIAL_LOCK_EVIDENCE_RECOVERY:
+                response_payload["historical_recovered_word_count"] = sum(
+                    m["matched_end_word"] - m["matched_start_word"] for m in messages
+                    if m.get("decision") == "INITIAL_RECORDED_EVIDENCE_RECOVERY")
+            # Presentation metadata after ORIGINAL recognition; no tracking mutations.
+            from display_contract import annotate_messages
+            publication_context = registry.find(session_id)
+            annotate_messages(messages, current_recognition(), sequence_number, AYAH_WORDS,
+                              publication_context.broadcast_id if publication_context else None)
+            # Transport-only handoff after the ORIGINAL processing, under its ORIGINAL lock.
+            publisher.finish(response_payload, session_id, sequence_number, authorization,
+                             selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
+            state.last_sequence_response = response_payload
+            return response_payload
+    except RecognitionSessionError as exc:
+        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+
 
 @app.post("/upload-audio")
 async def upload_audio(audio: UploadFile = File(...)):

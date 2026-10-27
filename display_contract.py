@@ -1,0 +1,58 @@
+"""Additive presentation metadata only; never changes recognition decisions."""
+
+PAYLOAD_FIELDS = (
+    'contractVersion', 'displayType', 'standaloneType', 'surah', 'ayah',
+    'ayahComplete', 'wordStart', 'wordEnd', 'canonicalWordCount',
+    'sessionId', 'broadcastSessionId', 'sequenceNumber', 'fragmentIndex', 'messageId',
+    'recitationOccurrenceId',
+    'displaySequence',
+)
+
+
+def annotate_messages(messages, session, sequence, ayah_words, broadcast_id=None):
+    """Called under session/model locks after recognition, before retry caching.
+
+    Only the session-owned presentation counter changes. Offsets are zero-based,
+    end-exclusive; unsafe/empty diagnostics never consume a display ordinal.
+    """
+    progress = session.word_progress
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        message.update(contractVersion=1, sessionId=session.session_id,
+                       broadcastSessionId=broadcast_id, sequenceNumber=sequence,
+                       fragmentIndex=index,
+                       messageId=f'{session.session_id}:{sequence}:{index}')
+        if 'recitation_occurrence_id' in message:
+            message['recitationOccurrenceId'] = message['recitation_occurrence_id']
+        if message.get('decision') == 'BASMALA_DISPLAY':
+            message.update(displayType='STANDALONE', standaloneType='BASMALA')
+            _order_display(message, session)
+            continue
+        key = (message.get('surah'), message.get('ayah'))
+        canonical = ayah_words.get(key)
+        if canonical is None:
+            # Unknown/non-Quran messages are not guessed from their text.
+            continue
+        count = len(canonical[0])
+        start, end = message.get('matched_start_word'), message.get('matched_end_word')
+        valid = (type(start) is int and type(end) is int and 0 <= start < end <= count)
+        last = count - 1
+        observed = last in progress.confirmed.get(key, ())
+        inferred = (last in progress.contextual_gap_recovered.get(key, ()) or
+                    last in progress.contextual_waw_recovered.get(key, ()))
+        message.update(displayType='QURAN', wordStart=start, wordEnd=end,
+                       canonicalWordCount=count,
+                       ayahComplete=bool(valid and end == count and observed and not inferred
+                                         and message.get('safety') == 'SAFE_TO_DISPLAY'))
+        _order_display(message, session)
+
+
+def _order_display(message, session):
+    if message.get('safety') == 'SAFE_TO_DISPLAY' and isinstance(message.get('text'), str) and message['text'].strip():
+        session.display_sequence += 1
+        message['displaySequence'] = session.display_sequence
+
+
+def publication_metadata(message):
+    return {key: message[key] for key in PAYLOAD_FIELDS if key in message}
