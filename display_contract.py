@@ -5,7 +5,10 @@ PAYLOAD_FIELDS = (
     'ayahComplete', 'wordStart', 'wordEnd', 'canonicalWordCount',
     'sessionId', 'broadcastSessionId', 'sequenceNumber', 'fragmentIndex', 'messageId',
     'recitationOccurrenceId',
-    'displaySequence',
+    'displaySequence', 'previousAyahIncomplete', 'unobservedQuranGaps',
+    'action', 'currentState', 'eventType', 'previousState', 'prayerName',
+    'groupId', 'groupIndex', 'rakah', 'evidence',
+    'visible', 'presentationLayer', 'durationMs', 'clearPolicy', 'clearTargetMessageId',
 )
 
 
@@ -44,6 +47,9 @@ def annotate_messages(messages, session, sequence, ayah_words, broadcast_id=None
         message.update(displayType='QURAN', wordStart=start, wordEnd=end,
                        canonicalWordCount=count,
                        ayahComplete=bool(valid and end == count and observed and not inferred
+                                         and set(range(count)) <= progress.confirmed.get(key, set())
+                                         and not progress.contextual_gap_recovered.get(key)
+                                         and not progress.contextual_waw_recovered.get(key)
                                          and message.get('safety') == 'SAFE_TO_DISPLAY'))
         _order_display(message, session)
 

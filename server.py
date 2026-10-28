@@ -19,6 +19,14 @@ from recognition_sessions import (RecognitionSession, RecognitionSessions,
     RecognitionSessionError, current_recognition as _bound_recognition)
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
+from prayer_context import parse_context, ContextError
+from prayer_runtime import PrayerRuntime
+
+ENABLE_PRAYER_STATE = os.getenv('ENABLE_PRAYER_STATE', 'true').lower() == 'true'
+PRAYER_CONTEXT_POLICY = os.getenv('PRAYER_CONTEXT_POLICY', 'OPT_IN').upper()
+if PRAYER_CONTEXT_POLICY not in ('OPT_IN', 'REQUIRED'):
+    raise ValueError('PRAYER_CONTEXT_POLICY must be OPT_IN or REQUIRED')
+PRAYER_TEST_MOSQUE_IDS = frozenset(x.strip() for x in os.getenv('PRAYER_TEST_MOSQUE_IDS', '').split(',') if x.strip())
 
 from nemo.core.classes import typecheck
 
@@ -2504,6 +2512,11 @@ INITIAL_LOCK_EVIDENCE_RECOVERY = True  # Enable only for an approved controlled 
 from initial_lock_recovery import install as _install_initial_lock_recovery
 from integrated_tracking import install as _install_integrated_tracking
 from text_first_tracking import install as _install_text_first_tracking
+PRAYER_MARKERS = {(int(r.sora), int(r.aya_no)): len(AYAH_WORDS[(int(r.sora), int(r.aya_no))][0])
+                 for r in quran_df.itertuples() if '\u06e9' in str(r.aya_text_tashkil)
+                 and (int(r.sora), int(r.aya_no)) in AYAH_WORDS}
+
+
 def _create_recognition_session():
     session = RecognitionSession(
         SequentialTracker(max_forward_jump=1, resync_score=98), ContinuousAudioContext())
@@ -2513,6 +2526,7 @@ def _create_recognition_session():
         'AYAH_LOOKUP', 'AYAH_WORDS', 'QURAN_TOKEN_POSITION_INDEX',
         'ENABLE_SINGLE_WORD_CONTEXT_BACKFILL',
         'ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS', 'QuranWordProgress',
+        'get_informative_exact_tokens',
         'ayah_evidence', 'contains_basmala', 'normalize_arabic',
         'strip_post_basmala_overlap')}
     env.update(tracker=session.tracker,
@@ -2630,6 +2644,54 @@ def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Fo
                                   admission_guard=lambda: recognition_sessions.use(session_id))
     except (PublicationError, SessionError, RecognitionSessionError) as exc:
         return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+
+
+@app.get('/prayer-state-capabilities')
+def prayer_state_capabilities():
+    return dict(releaseId='unified-server-rc1-staging-20261027',
+                versionName='Unified Server — RC1',
+                referenceRevision='a5d82009d7e462cb8d68c5e3e3fa5b0075f3e24c',
+                enabled=ENABLE_PRAYER_STATE,
+                contextRequiredForAdmittedAudio=ENABLE_PRAYER_STATE and PRAYER_CONTEXT_POLICY == 'REQUIRED',
+                prayerContextPolicy=PRAYER_CONTEXT_POLICY,
+                modes=['PRAYER', 'TEST'], supportedTilawahMarkers=[list(k) for k in PRAYER_MARKERS],
+                movementPolicy='CONSERVATIVE_RAW_ASR_SPEECH_ISLANDS',
+                realMovementAudioAcceptance='PENDING', duaTranscriptionSupported=False)
+
+
+@app.post('/initialize-prayer-context')
+def initialize_prayer_context(session_id: str = Form(...), broadcast_session_id: str = Form(...),
+                             context_json: str = Form(...), authorization: str = Header(None),
+                             x_quran_session: str = Header(None)):
+    try:
+        if not ENABLE_PRAYER_STATE:
+            raise ContextError('Prayer State feature disabled')
+        lengths = {int(s): int(rows.aya_no.max()) for s, rows in quran_df.groupby('sora')}
+        context = parse_context(context_json, lengths)
+        with model_lock, recognition_sessions.use(session_id) as session:
+            ctx = registry.access(session_id, authorization, x_quran_session, renew=False)
+            if ctx is None:
+                raise SessionError(409, 'Register the exact broadcast before context initialization')
+            with ctx.lock:
+                registry._expire(ctx)
+                if ctx.state != 'active' or ctx.broadcast_id != broadcast_session_id:
+                    raise SessionError(409, 'Broadcast is inactive or identity mismatched')
+                if PRAYER_TEST_MOSQUE_IDS and ctx.mosque_id not in PRAYER_TEST_MOSQUE_IDS:
+                    raise SessionError(403, 'Prayer State opt-in unavailable for this mosque')
+                if session.prayer is not None:
+                    if session.prayer.context.digest != context.digest:
+                        raise SessionError(409, 'Context immutable; restart audio session to change it')
+                elif session.continuous_audio_context.next_sequence != 1:
+                    raise SessionError(409, 'Initialize context before first audio')
+                else:
+                    session.prayer = PrayerRuntime(context)
+                return dict(success=True, session_id=session_id, broadcast_id=ctx.broadcast_id,
+                            context_digest=context.digest, mode=context.mode,
+                            schedule_fallback=context.fallback, group_count=len(context.groups))
+    except ContextError as exc:
+        return JSONResponse(status_code=422, content=dict(success=False, error=str(exc)))
+    except (SessionError, RecognitionSessionError) as exc:
+        return JSONResponse(status_code=exc.status, content=dict(success=False, error=str(exc)))
 
 
 @app.post("/stop-broadcast-publication")
@@ -2835,6 +2897,10 @@ async def upload_audio_context(
                                      mosque=selected_mosque_id or None)
             except SessionError as exc:
                 return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+            if (ENABLE_PRAYER_STATE and PRAYER_CONTEXT_POLICY == 'REQUIRED'
+                    and registry.find(session_id) is not None and current_recognition().prayer is None):
+                return JSONResponse(status_code=409, content={"success": False,
+                    "error": "Initialize Prayer Context before admitted broadcast audio"})
             # Idempotency: a retry must not append duplicate audio or repeat Quran
             # transitions. Return the previous successful JSON for the same sequence.
             if (sequence_number == state.next_sequence - 1
@@ -2945,7 +3011,17 @@ async def upload_audio_context(
                             else state.inference_window_start_sample,
                             int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
                             else state.inference_window_length_samples)
-                    messages = current_recognition().word_progress.process(transcription)
+                    matching_transcription = transcription
+                    prayer_for_occurrence = current_recognition().prayer if ENABLE_PRAYER_STATE else None
+                    if prayer_for_occurrence is not None and not recovery_used:
+                        absolute_base = prayer_for_occurrence.evidence.total + len(samples) - len(state.samples)
+                        fresh_query = prayer_for_occurrence.fresh_rakah_query(primary_transcription,
+                            samples, max(0, absolute_base + state.inference_window_start_sample))
+                        if fresh_query and current_recognition().word_progress.begin_prayer_occurrence(
+                                fresh_query, primary_transcription, prayer_for_occurrence.recitation_boundary):
+                            matching_transcription = fresh_query
+                            prayer_for_occurrence.recitation_boundary = None
+                    messages = current_recognition().word_progress.process(matching_transcription)
                     state.last_transcription = transcription
                     state.last_normalized_hypothesis = norm
                     if not messages:
@@ -2969,6 +3045,50 @@ async def upload_audio_context(
                          m.get("decision") == "BASMALA_DISPLAY"))
                 )
                 state.record_recognition_outcome(new_confirmed_words)
+
+            # Prayer is a side observer after ORIGINAL matching/progress outcome.
+            # Compute absolute window bounds BEFORE an original boundary commit.
+            prayer_runtime = current_recognition().prayer if ENABLE_PRAYER_STATE else None
+            prayer_events = []
+            if prayer_runtime is not None:
+                absolute_base = prayer_runtime.evidence.total + len(samples) - len(state.samples)
+                prayer_owner = registry.find(session_id)
+                if prayer_owner is not None:
+                    with prayer_owner.lock:
+                        registry._expire(prayer_owner)
+                        if prayer_owner.state == 'active':
+                            isolated = None
+                            request = prayer_runtime.utterance.request(prayer_runtime.evidence,
+                                primary_transcription, samples,
+                                max(0, absolute_base + state.inference_window_start_sample))
+                            if request is not None:
+                                clip, provenance = request
+                                isolated_path = AUDIO_DIR / f"prayer_island_{uuid.uuid4().hex}.wav"
+                                isolated_started = time.perf_counter()
+                                try:
+                                    sf.write(str(isolated_path), clip, AUDIO_CONTEXT_SAMPLE_RATE,
+                                             subtype='PCM_16')
+                                    with torch.inference_mode():
+                                        output = recognizer_model.transcribe([str(isolated_path)])
+                                    value = output[0] if output else ''
+                                    if isinstance(value, list):
+                                        value = value[0] if value else ''
+                                    text = str(value.text if hasattr(value, 'text') else value).strip()
+                                    isolated = dict(text=text, evidence=provenance)
+                                    prayer_runtime.utterance.last['text'] = text
+                                except Exception as exception:
+                                    prayer_runtime.utterance.last.update(decision='ISOLATED_ASR_ERROR',
+                                        error=type(exception).__name__)
+                                finally:
+                                    prayer_runtime.utterance.last['inferenceSeconds'] = time.perf_counter()-isolated_started
+                                    isolated_path.unlink(missing_ok=True)
+                            prayer_events = prayer_runtime.run(current_recognition(), primary_transcription,
+                                samples, max(0, absolute_base + state.inference_window_start_sample),
+                                prayer_runtime.evidence.total + len(samples), messages, PRAYER_MARKERS,
+                                isolated=isolated)
+                        else:
+                            prayer_runtime.last_diagnostic = 'BROADCAST_NOT_ACTIVE'
+                            prayer_runtime.last_evidence = []
 
             # Reset at an actual acoustic pause after all canonical verse words
             # have been displayed (some may be context-inferred). Do not infer
@@ -3043,9 +3163,45 @@ async def upload_audio_context(
             publication_context = registry.find(session_id)
             annotate_messages(messages, current_recognition(), sequence_number, AYAH_WORDS,
                               publication_context.broadcast_id if publication_context else None)
+            # Keep response messages/result and matching diagnostics intact. Only
+            # presentation/publication is gated. Legacy no-context diagnostics
+            # retain their original contract; admitted audio requires context.
+            publication_response = response_payload
+            if prayer_runtime is not None:
+                presentation = []
+                for index, event in enumerate(prayer_events):
+                    if not event.get('visible') or not event.get('text'):
+                        continue
+                    current_recognition().display_sequence += 1
+                    event.update(sessionId=session_id,
+                        broadcastSessionId=publication_context.broadcast_id if publication_context else None,
+                        sequenceNumber=sequence_number, fragmentIndex=index,
+                        messageId=f'{session_id}:{sequence_number}:prayer:{index}',
+                        displaySequence=current_recognition().display_sequence)
+                    event['clearTargetMessageId'] = event['messageId']
+                    presentation.append(event)
+                if prayer_runtime.machine.quran_allowed():
+                    # Reassign presentation ordinals after state events so wire
+                    # order is monotonic. Original matching messages stay intact.
+                    for message in messages:
+                        if message.get('safety') == 'SAFE_TO_DISPLAY' and message.get('text'):
+                            shown = dict(message)
+                            shown.update(action='SHOW_QURAN', currentState=prayer_runtime.machine.state)
+                            current_recognition().display_sequence += 1
+                            shown['displaySequence'] = current_recognition().display_sequence
+                            presentation.append(shown)
+                response_payload.update(prayer_events=prayer_events, presentation_messages=presentation,
+                    presentation_contract_version=2,
+                    prayer_state=prayer_runtime.machine.state,
+                    prayer_evidence=prayer_runtime.last_evidence,
+                    prayer_utterance_diagnostic=prayer_runtime.utterance.last,
+                    prayer_diagnostic=prayer_runtime.last_diagnostic)
+                publication_response = dict(response_payload, messages=presentation)
             # Transport-only handoff after the ORIGINAL processing, under its ORIGINAL lock.
-            publisher.finish(response_payload, session_id, sequence_number, authorization,
+            publisher.finish(publication_response, session_id, sequence_number, authorization,
                              selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
+            if publication_response is not response_payload and 'publication' in publication_response:
+                response_payload['publication'] = publication_response['publication']
             state.last_sequence_response = response_payload
             return response_payload
     except RecognitionSessionError as exc:

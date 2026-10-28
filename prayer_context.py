@@ -1,0 +1,177 @@
+"""Validated immutable Scheduling intake. Does not change Scheduling or Quran search."""
+from dataclasses import dataclass
+import hashlib
+import json
+
+FARD = {'Fajr': 2, 'Dhuhr': 4, 'Asr': 4, 'Maghrib': 3, 'Isha': 4}
+
+
+class ContextError(ValueError):
+    pass
+
+
+def integer(value, label, minimum=1, maximum=1000):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ContextError('Invalid ' + label)
+    return value
+
+
+@dataclass(frozen=True)
+class Group:
+    identity: str
+    section: str
+    count: int
+
+
+@dataclass(frozen=True)
+class Context:
+    mode: str
+    prayer_name: str
+    groups: tuple
+    digest: str
+    dua_policy: str
+    tilawah_policy: str
+    fallback: bool
+
+
+def parse_context(raw, ayah_lengths):
+    if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
+        raise ContextError('Context exceeds 64 KiB')
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise ContextError('Invalid context JSON') from None
+    if not isinstance(data, dict):
+        raise ContextError('Context must be an object')
+    mode = data.get('mode', 'PRAYER')
+    if mode not in ('PRAYER', 'TEST'):
+        raise ContextError('mode must be PRAYER or TEST')
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if mode == 'TEST':
+        if data.get('testModeAcknowledged') is not True:
+            raise ContextError('Explicit testModeAcknowledged required')
+        return Context(mode, 'Test', (), digest, 'DISABLED', 'DISABLED', False)
+    p = data.get('context')
+    if not isinstance(p, dict) or p.get('schemaVersion') != 1:
+        raise ContextError('Wrapper schemaVersion 1 required')
+    name = p.get('prayerName')
+    if name not in (*FARD, 'Taraweeh', 'Qiyam'):
+        raise ContextError('Unknown prayerName')
+    for flag in ('hasPrayer', 'hasPlan'):
+        if type(p.get(flag)) is not bool:
+            raise ContextError('Boolean ' + flag + ' required')
+    # Identity fields are provenance, not authorization. Auth uses admitted session.
+    integer(p.get('scheduleId'), 'scheduleId', maximum=2**63-1)
+    # Unity's CurrentDayId is decimal; JObject may serialize it as 1.0.
+    day = p.get('dayId')
+    if type(day) is float and day.is_integer():
+        day = int(day)
+    integer(day, 'dayId', maximum=31)
+    integer(p.get('prayerId'), 'prayerId', maximum=7)
+    expected_id = {'Fajr': 1, 'Dhuhr': 2, 'Asr': 3, 'Maghrib': 4, 'Isha': 5,
+                   'Taraweeh': 6, 'Qiyam': 7}[name]
+    if p['prayerId'] != expected_id:
+        raise ContextError('prayerId/name mismatch')
+    from datetime import date
+    try:
+        date.fromisoformat(p.get('gregorianDate', ''))
+    except (TypeError, ValueError):
+        raise ContextError('Gregorian date required') from None
+    rows = p.get('rakahs')
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise ContextError('rakahs must be an array of at most 100 rows')
+    fallback = not p['hasPrayer']
+    if fallback:
+        if rows or p['hasPlan'] or name not in FARD:
+            raise ContextError('Missing schedule structure allowed only for named Fard fallback')
+        groups = (Group('main-1', 'main', FARD[name]),)
+    else:
+        if not rows:
+            raise ContextError('Existing prayer must include rakah structure')
+        ids, group_rows, reading_count = set(), {}, 0
+        seen_groups, last_group = set(), None
+        for r in rows:
+            if not isinstance(r, dict):
+                raise ContextError('Invalid rakah record')
+            rid = integer(r.get('rakahId'), 'rakahId', maximum=2**31-1)
+            if rid in ids:
+                raise ContextError('Duplicate rakahId')
+            ids.add(rid)
+            section = r.get('section')
+            if section not in ('main', 'shaf', 'witr'):
+                raise ContextError('Unknown rakah section')
+            number = r.get('tasleemNumber')
+            if name in FARD:
+                if section != 'main' or number not in (None, 1):
+                    raise ContextError('Fard has exactly one main group')
+                key = ('main', 1)
+            else:
+                if section == 'main':
+                    integer(number, 'tasleemNumber', maximum=50)
+                elif number is not None:
+                    integer(number, 'tasleemNumber', maximum=50)
+                key = (section, number if section == 'main' else section)
+            if key != last_group:
+                if key in seen_groups:
+                    raise ContextError('Noncontiguous prayer group')
+                seen_groups.add(key)
+                last_group = key
+            group_rows.setdefault(key, []).append(integer(r.get('rakahNumber'), 'rakahNumber', maximum=4))
+            recitations = r.get('recitations', [])
+            if not isinstance(recitations, list) or len(recitations) > 100:
+                raise ContextError('Invalid recitations')
+            rec_ids = set()
+            for c in recitations:
+                if not isinstance(c, dict):
+                    raise ContextError('Invalid recitation')
+                cid = integer(c.get('recitationId'), 'recitationId')
+                if cid in rec_ids:
+                    raise ContextError('Duplicate recitationId')
+                rec_ids.add(cid)
+                surah = integer(c.get('surahId'), 'surahId', maximum=114)
+                start = integer(c.get('startAyah'), 'startAyah')
+                end = integer(c.get('endAyah'), 'endAyah')
+                if start > end or end > ayah_lengths.get(surah, 0):
+                    raise ContextError('Recitation outside canonical surah range')
+                if c.get('chainId') is not None and not isinstance(c['chainId'], str):
+                    raise ContextError('Invalid chainId')
+                if c.get('chainOrder') is not None:
+                    integer(c['chainOrder'], 'chainOrder')
+                reading_count += 1
+        if p['hasPlan'] != bool(reading_count):
+            raise ContextError('hasPlan inconsistent with recitations')
+        main_count = sum(1 for r in rows if r['section'] == 'main')
+        if (type(p.get('totalRakahCount')) is not int or type(p.get('mainRakahCount')) is not int
+                or p.get('totalRakahCount') != len(rows) or p.get('mainRakahCount') != main_count):
+            raise ContextError('Rakah count mismatch')
+        groups = []
+        for (section, number), numbers in group_rows.items():
+            count = len(numbers)
+            if numbers != list(range(1, count + 1)):
+                raise ContextError('Rakah numbering must start at 1 within each group')
+            expected = FARD.get(name) if name in FARD else (2 if section != 'witr' else count)
+            if count != expected or (section == 'witr' and count not in (1, 3)):
+                raise ContextError('Unsupported group structure')
+            groups.append(Group(f'{section}-{number}', section, count))
+        if name in FARD and len(groups) != 1:
+            raise ContextError('Fard requires one group')
+        if name not in FARD:
+            sections = [g.section for g in groups]
+            if sections != sorted(sections, key={'main': 0, 'shaf': 1, 'witr': 2}.get):
+                raise ContextError('Expected main groups, then Shaf, then Witr')
+            main_numbers = [k[1] for k in group_rows if k[0] == 'main']
+            if main_numbers != list(range(1, len(main_numbers) + 1)):
+                raise ContextError('Main Tasleem numbers must be contiguous')
+            tc = p.get('tasleemCount')
+            if tc is not None and (type(tc) is not int or tc != len(main_numbers)):
+                raise ContextError('tasleemCount must count main two-rakah groups')
+        groups = tuple(groups)
+    dua = data.get('duaPolicy', 'DISABLED')
+    tilawah = data.get('tilawahPolicy', 'DISABLED')
+    if dua not in ('DISABLED', 'WITR_POST_RUKU_EXPLICIT_PHRASE'):
+        raise ContextError('Unknown duaPolicy')
+    if dua != 'DISABLED' and (name not in ('Qiyam', 'Taraweeh') or not any(g.section == 'witr' for g in groups)):
+        raise ContextError('DUA requires scheduled Witr')
+    if tilawah not in ('DISABLED', 'MARKER_THEN_TAKBIR_AND_SUJUD_DHIKR'):
+        raise ContextError('Unknown tilawahPolicy')
+    return Context(mode, name, groups, digest, dua, tilawah, fallback)

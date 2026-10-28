@@ -40,6 +40,7 @@ class RecognitionSession:
     last_used: float = field(default_factory=time.monotonic)
     # Presentation-only ordering; recognition and model state never read this.
     display_sequence: int = 0
+    prayer: object = None
 
     @property
     def session_id(self):

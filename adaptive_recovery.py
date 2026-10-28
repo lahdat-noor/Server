@@ -60,6 +60,8 @@ class AdaptiveSingleWordRecovery:
         return hits
 
     def rule(self,tracker,key,pending,floor,transcript,proofs=None,historical=False,forward=None):
+        if getattr(tracker, '_observed_only_resync', False):
+            return None
         env=self.env;db=self.db;current=tracker._source
         if not (env['ENABLE_SINGLE_WORD_CONTEXT_BACKFILL'] and env['ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS']):return None
         if tracker.surah is None or key not in db or key[0]!=tracker.surah:return None
