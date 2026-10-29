@@ -1789,7 +1789,10 @@ for _, _ayah_row in quran_df.iterrows():
         # Uthmani / imlaei spellings occasionally tokenize differently.
         # Keep offsets in the canonical display text rather than deleting
         # the verse from the index entirely.
-        _tokens = [normalize_arabic(w) for w in _canonical]
+        # Sajdah/pause signs attached to a canonical display word are
+        # decorations, not extra lexical tokens. Preserve original display text.
+        _tokens = [' '.join(normalize_arabic(part) for part in w.split()
+            if any(unicodedata.category(c).startswith('L') for c in part)) for w in _canonical]
         if any(not tok or len(tok.split()) != 1 for tok in _tokens):
             continue
     AYAH_WORDS[_key] = (_tokens, _canonical)
@@ -2649,12 +2652,16 @@ def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Fo
 @app.get('/prayer-state-capabilities')
 def prayer_state_capabilities():
     return dict(releaseId='unified-server-rc1-staging-20261027',
+                candidateRevision='prayer-audio-context-20261029-05',
                 versionName='Unified Server — RC1',
                 referenceRevision='a5d82009d7e462cb8d68c5e3e3fa5b0075f3e24c',
                 enabled=ENABLE_PRAYER_STATE,
-                contextRequiredForAdmittedAudio=ENABLE_PRAYER_STATE and PRAYER_CONTEXT_POLICY == 'REQUIRED',
-                prayerContextPolicy=PRAYER_CONTEXT_POLICY,
-                modes=['PRAYER', 'TEST'], supportedTilawahMarkers=[list(k) for k in PRAYER_MARKERS],
+                contextRequiredForAdmittedAudio=ENABLE_PRAYER_STATE,
+                prayerContextPolicy='REQUIRED' if ENABLE_PRAYER_STATE else PRAYER_CONTEXT_POLICY,
+                configuredPrayerContextPolicy=PRAYER_CONTEXT_POLICY,
+                quranTrackingPolicy='CONFIRMED_RAKAH_ONLY',
+                modes=['PRAYER', 'TEST'], broadcastIntents=['LIVE', 'TEST'],
+                prayerStructureRequired=True, supportedTilawahMarkers=[list(k) for k in PRAYER_MARKERS],
                 movementPolicy='CONSERVATIVE_RAW_ASR_SPEECH_ISLANDS',
                 realMovementAudioAcceptance='PENDING', duaTranscriptionSupported=False)
 
@@ -2687,7 +2694,12 @@ def initialize_prayer_context(session_id: str = Form(...), broadcast_session_id:
                     session.prayer = PrayerRuntime(context)
                 return dict(success=True, session_id=session_id, broadcast_id=ctx.broadcast_id,
                             context_digest=context.digest, mode=context.mode,
-                            schedule_fallback=context.fallback, group_count=len(context.groups))
+                            broadcast_intent=context.broadcast_intent, execution_mode='PRAYER',
+                            schedule_fallback=context.fallback, group_count=len(context.groups),
+                            prayer_state_active=True, opening_takbir_required=True,
+                            prayer_state=session.prayer.machine.state,
+                            quran_tracker_active=session.prayer.machine.quran_allowed(),
+                            quran_tracking_policy='CONFIRMED_RAKAH_ONLY')
     except ContextError as exc:
         return JSONResponse(status_code=422, content=dict(success=False, error=str(exc)))
     except (SessionError, RecognitionSessionError) as exc:
@@ -2897,8 +2909,7 @@ async def upload_audio_context(
                                      mosque=selected_mosque_id or None)
             except SessionError as exc:
                 return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-            if (ENABLE_PRAYER_STATE and PRAYER_CONTEXT_POLICY == 'REQUIRED'
-                    and registry.find(session_id) is not None and current_recognition().prayer is None):
+            if ENABLE_PRAYER_STATE and current_recognition().prayer is None:
                 return JSONResponse(status_code=409, content={"success": False,
                     "error": "Initialize Prayer Context before admitted broadcast audio"})
             # Idempotency: a retry must not append duplicate audio or repeat Quran
@@ -2911,6 +2922,9 @@ async def upload_audio_context(
                     "success": False,
                     "error": f"Expected sequence {state.next_sequence}, received {sequence_number}"
                 })
+            # A failed new request must not make its retry return the PRIOR
+            # sequence's cached JSON. Processing is serialized by model_lock.
+            state.last_sequence_response = None
             state.next_sequence += 1
             complete_context = state.append(samples)
             new_rms = float(np.sqrt(np.mean(np.square(samples))))
@@ -2943,6 +2957,15 @@ async def upload_audio_context(
                 temp_path = AUDIO_DIR / f"context_{uuid.uuid4().hex}.wav"
                 try:
                     inference_audio = state.inference_audio()
+                    scope = current_recognition().prayer if ENABLE_PRAYER_STATE else None
+                    if scope is not None and scope.quran_audio_floor is not None:
+                        absolute_base = scope.evidence.total + len(samples) - len(state.samples)
+                        scoped_start = max(state.inference_window_start_sample,
+                            scope.quran_audio_floor - absolute_base)
+                        scoped_start = min(len(state.samples), max(0, scoped_start))
+                        state.inference_window_start_sample = scoped_start
+                        state.inference_window_length_samples = len(state.samples)-scoped_start
+                        inference_audio = state.samples[scoped_start:]
                     if state.truncated_inference:
                         print(f"[ROLLING_ASR_WINDOW] seq={sequence_number} "
                               f"mode={state.inference_window_mode} "
@@ -2970,86 +2993,17 @@ async def upload_audio_context(
                         temp_path.unlink(missing_ok=True)
                     except Exception:
                         pass
-                # Do not change the normal ASR window or Quran word current_recognition().tracker.
-                # Only a strong *partial* basmala cue before the initial Quran lock
-                # activates an optional retry on the last isolated speech island.
-                primary_transcription = transcription
-                primary_inference_seconds = inference_seconds
-                if asr_error is None:
-                    rescue = attempt_basmala_acoustic_recovery(
-                        state, primary_transcription, sequence_number)
-                    if rescue is not None:
-                        recovery_trigger = ("PARTIAL_TEXT" if has_partial_basmala_cue(primary_transcription)
-                                            else "EMPTY_ISOLATED_SPEECH")
-                        recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
-                        inference_seconds += recovery_inference_seconds
-                        recovery_window_start_seconds = round(recovery_start, 3)
-                        recovery_window_seconds = round(recovery_duration, 3)
-                        if contains_basmala(recovered):
-                            # The secondary ASR itself must contain ALL four words.
-                            # Actual display still passes the existing v3 current_recognition().tracker.
-                            transcription = recovered
-                            recovery_used = True
-                norm = normalize_arabic(transcription) if transcription else ""
-                if asr_error is not None:
-                    messages = audio_context_hold(
-                        "ASR_PROCESSING_ERROR", asr_error, transcription)
-                    decision = "ASR_PROCESSING_ERROR"
-                elif not norm:
-                    messages = audio_context_hold(
-                        "ASR_EMPTY_HYPOTHESIS",
-                        "Buffered audio preserved for re-recognition", transcription)
-                    decision = "ASR_EMPTY_HYPOTHESIS"
-                else:
-                    # Process the FULL re-decoded transcript against the Quran.
-                    # The old incremental string diff was not word/ayah aware and
-                    # could mistake repeated ASR context for backward recitation.
-                    if INITIAL_LOCK_EVIDENCE_RECOVERY:
-                        current_recognition().word_progress.set_recognition_source(
-                            "BASMALA_ACOUSTIC_RECOVERY" if recovery_used else "PRIMARY_ASR",
-                            int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
-                            else state.inference_window_start_sample,
-                            int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
-                            else state.inference_window_length_samples)
-                    matching_transcription = transcription
-                    prayer_for_occurrence = current_recognition().prayer if ENABLE_PRAYER_STATE else None
-                    if prayer_for_occurrence is not None and not recovery_used:
-                        absolute_base = prayer_for_occurrence.evidence.total + len(samples) - len(state.samples)
-                        fresh_query = prayer_for_occurrence.fresh_rakah_query(primary_transcription,
-                            samples, max(0, absolute_base + state.inference_window_start_sample))
-                        if fresh_query and current_recognition().word_progress.begin_prayer_occurrence(
-                                fresh_query, primary_transcription, prayer_for_occurrence.recitation_boundary):
-                            matching_transcription = fresh_query
-                            prayer_for_occurrence.recitation_boundary = None
-                    messages = current_recognition().word_progress.process(matching_transcription)
-                    state.last_transcription = transcription
-                    state.last_normalized_hypothesis = norm
-                    if not messages:
-                        messages = audio_context_hold(
-                            "AUDIO_CONTEXT_NO_CONFIRMED_WORDS",
-                            "No NEW canonical words confirmed; keeping audio and cursor",
-                            transcription)
-                    decision = messages[-1].get("decision", "") if messages else ""
-
-                # The NEXT window becomes wider when there are no new ASR-backed
-                # word observations. Canonical backfill is NOT acoustic evidence;
-                # subtract context-inferred indices before counting model progress.
-                new_confirmed_words = sum(
-                    max(0, int(m.get("matched_end_word", 0)) -
-                        int(m.get("matched_start_word", 0)) -
-                        len(m.get("context_inferred_word_indices", ())))
-                    for m in (current_recognition().word_progress.recognition_progress_messages(messages)
-                              if INITIAL_LOCK_EVIDENCE_RECOVERY else messages)
-                    if (m.get("safety") == "SAFE_TO_DISPLAY" and
-                        (m.get("display_mode") == "INCREMENTAL_WORDS" or
-                         m.get("decision") == "BASMALA_DISPLAY"))
-                )
-                state.record_recognition_outcome(new_confirmed_words)
-
-            # Prayer is a side observer after ORIGINAL matching/progress outcome.
+            # Do not change the normal ASR window or Quran word current_recognition().tracker.
+            # Only a strong *partial* basmala cue before the initial Quran lock
+            # activates an optional retry on the last isolated speech island.
+            primary_transcription = transcription
+            primary_inference_seconds = inference_seconds
+            # Authoritative prayer evidence runs BEFORE any Quran search/cursor.
             # Compute absolute window bounds BEFORE an original boundary commit.
             prayer_runtime = current_recognition().prayer if ENABLE_PRAYER_STATE else None
             prayer_events = []
+            prayer_owner_active = False
+            fresh_prayer_query = None
             if prayer_runtime is not None:
                 absolute_base = prayer_runtime.evidence.total + len(samples) - len(state.samples)
                 prayer_owner = registry.find(session_id)
@@ -3057,23 +3011,30 @@ async def upload_audio_context(
                     with prayer_owner.lock:
                         registry._expire(prayer_owner)
                         if prayer_owner.state == 'active':
+                            prayer_owner_active = True
+                            fresh_prayer_query = prayer_runtime.fresh_rakah_query(primary_transcription,
+                                samples,max(0,absolute_base+state.inference_window_start_sample))
                             isolated = None
                             request = prayer_runtime.utterance.request(prayer_runtime.evidence,
                                 primary_transcription, samples,
-                                max(0, absolute_base + state.inference_window_start_sample))
+                                max(0, absolute_base + state.inference_window_start_sample), proactive=True,
+                                state=prayer_runtime.machine.state)
                             if request is not None:
                                 clip, provenance = request
                                 isolated_path = AUDIO_DIR / f"prayer_island_{uuid.uuid4().hex}.wav"
                                 isolated_started = time.perf_counter()
                                 try:
-                                    sf.write(str(isolated_path), clip, AUDIO_CONTEXT_SAMPLE_RATE,
-                                             subtype='PCM_16')
-                                    with torch.inference_mode():
-                                        output = recognizer_model.transcribe([str(isolated_path)])
-                                    value = output[0] if output else ''
-                                    if isinstance(value, list):
-                                        value = value[0] if value else ''
-                                    text = str(value.text if hasattr(value, 'text') else value).strip()
+                                    if provenance.get('primaryReuse'):
+                                        text = primary_transcription
+                                    else:
+                                        sf.write(str(isolated_path), clip, AUDIO_CONTEXT_SAMPLE_RATE,
+                                                 subtype='PCM_16')
+                                        with torch.inference_mode():
+                                            output = recognizer_model.transcribe([str(isolated_path)])
+                                        value = output[0] if output else ''
+                                        if isinstance(value, list):
+                                            value = value[0] if value else ''
+                                        text = str(value.text if hasattr(value, 'text') else value).strip()
                                     isolated = dict(text=text, evidence=provenance)
                                     prayer_runtime.utterance.last['text'] = text
                                 except Exception as exception:
@@ -3082,13 +3043,98 @@ async def upload_audio_context(
                                 finally:
                                     prayer_runtime.utterance.last['inferenceSeconds'] = time.perf_counter()-isolated_started
                                     isolated_path.unlink(missing_ok=True)
-                            prayer_events = prayer_runtime.run(current_recognition(), primary_transcription,
+                            prayer_events = prayer_runtime.observe(current_recognition(), primary_transcription,
                                 samples, max(0, absolute_base + state.inference_window_start_sample),
-                                prayer_runtime.evidence.total + len(samples), messages, PRAYER_MARKERS,
+                                prayer_runtime.evidence.total + len(samples),
                                 isolated=isolated)
                         else:
                             prayer_runtime.last_diagnostic = 'BROADCAST_NOT_ACTIVE'
                             prayer_runtime.last_evidence = []
+
+            quran_tracking_allowed = (prayer_runtime is None or (
+                prayer_owner_active and prayer_runtime.machine.quran_allowed()
+                and prayer_runtime.quran_audio_floor is not None
+                and absolute_base + state.inference_window_start_sample >= prayer_runtime.quran_audio_floor))
+
+            if asr_error is None and quran_tracking_allowed and new_rms >= SILENCE_RMS_THRESHOLD:
+                rescue = attempt_basmala_acoustic_recovery(
+                    state, primary_transcription, sequence_number)
+                if rescue is not None:
+                    recovery_trigger = ("PARTIAL_TEXT" if has_partial_basmala_cue(primary_transcription)
+                                        else "EMPTY_ISOLATED_SPEECH")
+                    recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
+                    inference_seconds += recovery_inference_seconds
+                    recovery_window_start_seconds = round(recovery_start, 3)
+                    recovery_window_seconds = round(recovery_duration, 3)
+                    if contains_basmala(recovered):
+                        # The secondary ASR itself must contain ALL four words.
+                        # Actual display still passes the existing v3 current_recognition().tracker.
+                        transcription = recovered
+                        recovery_used = True
+            norm = normalize_arabic(transcription) if transcription else ""
+            if not quran_tracking_allowed:
+                messages = audio_context_hold('PRAYER_QURAN_TRACKING_GATED',
+                    'Quran search/cursor requires confirmed active rakah and post-Takbir source',primary_transcription)
+                decision = 'PRAYER_QURAN_TRACKING_GATED'
+            elif new_rms < SILENCE_RMS_THRESHOLD:
+                messages = audio_context_hold('AUDIO_CONTEXT_SILENCE', 'Silent packet stored; Quran state preserved')
+                decision = 'AUDIO_CONTEXT_SILENCE'
+            elif asr_error is not None:
+                messages = audio_context_hold(
+                    "ASR_PROCESSING_ERROR", asr_error, transcription)
+                decision = "ASR_PROCESSING_ERROR"
+            elif not norm:
+                messages = audio_context_hold(
+                    "ASR_EMPTY_HYPOTHESIS",
+                    "Buffered audio preserved for re-recognition", transcription)
+                decision = "ASR_EMPTY_HYPOTHESIS"
+            else:
+                # Process the FULL re-decoded transcript against the Quran.
+                # The old incremental string diff was not word/ayah aware and
+                # could mistake repeated ASR context for backward recitation.
+                if INITIAL_LOCK_EVIDENCE_RECOVERY:
+                    current_recognition().word_progress.set_recognition_source(
+                        "BASMALA_ACOUSTIC_RECOVERY" if recovery_used else "PRIMARY_ASR",
+                        int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
+                        else state.inference_window_start_sample,
+                        int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
+                        else state.inference_window_length_samples)
+                matching_transcription = transcription
+                if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
+                    if fresh_prayer_query and current_recognition().word_progress.begin_prayer_occurrence(
+                            fresh_prayer_query,primary_transcription,prayer_runtime.recitation_boundary):
+                        matching_transcription = fresh_prayer_query
+                        prayer_runtime.next_occurrence_pending = False
+                    else:
+                        matching_transcription = None
+                messages = (current_recognition().word_progress.process(matching_transcription)
+                    if matching_transcription is not None else [])
+                state.last_transcription = transcription
+                state.last_normalized_hypothesis = norm
+                if not messages:
+                    messages = audio_context_hold(
+                        "AUDIO_CONTEXT_NO_CONFIRMED_WORDS",
+                        "No NEW canonical words confirmed; keeping audio and cursor",
+                        transcription)
+                decision = messages[-1].get("decision", "") if messages else ""
+
+            # The NEXT window becomes wider when there are no new ASR-backed
+            # word observations. Canonical backfill is NOT acoustic evidence;
+            # subtract context-inferred indices before counting model progress.
+            new_confirmed_words = sum(
+                max(0, int(m.get("matched_end_word", 0)) -
+                    int(m.get("matched_start_word", 0)) -
+                    len(m.get("context_inferred_word_indices", ())))
+                for m in (current_recognition().word_progress.recognition_progress_messages(messages)
+                          if INITIAL_LOCK_EVIDENCE_RECOVERY else messages)
+                if (m.get("safety") == "SAFE_TO_DISPLAY" and
+                    (m.get("display_mode") == "INCREMENTAL_WORDS" or
+                     m.get("decision") == "BASMALA_DISPLAY"))
+            )
+            state.record_recognition_outcome(new_confirmed_words)
+
+            if prayer_runtime is not None:
+                prayer_events += prayer_runtime.confirm_recitation(current_recognition(),messages,PRAYER_MARKERS)
 
             # Reset at an actual acoustic pause after all canonical verse words
             # have been displayed (some may be context-inferred). Do not infer
@@ -3191,6 +3237,8 @@ async def upload_audio_context(
                             shown['displaySequence'] = current_recognition().display_sequence
                             presentation.append(shown)
                 response_payload.update(prayer_events=prayer_events, presentation_messages=presentation,
+                    quran_tracking_allowed=quran_tracking_allowed,
+                    quran_source_floor_sample=prayer_runtime.quran_audio_floor,
                     presentation_contract_version=2,
                     prayer_state=prayer_runtime.machine.state,
                     prayer_evidence=prayer_runtime.last_evidence,
@@ -3202,6 +3250,15 @@ async def upload_audio_context(
                              selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
             if publication_response is not response_payload and 'publication' in publication_response:
                 response_payload['publication'] = publication_response['publication']
+                published = {m.get('messageId'):m for m in publication_response['messages']}
+                for original in response_payload['messages']:
+                    shown = published.get(original.get('messageId'))
+                    original['publication_owner'] = shown.get('publication_owner','skip') if shown else 'skip'
+                    if shown and shown.get('publication_error'):
+                        original['publication_error'] = shown['publication_error']
+                    elif not shown:
+                        original['publication_error'] = 'Not authorized for presentation in current prayer state'
+
             state.last_sequence_response = response_payload
             return response_payload
     except RecognitionSessionError as exc:

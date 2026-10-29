@@ -32,6 +32,7 @@ class Context:
     dua_policy: str
     tilawah_policy: str
     fallback: bool
+    broadcast_intent: str = 'LIVE'
 
 
 def parse_context(raw, ayah_lengths):
@@ -47,12 +48,16 @@ def parse_context(raw, ayah_lengths):
     if mode not in ('PRAYER', 'TEST'):
         raise ContextError('mode must be PRAYER or TEST')
     digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    if mode == 'TEST':
+    intent = data.get('broadcastIntent', 'TEST' if mode == 'TEST' else 'LIVE')
+    if intent not in ('LIVE', 'TEST') or (mode == 'TEST' and intent != 'TEST'):
+        raise ContextError('broadcastIntent must be LIVE or TEST and agree with TEST mode')
+    if intent == 'TEST':
         if data.get('testModeAcknowledged') is not True:
             raise ContextError('Explicit testModeAcknowledged required')
-        return Context(mode, 'Test', (), digest, 'DISABLED', 'DISABLED', False)
     p = data.get('context')
     if not isinstance(p, dict) or p.get('schemaVersion') != 1:
+        if intent == 'TEST':
+            raise ContextError('PRAYER_STRUCTURE_REQUIRED: rehearsal needs an explicit prayer and schemaVersion 1 context; no prayer or rakah count is assumed')
         raise ContextError('Wrapper schemaVersion 1 required')
     name = p.get('prayerName')
     if name not in (*FARD, 'Taraweeh', 'Qiyam'):
@@ -174,4 +179,4 @@ def parse_context(raw, ayah_lengths):
         raise ContextError('DUA requires scheduled Witr')
     if tilawah not in ('DISABLED', 'MARKER_THEN_TAKBIR_AND_SUJUD_DHIKR'):
         raise ContextError('Unknown tilawahPolicy')
-    return Context(mode, name, groups, digest, dua, tilawah, fallback)
+    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent)

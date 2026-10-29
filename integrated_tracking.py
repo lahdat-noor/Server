@@ -786,9 +786,18 @@ def install(env, Accepted):
                     positions.extend((*key, j) for j in range(first, len(db[key][0])))
                 return set(positions[:word_cap])
             def locations(tokens):
-                return [(s, a, j) for s, a in index.get(tokens[0], ())
-                    for j in range(len(db[(s, a)][0]) - len(tokens) + 1)
-                    if db[(s, a)][0][j:j + len(tokens)] == tokens]
+                matches = []
+                for s,a in index.get(tokens[0], ()):
+                    entry = db.get((s,a))
+                    if entry is None:
+                        # Unknown index keys remain ambiguity, never crash or
+                        # become an authorized canonical cursor position.
+                        matches.append((s,a,None))
+                        continue
+                    canonical = entry[0]
+                    matches.extend((s,a,j) for j in range(len(canonical)-len(tokens)+1)
+                        if canonical[j:j+len(tokens)] == tokens)
+                return matches
             def choose(hits, all_hits, tokens):
                 if len(all_hits) == 1 and len(hits) == 1:
                     return hits[0]
