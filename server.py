@@ -2652,7 +2652,7 @@ def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Fo
 @app.get('/prayer-state-capabilities')
 def prayer_state_capabilities():
     return dict(releaseId='unified-server-rc1-staging-20261027',
-                candidateRevision='prayer-audio-context-20261029-05',
+                candidateRevision='prayer-audio-context-20261029-06',
                 versionName='Unified Server — RC1',
                 referenceRevision='a5d82009d7e462cb8d68c5e3e3fa5b0075f3e24c',
                 enabled=ENABLE_PRAYER_STATE,
@@ -2663,7 +2663,20 @@ def prayer_state_capabilities():
                 modes=['PRAYER', 'TEST'], broadcastIntents=['LIVE', 'TEST'],
                 prayerStructureRequired=True, supportedTilawahMarkers=[list(k) for k in PRAYER_MARKERS],
                 movementPolicy='CONSERVATIVE_RAW_ASR_SPEECH_ISLANDS',
-                realMovementAudioAcceptance='PENDING', duaTranscriptionSupported=False)
+                realMovementAudioAcceptance='OFFLINE_REAL_AUDIO_PASSED_LIVE_PENDING',
+                liveUnityEndToEndValidated=False,
+                nativeQuotationFalsePositiveValidation='PENDING',
+                utteranceRetryPolicy=dict(
+                    policyId='C06_500_1000_EMPTY_OR_PARTIAL',
+                    initialPreRollMs=80, initialPostRollMs=250,
+                    retryPreRollMs=500, retryPostRollMs=1000,
+                    maxRetriesPerIsland=1, maxUtteranceDecodesPerUpload=1,
+                    emptyNormalizedResultRetryEligible=True,
+                    fullStandalonePhraseRequired=True,
+                    realPostRollRequired=True,
+                    boundaryCaps=['RETAINED_PCM', 'COMMITTED_SOURCE_END',
+                                  'PREVIOUS_ISLAND_END', 'NEXT_ISLAND_START']),
+                duaTranscriptionSupported=False)
 
 
 @app.post('/initialize-prayer-context')

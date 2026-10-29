@@ -46,8 +46,13 @@ class UtteranceAudio:
                 self.pending_partial.discard(r['island'])
                 self.last.update(decision='REGION_OUTSIDE_RETAINED_SOURCE_OR_DURATION', rejectedRegion=dict(r))
                 continue
-            left = max(origin, self.boundary, start-(4000 if retry else 1280))
-            wanted_right = end+(8000 if retry else 4000)
+            left = max(origin, self.boundary, start-(8000 if retry else 1280))
+            if retry:
+                previous = [x['acousticIslandEnd'] for x in probe.closed_islands
+                            if x['acousticIslandEnd'] <= start]
+                if previous:
+                    left = max(left, max(previous))
+            wanted_right = end+(16000 if retry else 4000)
             right = min(probe.total, wanted_right)
             following = [x['acousticIslandStart'] for x in probe.closed_islands
                          if x['acousticIslandStart'] > end]
@@ -98,9 +103,10 @@ class UtteranceAudio:
             return []
         if len(hits) != 1 or hits[0][:2] != (0, len(words)):
             partial = normalize(text) in ('الله', 'اكبر', 'سمع', 'سمع الله', 'سمع الله لمن', 'السلام')
-            if partial and record.get('decodeAttempt', 1) == 1:
+            if (partial or not words) and record.get('decodeAttempt', 1) == 1:
                 self.pending_partial.add(region['island'])
-                self.last['decision'] = 'PARTIAL_CUE_BOUNDED_RETRY_PENDING'
+                self.last['decision'] = ('PARTIAL_CUE_BOUNDED_RETRY_PENDING' if partial
+                                         else 'EMPTY_CUE_BOUNDED_RETRY_PENDING')
             else:
                 self.last['decision'] = 'SOURCE_CUE_NOT_CONFIRMED'
             return []
