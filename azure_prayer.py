@@ -180,7 +180,8 @@ class AzureCueBridge:
                 self.queue.task_done()
 
     def _process(self, r):
-        with self.lock, self.owner.lock, self.runtime.state_lock:
+        # Waiting for Quran/publication state must not hold PCM admission's lock.
+        with self.owner.lock, self.runtime.state_lock, self.lock:
             def decision(code):
                 self.runtime.azure_decisions.append(dict(callbackIndex=getattr(r,'callback_index',None),
                     resultId=getattr(r,'result_id',None), decision=code))

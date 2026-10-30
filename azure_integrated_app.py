@@ -7,6 +7,10 @@ from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket,WebSocketDisconnect
 from prayer_service import PrayerServices
 
+def _set_quran_origin(service, origin):
+    with service.session.prayer.state_lock:
+        if service.session.prayer.quran_origin is None:service.session.prayer.quran_origin=origin
+
 class AzureIntegratedApp:
     def __init__(self,server,factory=None):
         self.server=server;self.services=PrayerServices(server,factory,streaming=True)
@@ -60,12 +64,12 @@ class AzureIntegratedApp:
             try:
                 parsed=await req.form();form=dict(parsed);sid=form.get('session_id')
                 if path=='/finalize-prayer-audio':
-                    service=self.services.get(sid,auth,cap)
+                    service=await asyncio.to_thread(self.services.get,sid,auth,cap)
                     expected=int(form['expected_quran_end']) if form.get('expected_quran_end') is not None else None
                     reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
                     return await JSONResponse(reply,200 if reply['success'] else 503)(scope,receive,send)
                 if path=='/upload-audio-context':
-                    service=self.services.get(sid,auth,cap)
+                    service=await asyncio.to_thread(self.services.get,sid,auth,cap)
                     body=await form['audio'].read();info=sf.info(io.BytesIO(body))
                     if (info.samplerate,info.channels,info.subtype)!=(16000,1,'PCM_16'):
                         raise ValueError('PCM_FORMAT')
@@ -74,10 +78,10 @@ class AzureIntegratedApp:
                     try:await asyncio.to_thread(service.ledger.verify_quran,int(form['sequence_number']),origin,pcm)
                     except ValueError:
                         service.bridge.error='QURAN_PCM_MISMATCH';raise
-                    with service.session.prayer.state_lock:
-                        if service.session.prayer.quran_origin is None:service.session.prayer.quran_origin=origin
+                    await asyncio.to_thread(_set_quran_origin,service,origin)
                 if path=='/stop-broadcast-publication' and sid in self.services.sessions:
-                    stop_finalization=await asyncio.to_thread(self.services.get(sid,auth,cap).finalize)
+                    service=await asyncio.to_thread(self.services.get,sid,auth,cap)
+                    stop_finalization=await asyncio.to_thread(service.finalize)
                     # Failed recognition finalization must not prevent stopping
                     # publication ownership and closing the SDK.
                     await asyncio.to_thread(self.services.close,sid)
@@ -146,7 +150,7 @@ class AzureIntegratedApp:
             return await ws.close(code=1000)
         if scope['path']!='/prayer-pcm':return await ws.close(code=1008)
         try:
-            service=self.services.get(ws.query_params['session_id'],ws.headers.get('authorization'),ws.headers.get('x-quran-session'))
+            service=await asyncio.to_thread(self.services.get,ws.query_params['session_id'],ws.headers.get('authorization'),ws.headers.get('x-quran-session'))
             if service.owner.broadcast_id!=ws.query_params['broadcast_id'] or service.state!='READY':raise ValueError('BROADCAST_MISMATCH')
         except Exception:return await ws.close(code=1008)
         await ws.accept()
@@ -160,7 +164,8 @@ class AzureIntegratedApp:
                     if len(data)<18:raise ValueError('SHORT_FRAME')
                     seq,start,count=struct.unpack('<IQI',data[:16])
                     if count*2!=len(data)-16 or count>1600:raise ValueError('FRAME_LENGTH')
-                    ack=service.frame(seq,start,data[16:]);await ws.send_json(ack)
+                    ack=await asyncio.to_thread(service.frame,seq,start,data[16:])
+                    await ws.send_json(ack)
                 elif e.get('text')=='EOF' or e.get('text','').startswith('EOF:'):
                     expected=int(e['text'][4:]) if e['text'].startswith('EOF:') else None
                     reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
