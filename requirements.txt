@@ -11,3 +11,4 @@ torch>=2.0.0
 nemo_toolkit[asr]
 librosa
 omegaconf>=2.3.0
+azure-cognitiveservices-speech==1.53.0

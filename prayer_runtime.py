@@ -282,6 +282,9 @@ class PrayerRuntime:
                 and self.machine.state in ('OFFLINE', 'ALIGNING_ROWS')):
             diagnostic = 'OPENING_REQUIRES_STANDALONE_TAKBIR'
         self.last_diagnostic = diagnostic
+        return self.apply_cues(session, cues, upload_start)
+
+    def apply_cues(self, session, cues, upload_start):
         self.last_evidence = []
         events = []
         for evidence in cues:
@@ -311,7 +314,7 @@ class PrayerRuntime:
             if reason != 'TRANSITION':
                 self.last_diagnostic = reason
             if reason in ('TRANSITION', 'RECOVERED_FROM_TASMI') or (reason == 'STATE_HOLD' and evidence['cue'] == 'TAHMID'):
-                self.utterance.commit(self.evidence, evidence)
+                self.commit_cue(evidence)
                 events.append(self.event(session, before, evidence))
                 if (reason == 'TRANSITION' and self.machine.state == 'PRAYER_START'
                         and before in ('OFFLINE', 'ALIGNING_ROWS', 'SUJUD_SECOND', 'MIDDLE_TASHAHHUD', 'GROUP_COMPLETE')):
@@ -319,6 +322,9 @@ class PrayerRuntime:
                     self.quran_audio_floor = evidence['acousticIslandEnd']
                     self.next_occurrence_pending = before not in ('OFFLINE','ALIGNING_ROWS')
         return events
+
+    def commit_cue(self, evidence):
+        self.utterance.commit(self.evidence, evidence)
 
     def confirm_recitation(self, session, messages, markers):
         events = []
@@ -348,7 +354,7 @@ class PrayerRuntime:
 
     def event(self, session, before, evidence):
         state = self.machine.state
-        text = evidence.get('spokenText', '') if evidence.get('source') in ('PRIMARY_ASR', 'FASTCONFORMER_UTTERANCE_ASR') else ''
+        text = evidence.get('spokenText', '') if evidence.get('source') in ('PRIMARY_ASR', 'FASTCONFORMER_UTTERANCE_ASR', 'AZURE_CONTINUOUS_ASR') else ''
         kind = ('DUA' if state == 'DUA' or before == 'DUA' else
                 'TILAWAH' if state.startswith('TILAWAH') or before.startswith('TILAWAH') else
                 'COMPLETION' if state in ('GROUP_COMPLETE', 'PRAYER_COMPLETE') else 'MOVEMENT')

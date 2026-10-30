@@ -1,0 +1,175 @@
+"""Controlled integration entrypoint: authenticated PCM socket + original Quran routes."""
+import asyncio,json,io,struct,os
+from threading import Event
+import soundfile as sf
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.websockets import WebSocket,WebSocketDisconnect
+from prayer_service import PrayerServices
+
+class AzureIntegratedApp:
+    def __init__(self,server,factory=None):
+        self.server=server;self.services=PrayerServices(server,factory,streaming=True)
+        self.slots=asyncio.Semaphore(8)
+    async def __call__(self,scope,receive,send):
+        if scope['type']=='websocket':return await self.socket(scope,receive,send)
+        if scope['type']=='lifespan':
+            while True:
+                e=await receive()
+                if e['type']=='lifespan.startup':await send({'type':'lifespan.startup.complete'})
+                else:
+                    await asyncio.to_thread(self.services.close)
+                    await send({'type':'lifespan.shutdown.complete'});return
+        if scope['type']!='http':return await self.server.app(scope,receive,send)
+        if scope['method']=='GET' and scope['path']=='/runtime-readiness':
+            # Local native allocation only: never instantiate a recognizer or use credentials.
+            import platform
+            result=dict(probeVersion=1,recognitionStarted=False,
+                python=platform.python_version(),platform=platform.system(),machine=platform.machine(),
+                processId=os.getpid(),configuredWorkers=1,
+                workerCountAttested=False,modelInitialized=self.server.recognizer_model is not None,
+                activationEnabled=os.environ.get('LAHDAT_ENABLE_REAL_AZURE')=='1')
+            try:
+                import azure.cognitiveservices.speech as speech
+                fmt=speech.audio.AudioStreamFormat(samples_per_second=16000,bits_per_sample=16,channels=1)
+                stream=speech.audio.PushAudioInputStream(stream_format=fmt)
+                stream.close()
+                result.update(azureSdkVersion=speech.__version__,azureNativePcmReady=True)
+            except Exception as exc:
+                result.update(azureNativePcmReady=False,errorType=type(exc).__name__)
+            result['ready']=result['modelInitialized'] and result['azureNativePcmReady']
+            return await JSONResponse(result,200 if result['ready'] else 503)(scope,receive,send)
+        raw=bytearray()
+        while True:
+            e=await receive()
+            if e['type']=='http.disconnect':return
+            raw.extend(e.get('body',b''))
+            if len(raw)>2000000:return await JSONResponse({'success':False},413)(scope,receive,send)
+            if not e.get('more_body'):break
+        def reader():
+            done=False
+            async def read():
+                nonlocal done
+                if not done:done=True;return dict(type='http.request',body=bytes(raw),more_body=False)
+                await asyncio.Event().wait()
+            return read
+        req=Request(scope,reader());path=scope['path'];sid=None
+        auth=req.headers.get('authorization');cap=req.headers.get('x-quran-session')
+        form={};stop_finalization=None
+        if scope['method']=='POST':
+            try:
+                parsed=await req.form();form=dict(parsed);sid=form.get('session_id')
+                if path=='/finalize-prayer-audio':
+                    service=self.services.get(sid,auth,cap)
+                    expected=int(form['expected_quran_end']) if form.get('expected_quran_end') is not None else None
+                    reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
+                    return await JSONResponse(reply,200 if reply['success'] else 503)(scope,receive,send)
+                if path=='/upload-audio-context':
+                    service=self.services.get(sid,auth,cap)
+                    body=await form['audio'].read();info=sf.info(io.BytesIO(body))
+                    if (info.samplerate,info.channels,info.subtype)!=(16000,1,'PCM_16'):
+                        raise ValueError('PCM_FORMAT')
+                    pcm=sf.read(io.BytesIO(body),dtype='int16')[0].astype('<i2').tobytes()
+                    origin=int(req.headers['x-quran-capture-start'])
+                    try:await asyncio.to_thread(service.ledger.verify_quran,int(form['sequence_number']),origin,pcm)
+                    except ValueError:
+                        service.bridge.error='QURAN_PCM_MISMATCH';raise
+                    with service.session.prayer.state_lock:
+                        if service.session.prayer.quran_origin is None:service.session.prayer.quran_origin=origin
+                if path=='/stop-broadcast-publication' and sid in self.services.sessions:
+                    stop_finalization=await asyncio.to_thread(self.services.get(sid,auth,cap).finalize)
+                    # Failed recognition finalization must not prevent stopping
+                    # publication ownership and closing the SDK.
+                    await asyncio.to_thread(self.services.close,sid)
+                if path=='/reset-session' and form.get('quran_previous_session_id'):
+                    old=form['quran_previous_session_id']
+                    self.server.recognition_sessions.require_reset_proof(old,cap)
+                    self.server.registry.access(old,auth,cap,renew=False)
+                    await asyncio.to_thread(self.services.close,old)
+            except Exception as exc:
+                status=getattr(exc,'status',503 if isinstance(exc,(TimeoutError,RuntimeError)) else 409)
+                return await JSONResponse(dict(success=False,error='AZURE_ADMISSION_FAILED',errorType=type(exc).__name__),status)(scope,receive,send)
+        captured=[]
+        async def capture(e):captured.append(e)
+        def execute():asyncio.run(self.server.app(scope,reader(),capture))
+        try:
+            async with self.slots:await asyncio.to_thread(execute)
+        except Exception:
+            # Input admission and recognition success are different. Keep the
+            # source ledger unchanged for an exact retry; never re-feed Azure.
+            return await JSONResponse(dict(success=False,error='QURAN_PROCESSING_FAILED'),500)(scope,receive,send)
+        code=next(e['status'] for e in captured if e['type']=='http.response.start')
+        if path=='/prayer-state-capabilities' and code==200:
+            reply=json.loads(b''.join(e.get('body',b'') for e in captured))
+            reply.update(integrationRevision='azure-release1-readiness-20261030-07',
+                repositoryBaseline='3aa55f14c04283ebc35fec1f9266b93f91d9e26e',
+                realAzureEnabled=os.environ.get('LAHDAT_ENABLE_REAL_AZURE')=='1',
+                azureConfigurationPresent={name:bool(os.environ.get(name,'').strip())
+                    for name in ('AZURE_SPEECH_KEY','AZURE_SPEECH_REGION')},
+                movementPolicy='AZURE_FINAL_STANDALONE_SOURCE_CONFIRMED',
+                fastConformerMovementEvidenceEnabled=False,utteranceRetryPolicy=None,
+                movementProvider='AZURE_SPEECH',prayerAudioTransport='PCM16_MONO_16000_WEBSOCKET',
+                requiresClientPcmStream=True,eofFinalization=True)
+            return await JSONResponse(reply)(scope,receive,send)
+        if path=='/initialize-prayer-context' and code==200:
+            cancelled=Event()
+            try:
+                async def disconnected():
+                    while True:
+                        event=await receive()
+                        if event['type']=='http.disconnect':cancelled.set();return
+                watcher=asyncio.create_task(disconnected())
+                try:service=await asyncio.to_thread(self.services.prepare,sid,auth,cap,cancelled)
+                except asyncio.CancelledError:
+                    cancelled.set();raise
+                finally:watcher.cancel()
+                if cancelled.is_set():return
+                reply=json.loads(b''.join(e.get('body',b'') for e in captured))
+                reply.update(azure_recognizer_started=True,azure_authentication_verified=False,
+                    prayer_pcm_transport='WEBSOCKET_PCM16_16000_100MS')
+                return await JSONResponse(reply)(scope,receive,send)
+            except Exception:
+                return await JSONResponse(dict(success=False,error='AZURE_START_FAILED_RESET_REQUIRED'),503)(scope,receive,send)
+        if path=='/stop-broadcast-publication' and code==200:
+            await asyncio.to_thread(self.services.close,sid)
+            if stop_finalization is not None:
+                reply=json.loads(b''.join(e.get('body',b'') for e in captured))
+                reply['azure_finalization']=stop_finalization
+                return await JSONResponse(reply)(scope,receive,send)
+        for e in captured:await send(e)
+    async def socket(self,scope,receive,send):
+        ws=WebSocket(scope,receive,send)
+        if scope['path']=='/runtime-transport-probe':
+            # No audio, authentication, session, SDK, or publication operation.
+            await ws.accept()
+            await ws.send_json(dict(probeVersion=1,transport='WEBSOCKET',recognitionStarted=False))
+            return await ws.close(code=1000)
+        if scope['path']!='/prayer-pcm':return await ws.close(code=1008)
+        try:
+            service=self.services.get(ws.query_params['session_id'],ws.headers.get('authorization'),ws.headers.get('x-quran-session'))
+            if service.owner.broadcast_id!=ws.query_params['broadcast_id'] or service.state!='READY':raise ValueError('BROADCAST_MISMATCH')
+        except Exception:return await ws.close(code=1008)
+        await ws.accept()
+        try:
+            while True:
+                e=await ws.receive()
+                if e['type']=='websocket.disconnect':
+                    service.bridge.error='PCM_SOCKET_DISCONNECTED';break
+                if e.get('bytes') is not None:
+                    data=e['bytes']
+                    if len(data)<18:raise ValueError('SHORT_FRAME')
+                    seq,start,count=struct.unpack('<IQI',data[:16])
+                    if count*2!=len(data)-16 or count>1600:raise ValueError('FRAME_LENGTH')
+                    ack=service.frame(seq,start,data[16:]);await ws.send_json(ack)
+                elif e.get('text')=='EOF' or e.get('text','').startswith('EOF:'):
+                    expected=int(e['text'][4:]) if e['text'].startswith('EOF:') else None
+                    reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
+                    await ws.send_json(reply);await ws.close();return
+                else:raise ValueError('PCM_PROTOCOL')
+        except Exception:
+            service.bridge.error='PCM_STREAM_FAILED'
+            await ws.close(code=1011)
+        finally:
+            if service.bridge.error:
+                await asyncio.to_thread(self.services.close,service.session.session_id)
+    def close(self):self.services.close()
