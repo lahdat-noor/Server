@@ -6,12 +6,19 @@ from azure_prayer import AzureCueBridge
 from azure_session_input import AzureSessionInput,bounded_drain
 from azure_types import Key
 
+class PCMSourceClosed(ValueError):
+    """Terminal source closure, not a byte mismatch or a retryable delay."""
+
 class SourceLedger:
     def __init__(self,limit=16000*600):
         self.pcm=bytearray();self.frames={};self.next=1;self.condition=Condition();self.limit=limit
-        self.quran={};self.quran_end=None;self.failed=False
+        self.quran={};self.quran_end=None;self.failed=False;self.closed=False
+    def close(self):
+        with self.condition:
+            self.closed=True;self.condition.notify_all()
     def append(self,seq,start,pcm):
         with self.condition:
+            if self.closed:raise PCMSourceClosed('PCM_SOURCE_CLOSED')
             sig=(start,len(pcm),hashlib.sha256(pcm).hexdigest())
             if seq in self.frames:
                 if self.frames[seq]!=sig:raise ValueError('PCM_RETRY_CONFLICT')
@@ -23,10 +30,11 @@ class SourceLedger:
     def verify_quran(self,seq,start,pcm,timeout=3):
         end=start+len(pcm)//2;deadline=time.monotonic()+timeout
         with self.condition:
-            while len(self.pcm)//2<end and not self.failed:
+            while len(self.pcm)//2<end and not self.failed and not self.closed:
                 left=deadline-time.monotonic()
                 if left<=0:raise TimeoutError('PCM_SOURCE_NOT_AVAILABLE')
                 self.condition.wait(left)
+            if self.closed:raise PCMSourceClosed('PCM_SOURCE_CLOSED')
             if start<0 or self.failed or bytes(self.pcm[start*2:end*2])!=pcm:
                 self.failed=True;raise ValueError('QURAN_PCM_MISMATCH')
             sig=(start,end,hashlib.sha256(pcm).hexdigest())
@@ -41,7 +49,7 @@ class SourceLedger:
         with self.condition:
             target=len(self.pcm)//2 if expected is None else expected
             if target<0 or target>len(self.pcm)//2 or len(self.pcm)//2-target>=1280:return False
-            while self.quran_end!=target and self.pcm and not self.failed:
+            while self.quran_end!=target and self.pcm and not self.failed and not self.closed:
                 left=deadline-time.monotonic()
                 if left<=0:return False
                 self.condition.wait(left)
@@ -131,6 +139,7 @@ class SessionService:
         with self.lock:
             if self.closed:return
             self.closed=True
+        self.ledger.close()  # Wake pending HTTP admission before SDK teardown.
         try:self.finalize(require_quran=False)
         finally:
             self.wakes.put(None);self.worker.join(5)

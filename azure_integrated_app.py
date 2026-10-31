@@ -1,11 +1,11 @@
 """Controlled integration entrypoint: authenticated PCM socket + original Quran routes."""
-import asyncio,json,io,struct,os
+import asyncio,json,io,struct,os,logging,time
 from threading import Event
 import soundfile as sf
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket,WebSocketDisconnect
-from prayer_service import PrayerServices
+from prayer_service import PrayerServices,PCMSourceClosed
 
 def _set_quran_origin(service, origin):
     with service.session.prayer.state_lock:
@@ -75,12 +75,25 @@ class AzureIntegratedApp:
                         raise ValueError('PCM_FORMAT')
                     pcm=sf.read(io.BytesIO(body),dtype='int16')[0].astype('<i2').tobytes()
                     origin=int(req.headers['x-quran-capture-start'])
+                    admission_started=time.monotonic()
                     try:await asyncio.to_thread(service.ledger.verify_quran,int(form['sequence_number']),origin,pcm)
+                    except (TimeoutError,PCMSourceClosed) as exc:
+                        with service.ledger.condition:
+                            closed=service.ledger.closed
+                            admitted=len(service.ledger.pcm)//2
+                        detail='PCM_SOURCE_CLOSED' if closed else 'PCM_SOURCE_NOT_AVAILABLE'
+                        diagnostics=dict(sessionId=sid,sequenceNumber=int(form['sequence_number']),
+                            expectedPcmEndSample=origin+len(pcm)//2,admittedPcmEndSample=admitted,
+                            waitedMs=round((time.monotonic()-admission_started)*1000,2),retryable=not closed)
+                        logging.getLogger('uvicorn.error').warning('[PCMAdmission] %s %s',detail,json.dumps(diagnostics))
+                        return await JSONResponse(dict(success=False,error='AZURE_ADMISSION_FAILED',
+                            errorType=type(exc).__name__,detailCode=detail,**diagnostics),409 if closed else 503)(scope,receive,send)
                     except ValueError:
                         service.bridge.error='QURAN_PCM_MISMATCH';raise
                     await asyncio.to_thread(_set_quran_origin,service,origin)
                 if path=='/stop-broadcast-publication' and sid in self.services.sessions:
                     service=await asyncio.to_thread(self.services.get,sid,auth,cap)
+                    service.ledger.close()  # Explicit stop cancels source waits, not a recoverable delay.
                     stop_finalization=await asyncio.to_thread(service.finalize)
                     # Failed recognition finalization must not prevent stopping
                     # publication ownership and closing the SDK.
@@ -158,6 +171,8 @@ class AzureIntegratedApp:
             while True:
                 e=await ws.receive()
                 if e['type']=='websocket.disconnect':
+                    logging.getLogger('uvicorn.error').warning('[PCMStream] disconnect session=%s code=%s pcm_end=%s quran_end=%s',
+                        service.session.session_id,e.get('code'),len(service.ledger.pcm)//2,service.ledger.quran_end)
                     service.bridge.error='PCM_SOCKET_DISCONNECTED';break
                 if e.get('bytes') is not None:
                     data=e['bytes']
@@ -171,7 +186,9 @@ class AzureIntegratedApp:
                     reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
                     await ws.send_json(reply);await ws.close();return
                 else:raise ValueError('PCM_PROTOCOL')
-        except Exception:
+        except Exception as exc:
+            logging.getLogger('uvicorn.error').warning('[PCMStream] failed session=%s errorType=%s pcm_end=%s quran_end=%s',
+                service.session.session_id,type(exc).__name__,len(service.ledger.pcm)//2,service.ledger.quran_end)
             service.bridge.error='PCM_STREAM_FAILED'
             await ws.close(code=1011)
         finally:
