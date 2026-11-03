@@ -180,12 +180,9 @@ def install(env, WorkingE):
                 independent_acoustic_verification=False) for j in range(start,stop)]
             m['context_recovery_records']=[dict(canonical_word_index=j,label='CONTEXT_INFERRED',
                 canonical_word=db[key][1][j],observed_in_asr=False,can_prove_spoken=False,
-                authority=('E_BOUNDED_TWO_WORD_GAP_VALIDATION' if any(
-                    r.get('gap_kind')=='WITHIN_AYAH_TWO_WORDS' and r['missing_word_index']==j
-                    for r in m.get('adaptive_context_recovery_rules',[])) else
-                    'E_BOUNDED_CONTEXT_RECOVERY_WITH_ADAPTIVE_SINGLE_WORD_VALIDATION'),
-                rules=deepcopy([r for r in self.last_context_gap_candidates+m.get('adaptive_context_recovery_rules',[])+([m['pending_ayah_recovery']] if m.get('pending_ayah_recovery') else [])
-                    if (r['surah'],r['ayah'],r['missing_word_index'])==(*key,j)]),
+                authority='UNIFIED_BOUNDED_CONTEXT_RECOVERY',
+                rules=deepcopy([r for r in self.last_context_gap_candidates
+                    if (r['surah'],r['ayah'])==key and j in r.get('missing_word_indices',[r['missing_word_index']])]),
                 context_confirmation=deepcopy(self._source)) for j in sorted(inferred)]
             m['publication_diagnostics']=deepcopy(self.publication_events)
             return m
@@ -222,16 +219,14 @@ def install(env, WorkingE):
                     observed=set(range(len(query)))
                 if not observed:continue
                 missing=set(range(len(db[key][0])))-observed
-                rule=None
-                if len(missing)==1:
-                    rule=self.adaptive_recovery.historical_rule(self,key,observed,options)
-                if missing and not rule:
+                # Publisher orders exact historical spans; it cannot infer gaps.
+                if missing:
                     self._historical_pending[key]=deepcopy(ms)
-                    self._pub_log('HISTORICAL_CONTEXT_HOLD',location=list(key),missing=sorted(missing),reason='NO_UNAMBIGUOUS_SINGLE_WORD_RULE')
+                    self._pub_log('HISTORICAL_CONTEXT_HOLD',location=list(key),missing=sorted(missing),reason='MISSING_OBSERVED_HISTORY')
                     continue
                 self._historical_pending.pop(key,None)
                 stop=max(observed)+1
-                m=deepcopy(ms[0]);inf=[rule['missing_word_index']] if rule else []
+                m=deepcopy(ms[0]);inf=[]
                 self._historical_context_gaps[key]=set(inf)
                 records=[]
                 recorded=set()
@@ -251,29 +246,34 @@ def install(env, WorkingE):
                     overlap_count=stop,evidence_records=records,context_inferred_word_indices=inf,
                     historically_recovered_word_indices=sorted(observed),counts_as_current_update_progress=False,
                     current_recognized_word_count=0,has_unverified_context_words=bool(inf),
-                    adaptive_context_recovery_rules=[rule] if rule else [],location_confirmation=deepcopy(self._source))
-                if rule:
-                    m.update(safety_reason='One historical canonical word recovered from unambiguous ordered context; not acoustically verified',
-                        caption_basis='QURAN_REFERENCE_WITH_CONTEXT_RECOVERY',observed_in_asr=False,can_prove_spoken=False)
-                    self._pub_log('HISTORICAL_CONTEXT_RECOVERED',rule=rule)
+                    adaptive_context_recovery_rules=[],location_confirmation=deepcopy(self._source))
                 output.append(m)
             quran=[m for m in regular if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
             other=[m for m in regular if m not in quran]
             ordered=sorted(self._history_waiting_messages+output+quran,key=lambda m:(m['surah'],m['ayah'],m['matched_start_word']))
             self._history_waiting_messages=[]
+            # Historical gaps remain diagnostic; never hold current recitation
+            # behind an old incomplete caption or a backlog of repaired text.
             if self._historical_pending:
-                boundary=min(self._historical_pending)
-                ready=[]
-                for m in ordered:
-                    if (m['surah'],m['ayah'])>=boundary:self._history_waiting_messages.append(deepcopy(m))
-                    else:ready.append(m)
-                ordered=ready
-                self._pub_log('HISTORICAL_ORDER_HOLD',location=list(boundary),held_messages=len(self._history_waiting_messages))
+                self._pub_log('HISTORICAL_GAP_RETAINED_CURRENT_RELEASED',locations=[list(k) for k in self._historical_pending])
+            if len(self._historical_pending)>128:
+                for key in sorted(self._historical_pending)[:-128]:self._historical_pending.pop(key)
             return other+ordered
 
         def _filter_and_commit(self,messages):
             output=[]
             for m in messages:
+                # An explicit Ameen separator may finish the old Fatiha and
+                # start another surah in one primary query. Commit its ending
+                # to the SAME occurrence as its previously published prefix.
+                previous_occurrence=m.pop('_ameen_previous_occurrence',None)
+                if previous_occurrence is not None and previous_occurrence!=self.occurrence_id:
+                    current=self.occurrence_id
+                    try:
+                        self.occurrence_id=previous_occurrence
+                        output.extend(self._filter_and_commit([m]))
+                    finally:self.occurrence_id=current
+                    continue
                 if m.get('safety')!='SAFE_TO_DISPLAY' or not m.get('surah'):
                     output.append(m);continue
                 key=(m['surah'],m['ayah']);identity=self._identity(key)

@@ -3,6 +3,7 @@
 GP1 transition order is extended from milestone 1; raw rolling evidence is
 conservatively held when a new utterance cannot be distinguished from old audio.
 """
+from sync_status import SyncStatus
 from dataclasses import dataclass
 import re
 import unicodedata
@@ -235,6 +236,142 @@ class PrayerRuntime:
         self.utterance = UtteranceAudio()
         self.quran_audio_floor = None
         self.next_occurrence_pending = False
+        self.sync = SyncStatus()
+        self.recitation_phase = 'NOT_STANDING'
+        self.quran_observations = []
+        self.quran_expectation = None
+        self.recitation_generation=0
+        self.standing_confidence='UNKNOWN'
+        self.rakah_confidence='SUPPORTED'
+        self.standing_probe=None
+        self.recovery_log=[]
+        self.weak_quran_updates=0
+        self.known_standing_boundary=None
+        self.tasleem_phrases={}
+
+    def expected_recitation(self):
+        return self.context.expected_recitation(self.machine.rakah) if self.rakah_confidence=='SUPPORTED' else 'UNKNOWN'
+
+    @staticmethod
+    def _opening_kind(text):
+        # CHECK-ONLY fuzzy allowance: one edit TOTAL across at least two
+        # prefix tokens, with an exact anchor. Single-word cues must be exact.
+        words=normalize(text).split()
+        openings=(('BASMALA',['بسم','الله','الرحمن','الرحيم']),
+                  ('FATIHA',['الحمد','لله','رب','العالمين']))
+        def distance(a,b):
+            if abs(len(a)-len(b))>1:return 2
+            row=list(range(len(b)+1))
+            for i,x in enumerate(a,1):
+                nxt=[i]
+                for j,y in enumerate(b,1):nxt.append(min(nxt[-1]+1,row[j]+1,row[j-1]+(x!=y)))
+                row=nxt
+            return row[-1]
+        for kind,opening in openings:
+            prefix=words[:4]
+            if len(prefix)==1 and prefix[0]==opening[0]:return kind
+            if len(prefix)>=2:
+                costs=[distance(x,y) for x,y in zip(prefix,opening)]
+                if sum(costs)<=1 and 0 in costs:return kind
+        return None
+
+    def offer_standing_probe(self, text, start, end, session=None):
+        # Both ambiguous post-Sujud boundaries and suspected premature Ruku
+        # may be checked, never OFFLINE/Tilawah. Azure is never posture proof.
+        tilawah=self.machine.state in ('TILAWAH_PENDING','TILAWAH_SUJUD') and self.context.tilawah_policy!='DISABLED'
+        if self.machine.state not in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN','BOWING') and not tilawah:return False
+        kind=self._opening_kind(text)
+        words=normalize(text).split()
+        if kind is None and (self.machine.state=='BOWING' or tilawah) and session is not None and len(words)>=4:
+            db=session.environment['AYAH_WORDS'];index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
+            hits=[(key,j) for key in index.get(words[0],()) if key in db
+                for j in range(len(db[key][0])-len(words)+1) if db[key][0][j:j+len(words)]==words]
+            if len(hits)==1:kind='CONTINUATION'
+        now=(getattr(self,'quran_origin',0) or 0)+self.evidence.total
+        expires=min(end+128000,start+480000)
+        if (kind is None or end<=start or end<=self.evidence.last_cue_end or start<self.evidence.last_cue_end
+                or end>=start+480000 or now>expires):return False
+        if self.standing_probe is not None and start<=self.standing_probe['expires']:return False
+        bridge=getattr(self,'bridge',None)
+        self.standing_probe=dict(start=start,end=end,expires=expires,hard_end=start+480000,
+            epoch=bridge.identity[2] if bridge is not None else None,
+            generation=self.recitation_generation,kind=kind,progress=[],progress_end=start,progress_sources=[])
+        self.recovery_log.append(dict(reason='PARTIAL_OPENS_CHECK_ONLY',state=self.machine.state,start=start,end=end,kind=kind))
+        self.recovery_log=self.recovery_log[-128:]
+        return True
+
+    def quran_check_allowed(self):
+        if self.machine.quran_allowed():return True
+        p=self.standing_probe
+        now=(getattr(self,'quran_origin',0) or 0)+self.evidence.total
+        bridge=getattr(self,'bridge',None)
+        return bool(p and p['generation']==self.recitation_generation and p['start']>=self.evidence.last_cue_end and now<=p['expires'] and
+            (p.get('epoch') is None or bridge is not None and p['epoch']==bridge.identity[2]))
+
+    def quran_check_floor(self):
+        if not self.machine.quran_allowed() and self.quran_check_allowed():
+            return max(0,self.standing_probe['start']-(getattr(self,'quran_origin',0) or 0))
+        return self.quran_audio_floor
+
+    def try_recover_standing(self, session, raw, capture_start, capture_end):
+        p=self.standing_probe
+        if (not p or not self.quran_check_allowed() or self.machine.state not in
+                ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN','BOWING','TILAWAH_PENDING','TILAWAH_SUJUD')
+                or capture_start<p['start'] or capture_end<=p['end'] or capture_end>p['expires']):return None
+        words=normalize(raw).split();basmala=['بسم','الله','الرحمن','الرحيم']
+        had_basmala=words[:4]==basmala
+        if had_basmala:words=words[4:]
+        db=session.environment['AYAH_WORDS'];opening=db[1,2][0]+db[1,3][0]
+        # Sequential exact prefix evidence may extend the lease. Only disjoint
+        # source windows AND at least two additional exact tokens earn time.
+        # Overlapping revisions can confirm a full phrase, never renew time.
+        prior=p['progress'];candidate=words if words==opening[:len(words)] else prior+words
+        compatible=bool(candidate and len(candidate)<=len(opening) and candidate==opening[:len(candidate)])
+        if (compatible and len(candidate)>=len(prior)+2 and capture_start>=p['progress_end']):
+            p['progress']=candidate;p['progress_end']=capture_end
+            p['progress_sources'].append(dict(start=capture_start,end=capture_end,tokens=words))
+            p['expires']=min(p['hard_end'],max(p['expires'],capture_end+128000))
+        fatiha=(len(words)>=len(opening) and words[:len(opening)]==opening) or p['progress']==opening
+        alternative=False
+        if not fatiha and (had_basmala or p.get('kind') in ('BASMALA','CONTINUATION')) and len(words)>=4:
+            index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
+            hits=[key for key in index.get(words[0],()) if key in db and db[key][0]==words]
+            alternative=len(hits)==1
+        tilawah=self.machine.state in ('TILAWAH_PENDING','TILAWAH_SUJUD') and self.context.tilawah_policy!='DISABLED'
+        if tilawah and not fatiha and len(words)>=4:
+            index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
+            hits=[(key,j) for key in index.get(words[0],()) if key in db
+                for j in range(len(db[key][0])-len(words)+1) if db[key][0][j:j+len(words)]==words]
+            alternative=len(hits)==1
+        if not fatiha and not alternative:return None
+        before=self.machine.state
+        boundary=self.known_standing_boundary
+        next_count=bool(not tilawah and fatiha and self.rakah_confidence=='SUPPORTED' and boundary
+            and boundary==dict(state=before,rakah=self.machine.rakah,group=self.machine.group_index,
+                generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
+            and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD') and self.machine.rakah<self.machine.group.count)
+        if next_count:self.machine.rakah+=1
+        self.machine.state='STANDING_RECITATION'
+        self.standing_confidence='RECOVERED_FROM_RECITATION'
+        if not next_count and not tilawah:self.rakah_confidence='UNCERTAIN'
+        self.recitation_phase='FATIHA' if fatiha else 'SUBSEQUENT_RECITATION'
+        self.recitation_boundary=None if tilawah else p['start'];self.quran_audio_floor=p['start']
+        self.next_occurrence_pending=not tilawah
+        self.quran_expectation=None;self.quran_observations=[];self.standing_probe=None
+        self.known_standing_boundary=None
+        if not tilawah:self.recitation_generation+=1
+        if tilawah:self.machine.marker=None
+        if hasattr(self,'revision'):self.revision+=1
+        supported=self.rakah_confidence=='SUPPORTED'
+        self.sync.set_sync_status('prayer','SUPPORTED' if supported else 'UNCERTAIN',
+            'TILAWAH_CONTEXT_RECITATION_RESUMED' if tilawah else 'NEXT_RAKAH_RECOVERED_FROM_KNOWN_BOUNDARY' if next_count else 'STANDING_RECOVERED_RAKAH_UNCONFIRMED','QURAN_RECITATION_EVIDENCE')
+        self.recovery_log.append(dict(reason='TILAWAH_CONTEXT_RECITATION_RESUMED' if tilawah else 'STANDING_RECOVERED_FROM_COMPATIBLE_AZURE_AND_QURAN',previousState=before,
+            lastConfirmedRakah=self.machine.rakah,rakahConfidence=self.rakah_confidence,
+            countAdvanced=next_count,tilawahPerformedConfirmed=before=='TILAWAH_SUJUD' if tilawah else None,
+            confirmationSources=p['progress_sources'],retroactiveEvents=[]))
+        self.recovery_log=self.recovery_log[-128:]
+        # Never concatenate fragments into a fictional current ASR query.
+        return raw
 
     def fresh_rakah_query(self, raw, samples, window_start):
         # This is a non-mutating preview; run() remains the sole audio observer.
@@ -300,21 +437,96 @@ class PrayerRuntime:
             if (evidence['cue'] == 'TAKBIR' and before in ('OFFLINE', 'ALIGNING_ROWS')
                     and normalize(opening_text) != 'الله اكبر'):
                 reason = 'OPENING_REQUIRES_STANDALONE_TAKBIR'
+            elif (evidence['cue']=='TASLEEM' and before in ('GROUP_COMPLETE','PRAYER_COMPLETE')
+                    and self.tasleem_phrases.get(self.machine.group_index,(None,0))[1]==1
+                    and evidence.get('sourceSampleStart',evidence['acousticIslandStart'])>=self.tasleem_phrases[self.machine.group_index][0]):
+                reason='SUPPLEMENTARY_SPOKEN_TASLEEM'
+            elif evidence['cue']=='DUA' and self.rakah_confidence!='SUPPORTED':
+                reason='DUA_REQUIRES_SUPPORTED_RAKAH'
+            elif before=='DUA' and (evidence['cue']=='SUJUD_DHIKR' or
+                    (evidence['cue']=='TAKBIR' and self.standing_confidence=='UNCERTAIN')):
+                # Spoken prostration evidence contradicts continued standing,
+                # but cannot determine first/second Sujud after missed cues.
+                reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
+            elif before=='DUA' and evidence['cue']=='TASLEEM' and self.standing_confidence=='UNCERTAIN':
+                self.machine.state='TASLEEM_OBSERVED';reason='TRANSITION'
+            elif evidence['cue']=='TAKBIR' and before=='TILAWAH_PENDING':
+                reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
+            elif evidence['cue']=='TASMI' and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN'):
+                # A distinctive current rising phrase may recover posture even
+                # when both standing and bowing cues were lost. Never count a
+                # rakah or invent the missing intermediate movements.
+                self.machine.state='STANDING_UP'
+                self.rakah_confidence='UNCERTAIN'
+                reason='TRANSITION'
+            elif (self.rakah_confidence!='SUPPORTED' and evidence['cue']=='TAKBIR'
+                    and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','GROUP_COMPLETE')):
+                # Count uncertainty does not prevent a known sitting->standing
+                # posture change. After second Sujud the sitting/standing
+                # alternatives remain ambiguous; emit spoken cue, no ordinal.
+                self.machine.state='PRAYER_START' if before=='MIDDLE_TASHAHHUD' else 'POST_SUJUD_UNCERTAIN'
+                reason='TRANSITION'
+            elif self.rakah_confidence!='SUPPORTED' and evidence['cue']=='TASLEEM' and before in ('POST_SUJUD_UNCERTAIN','TASLEEM_OBSERVED','SUJUD_SECOND','MIDDLE_TASHAHHUD'):
+                self.machine.state='TASLEEM_OBSERVED'
+                reason='TRANSITION' # spoken ending evidence, NOT counted completion
+            elif self.rakah_confidence!='SUPPORTED' and evidence['cue']=='TAKBIR' and before=='POST_SUJUD_UNCERTAIN':
+                reason='AMBIGUOUS_POSTURE_CUE_OBSERVED' # no invented posture/count
             else:
                 reason = self.machine.apply(evidence['cue'])
             if (reason == 'TRANSITION' and evidence['cue'] == 'TASMI'
-                    and before in ('PRAYER_START', 'STANDING_RECITATION')):
+                    and before in ('PRAYER_START', 'STANDING_RECITATION','SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN')):
                 reason = 'RECOVERED_FROM_TASMI'
-                evidence['recovery'] = dict(reason='RUKU_CUE_NOT_OBSERVED',
+                evidence['recovery'] = dict(reason='STANDING_AND_RUKU_CUES_NOT_OBSERVED' if before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN') else 'RUKU_CUE_NOT_OBSERVED',
                     previousState=before, establishedState='STANDING_UP',
                     retroactiveEvents=[])
             self.last_evidence.append(dict(evidence, previousState=before,
                                           state=self.machine.state, decision=reason))
             self.utterance.last['transitionDecision'] = reason
+            if reason=='SUPPLEMENTARY_SPOKEN_TASLEEM':
+                evidence['supplementarySpokenTasleem']=True
+                self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],2)
+                self.commit_cue(evidence)
+                event=self.event(session,before,evidence)
+                event['eventType']='MOVEMENT' # spoken cue only; completion remains one-time
+                events.append(event)
+                continue
             if reason != 'TRANSITION':
                 self.last_diagnostic = reason
-            if reason in ('TRANSITION', 'RECOVERED_FROM_TASMI') or (reason == 'STATE_HOLD' and evidence['cue'] == 'TAHMID'):
+            if reason in ('TRANSITION', 'RECOVERED_FROM_TASMI','AMBIGUOUS_POSTURE_CUE_OBSERVED') or (reason == 'STATE_HOLD' and evidence['cue'] == 'TAHMID'):
+                recovered = reason == 'RECOVERED_FROM_TASMI'
+                self.standing_confidence=('UNCERTAIN' if reason=='AMBIGUOUS_POSTURE_CUE_OBSERVED' or self.machine.state in ('POST_SUJUD_UNCERTAIN','TILAWAH_PENDING','TASLEEM_OBSERVED') else
+                    'RECOVERED_FROM_TASMI' if recovered else 'SUPPORTED')
+                self.sync.set_sync_status('prayer','UNCERTAIN' if self.standing_confidence=='UNCERTAIN' or self.rakah_confidence!='SUPPORTED' else 'SUPPORTED',
+                    reason,'PRAYER_STATE')
+                if self.machine.quran_allowed():
+                    if self.machine.state == 'PRAYER_START':
+                        self.recitation_generation+=1
+                        self.standing_probe=None
+                        self.recitation_phase='EXPECTING_FATIHA'
+                        self.quran_expectation=None
+                        self.quran_observations=[]
+                        self.sync.set_sync_status('quran','NOT_APPLICABLE' if self.expected_recitation()=='SILENT' else 'UNKNOWN',
+                            'EXPECTED_SILENT_RECITATION' if self.expected_recitation()=='SILENT' else 'NEW_RAKAH','PRAYER_STATE')
+                    elif before=='TILAWAH_SUJUD':
+                        self.quran_audio_floor=evidence['acousticIslandEnd'];self.recitation_boundary=None
+                        self.next_occurrence_pending=False;self.recitation_phase='SUBSEQUENT_RECITATION'
+                        self.sync.set_sync_status('quran','SUPPORTED','TILAWAH_CURSOR_RETAINED','PRAYER_STATE')
+                else:
+                    if self.machine.state in ('BOWING','STANDING_UP'):
+                        self.recitation_generation+=1
+                        self.quran_expectation=None;self.quran_observations=[];self.standing_probe=None
+                    self.recitation_phase='TILAWAH_PAUSE' if self.machine.state.startswith('TILAWAH') else 'NOT_STANDING' 
+                    self.sync.set_sync_status('quran','NOT_APPLICABLE','CONFIRMED_MOVEMENT','PRAYER_STATE')
+                if self.rakah_confidence!='SUPPORTED' or self.standing_confidence=='UNCERTAIN':
+                    evidence.update(rakahConfidence=self.rakah_confidence,lastConfirmedRakah=self.machine.rakah,postureConfidence=self.standing_confidence)
                 self.commit_cue(evidence)
+                if evidence['cue']=='TASLEEM' and before=='FINAL_TASHAHHUD' and self.machine.state in ('GROUP_COMPLETE','PRAYER_COMPLETE'):
+                    self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],1)
+                self.known_standing_boundary=(dict(state=self.machine.state,rakah=self.machine.rakah,
+                    group=self.machine.group_index,generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
+                    if self.machine.state in ('SUJUD_SECOND','MIDDLE_TASHAHHUD') and self.rakah_confidence=='SUPPORTED' else None)
+                if self.standing_probe is not None and self.standing_probe['start']<evidence['acousticIslandEnd']:
+                    self.standing_probe=None # common path: Azure overrides commit_cue
                 events.append(self.event(session, before, evidence))
                 if (reason == 'TRANSITION' and self.machine.state == 'PRAYER_START'
                         and before in ('OFFLINE', 'ALIGNING_ROWS', 'SUJUD_SECOND', 'MIDDLE_TASHAHHUD', 'GROUP_COMPLETE')):
@@ -325,6 +537,75 @@ class PrayerRuntime:
 
     def commit_cue(self, evidence):
         self.utterance.commit(self.evidence, evidence)
+
+    def note_quran_result(self, session, raw, messages):
+        if not self.machine.quran_allowed():return
+        observed=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
+        tracker=session.word_progress
+        gaps=any(row.get('event') in ('RECOVERY_UNCERTAIN_HOLD','CURSOR_HOLD','FORWARD_SYNC_UNCERTAIN')
+                 for row in getattr(tracker,'trace',[]))
+        if observed:
+            self.weak_quran_updates=0
+            self.sync.set_sync_status('quran','SUPPORTED',
+                'BOUNDED_CONTEXT_RECOVERY' if any(m.get('context_inferred_word_indices') for m in observed) else 'QURAN_POSITION_OBSERVED','QURAN_TRACKER')
+            source=getattr(tracker,'_source',None)
+            if source:
+                origin=getattr(self,'quran_origin',0)
+                if origin is not None:
+                    # Quran buffers may reset at verified pauses. SDK offsets
+                    # remain continuous: retain both clocks, never compare a
+                    # buffer-local sample coordinate with a capture coordinate.
+                    buffer_origin=max(0,self.evidence.total-source['retained_source_length_samples'])
+                    bridge=getattr(self,'bridge',None)
+                    stream_epoch=bridge.identity[2] if bridge is not None else source['audio_context_epoch']
+                    row=dict(start=origin+buffer_origin+source['inference_window_start_sample'],
+                        end=origin+buffer_origin+source['inference_window_end_sample'],
+                        words=normalize(raw).split(),epoch=stream_epoch,
+                        quranBufferEpoch=source['audio_context_epoch'],rakah=self.machine.rakah,generation=self.recitation_generation)
+                    self.quran_observations.append(row);self.quran_observations=self.quran_observations[-32:]
+                    db=session.environment['AYAH_WORDS'];key=(tracker.surah,tracker.ayah)
+                    if key in db:
+                        floor=tracker.last_emitted_offset.get(key,-1); upcoming=[]
+                        for a in range(key[1],key[1]+3):
+                            if (key[0],a) not in db:break
+                            upcoming+=db[key[0],a][0][floor+1 if a==key[1] else 0:]
+                        self.quran_expectation=dict(row,words=upcoming[:12]) if upcoming else None
+                    # Positive context must be newly supported at actual Quran
+                    # positions in THIS decoded interval, not nearby weak speech.
+                    supported=0;literal=False;raw_indices=[]
+                    for message in observed:
+                        mk=(message.get('surah'),message.get('ayah'))
+                        if mk not in db:continue
+                        start=message.get('matched_start_word',0);stop=message.get('matched_end_word',0)
+                        inferred=set(message.get('context_inferred_word_indices',[]))
+                        current={pos['canonical_word_index'] for rec in message.get('evidence_records',[])
+                            if rec.get('sequence_number')==source['sequence_number']
+                            for pos in rec.get('matched_canonical_positions',[]) if (pos['surah'],pos['ayah'])==mk}
+                        current-={*inferred,*message.get('historically_recovered_word_indices',[])}
+                        raw_indices += [pos.get('original_normalized_token_index') for rec in message.get('evidence_records',[])
+                            if rec.get('sequence_number')==source['sequence_number'] for pos in rec.get('matched_canonical_positions',[])
+                            if pos['canonical_word_index'] in current and type(pos.get('original_normalized_token_index')) is int]
+                        supported+=len(current)
+                        literal=literal or any(db[mk][0][j:j+2]==['الله','اكبر'] and {j,j+1}<=current
+                            for j in range(start,max(start,stop-1)))
+                    row['takbir_supported']=literal and len(row['words'])>=4
+                    row['takbir_prefix_context']=supported>=4 and bool(self.quran_expectation and
+                        self.quran_expectation['words'][:2]==['الله','اكبر'])
+                    row['movement_takbir_tail']=(supported>=4 and row['words'][-2:]==['الله','اكبر'] and
+                        bool(raw_indices) and max(raw_indices)<len(row['words'])-2)
+        elif any(r.get('classification')=='EXACT_NEW_AUDIO_REPEAT' and
+                r.get('source',{}).get('sequence_number')==getattr(tracker,'_source',{}).get('sequence_number')
+                and r.get('source',{}).get('session_id')==getattr(tracker,'_source',{}).get('session_id')
+                and r.get('source',{}).get('audio_context_epoch')==getattr(tracker,'_source',{}).get('audio_context_epoch')
+                for r in getattr(tracker,'repetition_history',[])):
+            self.weak_quran_updates=0
+            self.sync.set_sync_status('quran','SUPPORTED','CURRENT_POSITION_REPETITION_CONFIRMED','QURAN_TRACKER')
+        elif raw.strip() and gaps and self.expected_recitation()!='SILENT':
+            self.weak_quran_updates+=1
+            if self.weak_quran_updates<3:return
+            self.sync.set_sync_status('quran','UNCERTAIN','UNRESOLVED_QURAN_EVIDENCE','QURAN_RECOVERY')
+            self.recitation_phase='UNCERTAIN_RECITATION'
+        # Empty/silent results and ordinary pauses do not manufacture failures.
 
     def confirm_recitation(self, session, messages, markers):
         events = []
@@ -340,6 +621,15 @@ class PrayerRuntime:
             self.recitation_boundary = None
             events.append(self.event(session, before, dict(cue='RECITATION', source='QURAN_POSITION_OBSERVED')))
         if observed and self.machine.state == 'STANDING_RECITATION':
+            tracker=getattr(session,'word_progress',None)
+            db=getattr(session,'environment',{}).get('AYAH_WORDS',{})
+            fatiha_done=bool(tracker and (1,7) in db and tracker.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1)
+            if any(m.get('surah')==1 for m in observed):
+                self.recitation_phase=('AFTER_FATIHA' if any(m.get('surah')==1 and m.get('ayah')==7 and
+                    (m.get('ayahComplete') or fatiha_done) for m in observed) else 'FATIHA')
+            else:
+                self.recitation_phase='SUBSEQUENT_RECITATION'
+            if fatiha_done:self.quran_expectation=None
             for m in observed:
                 key = (m.get('surah'), m.get('ayah'))
                 if key in markers and m.get('matched_end_word', 0) >= markers[key]:

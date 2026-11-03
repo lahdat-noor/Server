@@ -70,7 +70,15 @@ class SessionService:
         except Exception:
             self.bridge.close();self.state='FAILED';raise
         self.worker=Thread(target=self._publish_loop,daemon=True,name='prayer-publish-'+session.session_id)
+        self.sync_visible=False
+        self.previous_sync_callback=session.prayer.sync.on_sync_status_changed
+        session.prayer.sync.on_sync_status_changed=self.sync_changed
         self.worker.start();self.state='READY'
+    def sync_changed(self,previous,current,reason):
+        # Called under SyncStatus.lock: never acquire owner/state/publication locks.
+        # The publisher samples the CURRENT snapshot at its linearization point.
+        self.wake()
+        if self.previous_sync_callback:self.previous_sync_callback(previous,current,reason)
     def wake(self):
         try:self.wakes.put_nowait(True)
         except Full:pass
@@ -93,14 +101,22 @@ class SessionService:
     def publish(self):
         p=self.session.prayer
         with self.owner.lock,p.state_lock:
+            if self.owner.state!='active' or self.owner.uncertain or self.error:return
             events,p.pending_events=p.pending_events,[]
+            snapshot=p.sync.snapshot()
+            visible=any(value in ('UNCERTAIN','UNAVAILABLE') for value in snapshot['dimensions'].values())
+            if visible!=self.sync_visible:
+                self.sync_visible=visible
+                events.append(dict(action='UPDATE_SYNC_STATUS',displayType='SYNC_STATUS',contractVersion=2,
+                    text='',syncStatus=snapshot['status'],dimensions=snapshot['dimensions'],reason=snapshot['reason']))
             for event in events:
+                if event.get('evidence',{}).get('cue')=='AMEEN' and not p.ameen.can_publish(self.session,event):continue
                 self.ordinal+=1;self.session.display_sequence+=1
                 event.update(sessionId=self.session.session_id,broadcastSessionId=self.owner.broadcast_id,
                     sequenceNumber=self.session.continuous_audio_context.next_sequence-1,
                     fragmentIndex=0,messageId=f'{self.session.session_id}:azure:{self.ordinal}',
                     displaySequence=self.session.display_sequence)
-                event['clearTargetMessageId']=event['messageId']
+                if event.get('displayType')=='PRAYER_EVENT':event['clearTargetMessageId']=event['messageId']
                 response=dict(success=True,messages=[event])
                 self.attempted.append(event['messageId'])
                 self.server.publisher.finish(response,self.session.session_id,event['sequenceNumber'],
@@ -145,7 +161,10 @@ class SessionService:
             self.wakes.put(None);self.worker.join(5)
             try:self.bridge.close()
             except RuntimeError:self.error=self.error or self.bridge.error or 'BRIDGE_CLEANUP_FAILED'
-            finally:self.auth=self.cap=''
+            finally:
+                if self.session.prayer.sync.on_sync_status_changed==self.sync_changed:
+                    self.session.prayer.sync.on_sync_status_changed=self.previous_sync_callback
+                self.auth=self.cap=''
             if self.worker.is_alive():raise RuntimeError('PUBLISH_WORKER_TIMEOUT')
 
 class PrayerServices:

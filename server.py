@@ -2351,6 +2351,23 @@ class QuranWordProgress:
             "tracker_reason": "Standalone phrase; preserved Quran surah and word cursor"
         }]
 
+    def _basmala_is_verse_content(self, words):
+        # Do not split a literal phrase embedded in a Quran ayah. Location is
+        # still selected by the unchanged locator, not by this classification.
+        norm_basmala=normalize_arabic("بسم الله الرحمن الرحيم").split()
+        if not words:return False
+        for key in self._candidate_keys(words):
+            canonical=AYAH_WORDS[key][0]
+            for j in range(len(canonical)-len(words)+1):
+                if canonical[j:j+len(words)]!=words:continue
+                for i in range(len(canonical)-3):
+                    if canonical[i:i+4]!=norm_basmala or i==0:continue
+                    contextual=(j<=i-2 and j+len(words)>=i+4)
+                    locked=((self.surah,self.ayah)==key and j<=i and
+                        j+len(words)>=i+4 and self.last_emitted_offset.get(key,-1)>=j-1)
+                    if contextual or locked:return True
+        return False
+
     def process(self, hypothesis):
         # Diagnostic list is per ASR update and must not leak across sessions.
         self.last_context_gap_candidates = []
@@ -2362,15 +2379,16 @@ class QuranWordProgress:
         # Recognize the full basmala BEFORE the Quran verse current_recognition().tracker. The
         # phrase may occur alone or together with the next Quran verse.
         # Retain the order of any real Quran words before/after the phrase.
-        for phrase in ("بسم الله الرحمن الرحيم", "بسم الله الرحمان الرحيم"):
-            phrase_tokens = normalize_arabic(phrase).split()
-            n = len(phrase_tokens)
-            for i in range(len(words) - n + 1):
-                if words[i:i+n] == phrase_tokens:
-                    before = self.process(" ".join(words[:i])) if i else []
-                    basmala = self._emit_standalone_basmala(original)
-                    after = self.process(" ".join(words[i+n:])) if i+n < len(words) else []
-                    return before + basmala + after
+        if not self._basmala_is_verse_content(words):
+            for phrase in ("بسم الله الرحمن الرحيم", "بسم الله الرحمان الرحيم"):
+                phrase_tokens = normalize_arabic(phrase).split()
+                n = len(phrase_tokens)
+                for i in range(len(words) - n + 1):
+                    if words[i:i+n] == phrase_tokens:
+                        before = self.process(" ".join(words[:i])) if i else []
+                        basmala = self._emit_standalone_basmala(original)
+                        after = self.process(" ".join(words[i+n:])) if i+n < len(words) else []
+                        return before + basmala + after
 
         # A partial tail of a recently displayed basmala is not enough to
         # start Al-Fatiha. The guard ends once the previous acoustic view is
@@ -2656,6 +2674,7 @@ def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Fo
 def prayer_state_capabilities():
     return dict(releaseId='unified-server-rc1-staging-20261027',
                 candidateRevision='prayer-audio-context-20261029-06',
+                stabilizationRevision='worshipper-display-integration-20261103-08',
                 versionName='Unified Server — RC1',
                 referenceRevision='a5d82009d7e462cb8d68c5e3e3fa5b0075f3e24c',
                 enabled=ENABLE_PRAYER_STATE,
@@ -2974,7 +2993,7 @@ async def upload_audio_context(
                 inference_prayer = current_recognition().prayer if ENABLE_PRAYER_STATE else None
                 if getattr(inference_prayer, "external_azure", False):
                     with inference_prayer.state_lock:
-                        azure_nonrecitation = not inference_prayer.machine.quran_allowed()
+                        azure_nonrecitation = not inference_prayer.quran_check_allowed()
                 if azure_nonrecitation:
                     # PCM was appended above. Azure keeps listening independently;
                     # the next eligible request uses the existing confirmed floor.
@@ -2992,10 +3011,10 @@ async def upload_audio_context(
                     try:
                         inference_audio = state.inference_audio()
                         scope = current_recognition().prayer if ENABLE_PRAYER_STATE else None
-                        if scope is not None and scope.quran_audio_floor is not None:
+                        if scope is not None and scope.quran_check_floor() is not None:
                             absolute_base = scope.evidence.total + len(samples) - len(state.samples)
                             scoped_start = max(state.inference_window_start_sample,
-                                scope.quran_audio_floor - absolute_base)
+                                scope.quran_check_floor() - absolute_base)
                             scoped_start = min(len(state.samples), max(0, scoped_start))
                             state.inference_window_start_sample = scoped_start
                             state.inference_window_length_samples = len(state.samples)-scoped_start
@@ -3048,6 +3067,12 @@ async def upload_audio_context(
                                 prayer_owner_active = True
                                 fresh_prayer_query = prayer_runtime.fresh_rakah_query(primary_transcription,
                                     samples,max(0,absolute_base+state.inference_window_start_sample))
+                                if getattr(prayer_runtime,'external_azure',False):
+                                    with prayer_runtime.state_lock:
+                                        recovered_query=prayer_runtime.try_recover_standing(current_recognition(),primary_transcription,
+                                            prayer_runtime.quran_origin+max(0,absolute_base+state.inference_window_start_sample),
+                                            prayer_runtime.quran_origin+prayer_runtime.evidence.total+len(samples)) if prayer_runtime.quran_origin is not None else None
+                                        if recovered_query:fresh_prayer_query=recovered_query
                                 isolated = None
                                 request = None if getattr(prayer_runtime, 'external_azure', False) else prayer_runtime.utterance.request(prayer_runtime.evidence,
                                     primary_transcription, samples,
@@ -3177,6 +3202,7 @@ async def upload_audio_context(
                         messages = audio_context_hold("AZURE_MOVEMENT_SUPERSEDED", "Quran transaction rolled back after newer movement", primary_transcription)
                     if prayer_runtime is not None:
                         if getattr(prayer_runtime, "revision", None) == azure_selection_revision:
+                            prayer_runtime.note_quran_result(current_recognition(),primary_transcription,messages)
                             prayer_events += prayer_runtime.confirm_recitation(current_recognition(),messages,PRAYER_MARKERS)
                         else:
                             quran_tracking_allowed = False  # A newer cue superseded this Quran transaction.
@@ -3260,6 +3286,7 @@ async def upload_audio_context(
                     publication_response = response_payload
                     if prayer_runtime is not None:
                         presentation = []
+                        ameen_presentation=[]
                         for index, event in enumerate(prayer_events):
                             if not event.get('visible') or not event.get('text'):
                                 continue
@@ -3270,7 +3297,10 @@ async def upload_audio_context(
                                 messageId=f'{session_id}:{sequence_number}:prayer:{index}',
                                 displaySequence=current_recognition().display_sequence)
                             event['clearTargetMessageId'] = event['messageId']
-                            presentation.append(event)
+                            if event.get('evidence',{}).get('cue')=='AMEEN':
+                                if prayer_runtime.ameen.can_publish(current_recognition(),event,batch_sequence=sequence_number):
+                                    ameen_presentation.append(event)
+                            else:presentation.append(event)
                         if (prayer_runtime.machine.quran_allowed()
                                 and (not getattr(prayer_runtime, "external_azure", False)
                                      or (quran_tracking_allowed and prayer_runtime.quran_healthy()
@@ -3279,11 +3309,19 @@ async def upload_audio_context(
                             # order is monotonic. Original matching messages stay intact.
                             for message in messages:
                                 if message.get('safety') == 'SAFE_TO_DISPLAY' and message.get('text'):
+                                    if message.get('surah') not in (None,1) and ameen_presentation:
+                                        for phrase in ameen_presentation:
+                                            current_recognition().display_sequence+=1;phrase['displaySequence']=current_recognition().display_sequence
+                                            presentation.append(phrase)
+                                        ameen_presentation=[]
                                     shown = dict(message)
                                     shown.update(action='SHOW_QURAN', currentState=prayer_runtime.machine.state)
                                     current_recognition().display_sequence += 1
                                     shown['displaySequence'] = current_recognition().display_sequence
                                     presentation.append(shown)
+                        for phrase in ameen_presentation:
+                            current_recognition().display_sequence+=1;phrase['displaySequence']=current_recognition().display_sequence
+                            presentation.append(phrase)
                         response_payload.update(prayer_events=prayer_events, presentation_messages=presentation,
                             quran_tracking_allowed=quran_tracking_allowed,
                             quran_source_floor_sample=prayer_runtime.quran_audio_floor,

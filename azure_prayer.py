@@ -3,12 +3,13 @@
 The callback thread never takes model_lock/recognition-session.lock. Only final,
 standalone phrases with SDK source intervals inside admitted PCM may move state.
 """
+from ameen import AmeenCoordinator
 from dataclasses import dataclass
-from queue import Queue, Full
+from queue import Queue, Full, Empty
 from threading import RLock, Thread
 import hashlib
 import time
-from prayer_runtime import PrayerRuntime, normalize, PHRASES
+from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,65 @@ class AzurePrayerRuntime(PrayerRuntime):
         self.revision = 0
         self.bridge = None
         self.external_publisher=False
+        self.ambiguous_cues=[]
+        self.ameen=AmeenCoordinator(self)
+
+    def quran_takbir_expected(self, evidence):
+        if (not self.machine.quran_allowed() or evidence['cue']!='TAKBIR'
+                or self.expected_recitation()=='SILENT'):return False
+        if any(r.get('movement_takbir_tail',False) and r['epoch']==evidence['audio_context_epoch'] and
+            r.get('generation',self.recitation_generation)==self.recitation_generation and
+            r['start']<=evidence['sourceSampleStart']<evidence['sourceSampleEnd']<=r['end'] for r in self.quran_observations):return False
+        # An expected upcoming phrase alone is NOT positive acoustic context.
+        return any(r['rakah']==self.machine.rakah and r['epoch']==evidence['audio_context_epoch'] and
+            r.get('generation',self.recitation_generation)==self.recitation_generation and
+            r['start']<=evidence['sourceSampleStart']<evidence['sourceSampleEnd']<=r['end'] and
+            (r.get('takbir_supported',False) or r.get('takbir_prefix_context',False))
+            for r in self.quran_observations)
+
+    def defer_or_apply(self, session, evidence):
+        if self.ambiguous_cues and evidence['cue']=='TASMI':
+            # Distinctive later evidence recovers CURRENT posture; never replay
+            # an ambiguous older Takbir as a fictitious observed Ruku.
+            self.azure_decisions.append(dict(resultId=self.ambiguous_cues[0][1].get('resultId'),decision='TAKBIR_RETIRED_BY_DISTINCTIVE_TASMI'))
+            self.ambiguous_cues=[]
+            return self.apply_cues(session,[evidence],evidence['sourceSampleStart'])
+        if self.ambiguous_cues or self.quran_takbir_expected(evidence):
+            if len(self.ambiguous_cues)>=8:
+                self.bridge.error='AMBIGUOUS_CUE_LIMIT';return []
+            # Bounded wait on the EXISTING callback worker, never the PCM/event loop.
+            self.ambiguous_cues.append((time.monotonic()+1.5,evidence))
+            self.sync.set_sync_status('prayer','UNCERTAIN','QURAN_TAKBIR_AMBIGUITY','AZURE_COORDINATION')
+            self.last_evidence=[dict(evidence,decision='QURAN_TAKBIR_PENDING')]
+            return []
+        return self.apply_cues(session,[evidence],evidence['sourceSampleStart'])
+
+    def resolve_ambiguity(self, session, final=False):
+        events=[]
+        while self.ambiguous_cues:
+            deadline,e=self.ambiguous_cues[0]
+            rows=[r for r in self.quran_observations if r['rakah']==self.machine.rakah and
+                r['epoch']==e['audio_context_epoch'] and r['end']>=e['sourceSampleEnd']]
+            movement_tail=any(r.get('movement_takbir_tail',False) and r.get('generation',self.recitation_generation)==self.recitation_generation and
+                r['start']<=e['sourceSampleStart']<e['sourceSampleEnd']<=r['end'] for r in rows)
+            contradicted=not movement_tail and any(r.get('takbir_supported',False) and
+                r.get('generation',self.recitation_generation)==self.recitation_generation and
+                r['start']<=e['sourceSampleStart']<e['sourceSampleEnd']<=r['end'] for r in rows)
+            expired=final or time.monotonic()>=deadline
+            resolved=not contradicted and ((bool(rows) and not self.quran_takbir_expected(e)) or expired)
+            if not contradicted and not resolved:break
+            self.ambiguous_cues.pop(0)
+            if resolved:
+                self.azure_decisions.append(dict(resultId=e.get('resultId'),decision='BOUNDED_DEFERRAL_RELEASED_NO_CONFIRMED_QURAN_CONFLICT'))
+                events+=self.apply_cues(session,[e],e['sourceSampleStart'])
+            else:
+                self.azure_decisions.append(dict(resultId=e.get('resultId'),decision=
+                    'QURAN_TAKBIR_CONFLICT_HOLD' if contradicted else 'QURAN_TAKBIR_UNRESOLVED_HOLD'))
+                # Do not apply later generic Takbirs to an uncertain predecessor.
+                self.ambiguous_cues=[]
+                self.sync.set_sync_status('prayer','UNCERTAIN','TAKBIR_NOT_MOVEMENT_CONFIRMED','AZURE_COORDINATION')
+                break
+        return events
 
     @property
     def quran_audio_floor(self):
@@ -65,7 +125,8 @@ class AzurePrayerRuntime(PrayerRuntime):
 
     def confirm_recitation(self, session, messages, markers):
         with self.state_lock:
-            return super().confirm_recitation(session, messages, markers)
+            events=super().confirm_recitation(session, messages, markers)
+            return events+self.ameen.on_quran(session,messages)
 
     def commit_cue(self, evidence):
         # SDK phrase spans are not FastConformer VAD island identities.
@@ -118,6 +179,26 @@ class AzureCueBridge:
         self.runtime.bridge = self
         self.worker.start()
 
+    @property
+    def error(self):return getattr(self,'_error',None)
+
+    @error.setter
+    def error(self, value):
+        self._error=value
+        if value and hasattr(self,'runtime'):
+            self.runtime.sync.set_sync_status('pipeline','UNAVAILABLE',value,'AZURE_PIPELINE')
+
+    def _resolve_pending(self, final=False):
+        with self.owner.lock,self.runtime.state_lock:
+            if self.closed or self.error or self.runtime._closed_owner(self):
+                self.runtime.ambiguous_cues=[]
+                return
+            events=self.runtime.resolve_ambiguity(self.session,final)
+            if events:
+                self.runtime.pending_events.extend(events);self.runtime.revision+=1
+                notify=getattr(self,'notify',None)
+                if notify:notify()
+
     def feed_pcm(self, sequence, start, pcm):
         """Called by admitted PCM ingress, independent of Quran inference."""
         with self.lock:
@@ -169,11 +250,15 @@ class AzureCueBridge:
 
     def _work(self):
         while True:
-            item = self.queue.get()
+            try:item = self.queue.get(timeout=.05)
+            except Empty:
+                self._resolve_pending()
+                continue
             try:
                 if item is None:
                     return
                 self._process(item)
+                self._resolve_pending()
             except Exception as exc:
                 self.error = 'AZURE_RECONCILIATION_FAILED:' + type(exc).__name__
             finally:
@@ -207,6 +292,7 @@ class AzureCueBridge:
                 return decision('CALLBACK_ORDER')
             self.last_callback = r.callback_index
             if not r.final:
+                self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 self.partials[r.result_id] = fingerprint
                 while len(self.partials) > 256:
                     self.partials.pop(next(iter(self.partials)))
@@ -222,7 +308,19 @@ class AzureCueBridge:
             # save an old invalid Takbir to apply after a later state change.
             self.last_final_end = end
             cue = dict(PHRASES).get(fingerprint[0])
+            # Explicit scheduled post-ruku Witr opening may continue into the
+            # same final. Never split mixed movement commands without timings.
+            if (cue is None and self.runtime.machine.state=='STANDING_UP'
+                    and self.runtime.machine.group.section=='witr'
+                    and self.runtime.machine.rakah==self.runtime.machine.group.count
+                    and self.runtime.rakah_confidence=='SUPPORTED'
+                    and self.runtime.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'):
+                words,hits=commands(r.text)
+                if (any(kind=='DUA' and fingerprint[0].startswith(phrase+' ') for phrase,kind in PHRASES)
+                        and all(kind=='DUA' for _,_,kind in hits)):
+                    cue='DUA'
             if cue is None:
+                self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 return decision('NO_COMPLETE_STANDALONE_CUE')
             evidence = dict(cue=cue, spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
                 utteranceId='azure:'+r.result_id, sourceSampleStart=start, sourceSampleEnd=end,
@@ -235,7 +333,7 @@ class AzureCueBridge:
                 sequence_number=self.session.continuous_audio_context.next_sequence-1,
                 callbackIndex=r.callback_index)
             self.runtime.last_evidence = []
-            events = self.runtime.apply_cues(self.session, [evidence], start)
+            events = self.runtime.defer_or_apply(self.session, evidence)
             evidence.update(uploadedSampleStart=self.origin, uploadedSampleEnd=self.fed)
             evidence.pop('speechEnergyThreshold', None)  # No VAD claim for SDK spans.
             for row in self.runtime.last_evidence:
@@ -254,6 +352,7 @@ class AzureCueBridge:
                 return
             self.closed = True
         self.queue.join()
+        self._resolve_pending(final=True)
         self.queue.put(None)
         self.worker.join(5)
         if self.worker.is_alive():

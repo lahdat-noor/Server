@@ -153,7 +153,16 @@ class SingleImamPublisher:
         publish_ms = 0.0
         for index, message in enumerate(response.get("messages", [])):
             text = message.get("text") if message else None
-            if not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
+            status_packet = bool(message and message.get('action')=='UPDATE_SYNC_STATUS'
+                and message.get('displayType')=='SYNC_STATUS' and message.get('contractVersion')==2
+                and message.get('syncStatus') in ('SYNCED','UNCERTAIN','AUDIO_UNAVAILABLE')
+                and isinstance(message.get('dimensions'),dict)
+                and set(message['dimensions'])=={'quran','prayer','pipeline'}
+                and all(value in ('UNKNOWN','SUPPORTED','UNCERTAIN','UNAVAILABLE','NOT_APPLICABLE')
+                        for value in message['dimensions'].values())
+                and isinstance(message.get('reason'),str)
+                and text in (None,'') and not any(key in message for key in ('surah','ayah','wordStart','wordEnd')))
+            if not status_packet and not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
                     and isinstance(text, str) and text.strip()):
                 continue
             if not publish_audio:

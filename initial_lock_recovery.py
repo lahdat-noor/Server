@@ -20,8 +20,7 @@ def install(env):
         tokens=env['normalize_arabic'](text).split()
         for phrase in ('بسم الله الرحمن الرحيم','بسم الله الرحمان الرحيم'):
             prefix=env['normalize_arabic'](phrase).split()
-            for i in range(len(tokens)-3):
-                if tokens[i:i+4]==prefix:tokens=tokens[i+4:];break
+            if tokens[:4]==prefix:tokens=tokens[4:]
         remainder,tail,_=env['strip_post_basmala_overlap'](' '.join(tokens))
         return env['normalize_arabic'](remainder).split() if tail else tokens
 

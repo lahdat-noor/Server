@@ -8,6 +8,7 @@ PAYLOAD_FIELDS = (
     'displaySequence', 'previousAyahIncomplete', 'unobservedQuranGaps',
     'action', 'currentState', 'eventType', 'previousState', 'prayerName',
     'groupId', 'groupIndex', 'rakah', 'evidence',
+    'syncStatus', 'dimensions', 'reason',
     'visible', 'presentationLayer', 'durationMs', 'clearPolicy', 'clearTargetMessageId',
 )
 

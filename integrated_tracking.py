@@ -28,12 +28,15 @@ class EvidenceLedger:
 
     def observe(self, tokens, source):
         original = source['original_normalized_tokens']
-        starts = [i for i in range(len(original)-len(tokens)+1)
-                  if original[i:i+len(tokens)] == list(tokens)]
+        removed=set(source.get('excluded_non_quran_token_indices',()))
+        mapping=[i for i in range(len(original)) if i not in removed]
+        matching=[original[i] for i in mapping]
+        starts = [i for i in range(len(matching)-len(tokens)+1)
+                  if matching[i:i+len(tokens)] == list(tokens)]
         authority = source.get('prayer_occurrence_authorization')
         if authority:
-            starts = [i for i in starts if i >= authority['fresh_token_start']]
-        indices = tuple(range(starts[0], starts[0]+len(tokens))) if len(starts) == 1 else (None,)*len(tokens)
+            starts = [i for i in starts if not tokens or mapping[i] >= authority['fresh_token_start']]
+        indices = tuple(mapping[starts[0]:starts[0]+len(tokens)]) if len(starts) == 1 else (None,)*len(tokens)
         key = (source['session_id'], source['audio_context_epoch'],
                source['inference_window_start_sample'], source['inference_window_end_sample'], tuple(tokens))
         obs = Observation(tuple(tokens), deepcopy(source), indices)
@@ -139,9 +142,10 @@ def install(env, Accepted):
             self._adaptive_authorization = None
             self._recovery_previous_source = None
             self.skipped_ayah_transitions = []
+            self.gap_history = []
+            self.repetition_history = []
             self._forward_candidate = None
             self._two_word_observed_scope = {}
-            self._observed_only_resync = True
 
         def begin_prayer_occurrence(self, hypothesis, primary, boundary):
             """Verified rak'ah authority, with unchanged exact initial-lock rules.
@@ -150,11 +154,23 @@ def install(env, Accepted):
             session ownership, publication ordinals and prior publication IDs stay.
             """
             words = norm(hypothesis).split()
-            key = Core._find_first(self, words)
-            if key is None:
+            opening = words
+            basmala_only = False
+            for spelling in ('بسم الله الرحمن الرحيم', 'بسم الله الرحمان الرحيم'):
+                if words[:4] == norm(spelling).split():
+                    opening = words[4:]
+                    basmala_only = not opening
+                    break
+            # Basmala is a standalone display phrase, not a Quran-location prefix.
+            # Preserve the full fresh query below for the existing phrase emitter.
+            key = self._exact_adjacent_path(opening) or Core._find_first(self, opening)
+            if key is None and not basmala_only:
                 return False
             self.occurrence_id += 1
-            self.surah, self.ayah = key
+            self.surah, self.ayah = key if key is not None else (None,None)
+            if key is None:
+                # A fresh standalone Basmala authorizes no Quran location.
+                env['tracker'].reset()
             for field in ('confirmed', 'last_emitted_offset', 'pending_observed',
                           'contextual_waw_recovered', 'contextual_gap_recovered',
                           'phrase_acoustic_anchor', '_two_word_observed_scope'):
@@ -184,9 +200,16 @@ def install(env, Accepted):
             self.trace.append(dict(event=event, **details))
 
         def _source_record_E(self, hypothesis):
+            excluded=self.__dict__.pop('_ameen_excluded',())
+            original=self.__dict__.pop('_ameen_original',None)
+            if original is not None:hypothesis=original
             authority = self.__dict__.pop('_prayer_primary_source', None)
             if authority:
                 hypothesis = authority['primary']
+                if original is not None and excluded:
+                    raw_words=norm(hypothesis).split();part=norm(original).split()
+                    starts=[i for i in range(len(raw_words)-len(part)+1) if raw_words[i:i+len(part)]==part]
+                    excluded=[starts[0]+i for i in excluded] if len(starts)==1 else ()
             state = env['continuous_audio_context']
             support = self._request_recognition_source or dict(source_kind='STATE_WINDOW_METADATA',
                 inference_window_start_sample=state.inference_window_start_sample,
@@ -200,6 +223,7 @@ def install(env, Accepted):
                 hypothesis_sha256=sha256(str(hypothesis).encode('utf-8')).hexdigest(),
                 token_coordinates='NORMALIZED_TEXT_TOKENS_NOT_AUDIO_TIMESTAMPS',
                 acoustic_word_timestamps=None, independent_acoustic_verification=False,
+                **({'excluded_non_quran_token_indices':list(excluded)} if excluded else {}),
                 **({'prayer_occurrence_authorization': authority} if authority else {}))
 
         def _observe_candidates(self, words):
@@ -219,10 +243,25 @@ def install(env, Accepted):
                     self._candidate_cache.popitem(last=False)
             self.location_candidates = deepcopy(self._candidate_cache[token_key])
 
+        def _exact_adjacent_path(self, words):
+            # A complete, unique multi-ayah query can retain its TRUE beginning
+            # instead of locking only the highest-scoring later ayah.
+            if len(words)<6:return None
+            hits=[]
+            for key in index.get(words[0],()):
+                if key not in db or db[key][0][0]!=words[0]:continue
+                flat=[];count=0
+                for a in range(key[1],key[1]+4):
+                    if (key[0],a) not in db:break
+                    flat+=db[key[0],a][0];count+=1
+                    if len(flat)>=len(words):break
+                if flat==words and count>=2:hits.append(key)
+            return hits[0] if len(hits)==1 else None
+
         def _find_first(self, words):
             self.ledger.observe(words, self._source)
             self._observe_candidates(words)
-            first = super()._find_first(words)
+            first = self._exact_adjacent_path(words) or super()._find_first(words)
             self._locking_key = first
             self._log('LOCATION_CONFIRMED' if first else 'LOCATION_HOLD',
                 location=list(first) if first else None, candidates=self.location_candidates,
@@ -266,283 +305,12 @@ def install(env, Accepted):
             return progress
 
         def _single_missing_word_candidate(self, key, pending, floor, transcript):
-            if self._observed_only_resync:
-                return None
-            if not adaptive.fresh_update(self):return None
-            future={j for j in pending if j>floor}
-            if future and floor+1 not in pending and len(set(range(floor+1,max(future)+1))-future)>1:
-                return None
-            if self._adaptive_authorization is not None:
-                candidate=self._adaptive_authorization
-                if (candidate['surah'],candidate['ayah'],candidate['missing_word_index'])==(*key,floor+1):
-                    return deepcopy(candidate)
-            candidate = super()._single_missing_word_candidate(key, pending, floor, transcript)
-            if not candidate:
-                candidate = self._forward_supported_gap(key, pending, floor)
-            if candidate and candidate['evidence_mode']=='SAME_ASR_HYPOTHESIS':
-                # The literal adjacent pair and the aligned right position
-                # must be the SAME occurrence, not two repeated right words.
-                li=floor if floor>=0 else len(db[(key[0],key[1]-1)][0])-1
-                lk=key if floor>=0 else (key[0],key[1]-1)
-                left=self.ledger.positions.get((*lk,li))
-                right=self.ledger.positions.get((*key,floor+2))
-                if left and right and adaptive.same(left['latest'],right['latest']):
-                    lp=adaptive.point(left['latest'],lk,li);rp=adaptive.point(right['latest'],key,floor+2)
-                    if lp and rp:
-                        li=lp.get('original_normalized_token_index');ri=rp.get('original_normalized_token_index')
-                        if li is None or ri is None:
-                            if left['latest']['matching_tokens']!=right['latest']['matching_tokens']:candidate=None
-                            li=lp['matching_token_index'];ri=rp['matching_token_index']
-                        if ri!=li+1:candidate=None
-            if (candidate and candidate['gap_kind'] == 'NEXT_AYAH_FIRST_WORD'
-                    and candidate['evidence_mode'] != 'SAME_ASR_HYPOTHESIS'
-                    and not candidate['second_right_anchor']):
-                words = norm(transcript).split()
-                forward = env['ayah_evidence'](words, (key[0], key[1]+1))
-                if not (forward and (forward['longest'] >= 2 or forward['unique'])):
-                    self._log('GAP_HOLD', position=[*key, candidate['missing_word_index']],
-                        reason='LONE_RIGHT_ANCHOR_WAIT_FOR_CORRECTION_OR_FORWARD_PROGRESS')
-                    candidate = None
-            if not candidate:
-                candidate=adaptive.rule(self,key,pending,floor,transcript)
-            if not candidate:return None
-            self._log('GAP_RECOVERY', position=[*key, candidate['missing_word_index']],
-                rule=candidate, acoustic_word_verified=False)
-            return candidate
+            # The unified authority below commits all authorized gaps together.
+            return None
 
-        def _forward_supported_gap(self, key, pending, floor):
-            """One same-ayah gap: prior right evidence + NEW ordered progress.
 
-            This is explicitly canonical inference, never missing-word ASR
-            confirmation. No completion on repeats, initial lock, inferred-left
-            chains, multiple gaps, or an unchanged acoustic end coordinate.
-            """
-            step = self._emit_step
-            if (not step or step['key'] != key or step['initial'] or floor < 0
-                    or floor in self.contextual_gap_recovered.get(key, set())):
-                return None
-            expected = floor+1
-            if expected in pending or expected+1 not in step['prior_pending']:
-                return None
-            old_max = max(step['prior_pending'], default=floor)
-            new = step['current_matched']-set(range(old_max+1))
-            if not new or not (step['longest'] >= 2 or step['unique']):
-                return None
-            end = max(pending)
-            if not set(range(expected+1,end+1)) <= pending:
-                return None
-            anchor = self.phrase_acoustic_anchor.get(self._phrase_identity(key))
-            source = self._source
-            if not anchor or (source['audio_context_epoch'] != anchor[1]
-                              or source['inference_window_end_sample'] <= anchor[2]):
-                return None
-            if (*key, floor) not in self.ledger.positions or (*key, expected+1) not in self.ledger.positions:
-                return None
-            candidate = dict(surah=key[0],ayah=key[1],missing_word_index=expected,
-                missing_word=db[key][1][expected],gap_kind='WITHIN_AYAH',
-                evidence_mode='PRIOR_PENDING_RIGHT_PLUS_NEW_FORWARD_EXACT_POSITIONS',
-                second_right_anchor=True, observed_in_asr=False,can_prove_spoken=False,
-                action='CANONICAL_BACKFILL',new_current_positions=sorted(new),
-                left_anchor=db[key][0][floor],right_anchor=db[key][0][expected+1])
-            return candidate
 
-        def _resume_pending_ayah(self, hypothesis):
-            """Revisit one retained first-word gap on fresh adjacent progress.
 
-            This does not recognize the absent word. It releases an explicitly
-            inferred canonical first word plus already observed remaining words,
-            before reprocessing the CURRENT query through the unchanged cursor.
-            Sample-end advancement is a freshness gate, not word alignment.
-            """
-            if not (env['ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS'] and
-                    env['ENABLE_SINGLE_WORD_CONTEXT_BACKFILL']) or self.surah is None:
-                return []
-            if self._observed_only_resync:
-                return []
-            resumed=self._resume_internal_adaptive(hypothesis)
-            if resumed:return resumed
-            left = (self.surah, self.ayah)
-            key = (self.surah, self.ayah+1)
-            following = (self.surah, self.ayah+2)
-            if any(k not in db for k in (left, key, following)):
-                return []
-            last = len(db[left][0])-1
-            canonical = db[key][0]
-            # Exactly ONE absent word; every other target word was observed.
-            if (len(canonical) < 2 or self.last_emitted_offset.get(left, -1) != last
-                    or last in self.contextual_gap_recovered.get(left, set())
-                    or self.last_emitted_offset.get(key, -1) != -1
-                    or self.pending_observed.get(key, set()) != set(range(1, len(canonical)))):
-                return []
-            words = norm(hypothesis).split()
-            forward = db[following][0]
-            if len(forward) < 2 or words[:2] != forward[:2]:
-                return []
-            if any(obs.tokens == tuple(words)
-                   and obs.source['session_id'] == self._source['session_id']
-                   and obs.source['audio_context_epoch'] == self._source['audio_context_epoch']
-                   and obs.source['sequence_number'] < self._source['sequence_number']
-                   for obs in self.ledger.journal.values()):
-                return []  # A repeated interpretation is not NEW forward support.
-            ev = env['ayah_evidence'](words, following)
-            if not (ev and {0, 1} <= ev['matched'] and ev['longest'] >= 2
-                    and self._is_fresh_acoustic_evidence(following)):
-                return []
-            left_item = self.ledger.positions.get((*left, last))
-            right_items = [self.ledger.positions.get((*key, j)) for j in range(1, len(canonical))]
-            if not left_item or not all(right_items):
-                return []
-            left_source = left_item['first']
-            rights = [item['first'] for item in right_items]
-            source = self._source
-            for original in [left_source]+rights:
-                if (original['session_id'] != source['session_id']
-                        or original['audio_context_epoch'] != source['audio_context_epoch']
-                        or original['sequence_number'] >= source['sequence_number']
-                        or original['inference_window_end_sample'] >= source['inference_window_end_sample']
-                        or original['matched_canonical_positions'][0]['support_kind'] != 'EXACT_NORMALIZED_ASR_TOKEN'):
-                    return []
-            right = rights[0]
-            if (right['sequence_number'] <= left_source['sequence_number']
-                    or right['inference_window_end_sample'] <= left_source['inference_window_end_sample']
-                    or right['matching_tokens'][:len(canonical)-1] != canonical[1:]
-                    or db[left][0][-1] in right['matching_tokens']):
-                return []
-            # Common right anchors need two consecutive positions supported by
-            # the SAME original query, never a concatenation of rolling texts.
-            unique = index.get(canonical[1], set()) == {key}
-            second_right = (len(canonical) >= 3 and
-                all(r['hypothesis_sha256'] == right['hypothesis_sha256']
-                    and r['sequence_number'] == right['sequence_number'] for r in rights[:2]))
-            if not (unique or second_right):
-                return []
-            rule = dict(surah=key[0], ayah=key[1], missing_word_index=0,
-                missing_word=db[key][1][0], gap_kind='NEXT_AYAH_FIRST_WORD',
-                evidence_mode='RETAINED_RIGHT_PLUS_NEW_ADJACENT_AYAH_PREFIX',
-                observed_in_asr=False, can_prove_spoken=False, action='CANONICAL_BACKFILL',
-                left_source=deepcopy(left_source), right_sources=deepcopy(rights),
-                forward_source=deepcopy(source), forward_location=list(following),
-                forward_observed_positions=sorted(ev['matched']))
-            self.last_context_gap_candidates.append(rule)
-            self.contextual_gap_recovered.setdefault(key, set()).add(0)
-            self.pending_observed[key].add(0)
-            self._log('PENDING_AYAH_RESYNCHRONIZED', rule=rule, acoustic_word_verified=False)
-            messages = self._emit(key, dict(matched=set(), recovered=set()), hypothesis,
-                                  'E_PENDING_AYAH_CONTEXT_RECOVERY')
-            for message in messages:
-                message['pending_ayah_recovery'] = deepcopy(rule)
-            if messages:
-                self.ayah = key[1]
-            return messages
-
-        def _resume_internal_adaptive(self,hypothesis):
-            key=(self.surah,self.ayah)
-            if key not in db:return []
-            floor=self.last_emitted_offset.get(key,-1)
-            pending=self.pending_observed.get(key,set())
-            if floor<0 or not pending or max(pending)!=len(db[key][0])-1:return []
-            words=norm(hypothesis).split()
-            if any(obs.tokens==tuple(words) and obs.source['sequence_number']<self._source['sequence_number']
-                and obs.source['session_id']==self._scope and obs.source['audio_context_epoch']==self._source['audio_context_epoch']
-                for obs in self.ledger.journal.values()):return []
-            rule=adaptive.rule(self,key,pending,floor,hypothesis,forward=self._source)
-            if not rule:return []
-            self.last_context_gap_candidates.append(rule)
-            self.contextual_gap_recovered.setdefault(key,set()).add(rule['missing_word_index'])
-            self.pending_observed[key].add(rule['missing_word_index'])
-            messages=self._emit(key,dict(matched=set(),recovered=set()),hypothesis,'E_ADAPTIVE_PENDING_CONTEXT_RECOVERY')
-            for m in messages:m['adaptive_context_recovery_rules']=[deepcopy(rule)]
-            self._log('ADAPTIVE_PENDING_RESYNCHRONIZED',rule=rule,acoustic_word_verified=False)
-            return messages
-
-        def _two_word_gap_rules(self, key, pending, floor):
-            """Exactly two internal omissions, with an exact complete right tail.
-
-            This rule never selects a location, seeds an initial lock, merges
-            hypotheses or treats repeated rolling interpretations as votes.
-            Original token coordinates, ordered source freshness, occurrence
-            scope and a unique Quran deletion footprint are mandatory.
-            """
-            if self._observed_only_resync:
-                return []
-            step=self._emit_step;current=self._source
-            if not (env['ENABLE_SINGLE_WORD_CONTEXT_BACKFILL'] and
-                    env['ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS']):return []
-            if (not step or step['initial'] or floor<0 or key[0]!=self.surah
-                    or key[1] not in (self.ayah,self.ayah+1)
-                    or not adaptive.fresh_update(self)
-                    or self.contextual_gap_recovered.get(key)
-                    or self.contextual_waw_recovered.get(key)):
-                return []
-            missing=[floor+1,floor+2];right_start=floor+3;words=db[key][0]
-            if right_start+1>=len(words):return []
-            if pending != set(range(right_start,len(words))):return []
-            scope=(current['session_id'],self.occurrence_id,current['audio_context_epoch'])
-
-            def valid(source,j):
-                if not source or not adaptive.exact(source,key,j):return False
-                if self._two_word_observed_scope.get((*key,j))!=scope:return False
-                if (source['session_id']!=current['session_id']
-                        or source['audio_context_epoch']!=current['audio_context_epoch']
-                        or source['sequence_number']>current['sequence_number']
-                        or not 0<=source['inference_window_start_sample']<source['inference_window_end_sample']<=current['inference_window_end_sample']
-                        or source['inference_window_length_samples']!=source['inference_window_end_sample']-source['inference_window_start_sample']
-                        or sha256(source['hypothesis'].encode('utf-8')).hexdigest()!=source['hypothesis_sha256']):return False
-                p=adaptive.point(source,key,j);i=p.get('original_normalized_token_index')
-                original=norm(source['hypothesis']).split()
-                return (isinstance(i,int) and 0<=i<len(original)
-                        and original==source['original_normalized_tokens']
-                        and original[i]==words[j])
-
-            left_item=self.ledger.positions.get((*key,floor))
-            left=left_item['latest'] if left_item else None
-            rights=[self.ledger.positions.get((*key,j),{}).get('latest') for j in range(right_start,len(words))]
-            if not valid(left,floor) or not all(valid(s,j) for j,s in zip(range(right_start,len(words)),rights)):return []
-            right=rights[0]
-            if not adaptive.same(right,current) or not all(adaptive.same(s,right) for s in rights):return []
-            raw=right['original_normalized_tokens']
-            ri=adaptive.point(right,key,right_start)['original_normalized_token_index']
-            if raw[ri:]!=words[right_start:]:return []
-            if any(adaptive.point(s,key,j)['original_normalized_token_index']!=ri+j-right_start
-                   for j,s in zip(range(right_start,len(words)),rights)):return []
-            # A repeated interpretation is not an additional authorization.
-            if any(obs.tokens==tuple(right['matching_tokens'])
-                   and obs.source['session_id']==current['session_id']
-                   and obs.source['audio_context_epoch']==current['audio_context_epoch']
-                   and obs.source['sequence_number']<current['sequence_number']
-                   for obs in self.ledger.journal.values()):return []
-            if adaptive.same(left,right):
-                li=adaptive.point(left,key,floor)['original_normalized_token_index']
-                if ri!=li+1:return []
-                prefix=words[:floor+1];previous=(key[0],key[1]-1)
-                if previous in db:prefix=db[previous][0]+prefix
-                if raw[:li+1]!=prefix[-(li+1):]:return []
-            elif (ri!=0 or left['sequence_number']>=right['sequence_number']
-                    or left['inference_window_end_sample']>=right['inference_window_end_sample']):return []
-            left_tokens=[]
-            for j in range(floor,max(-1,floor-3),-1):
-                source=self.ledger.positions.get((*key,j),{}).get('latest')
-                if not valid(source,j):break
-                left_tokens.insert(0,words[j])
-            hits=[]
-            for candidate,(canonical,_) in db.items():
-                for start in range(len(left_tokens),len(canonical)-1-len(rights)):
-                    if (canonical[start-len(left_tokens):start]==left_tokens
-                            and canonical[start+2:start+2+len(rights)]==words[right_start:]):
-                        hits.append((*candidate,start))
-            if hits!=[(*key,missing[0])]:return []
-            rules=[]
-            for j in missing:
-                rules.append(dict(surah=key[0],ayah=key[1],missing_word_index=j,
-                    missing_word=db[key][1][j],missing_word_indices=missing,
-                    gap_kind='WITHIN_AYAH_TWO_WORDS',action='CANONICAL_BACKFILL',
-                    observed_in_asr=False,context_inferred=True,can_prove_spoken=False,
-                    label='CONTEXT_INFERRED',evidence_mode='BOUNDED_TWO_WORD_EXACT_CONTEXT',
-                    left_source=deepcopy(left),right_sources=deepcopy(rights),
-                    competing_locations=[list(p) for p in hits],
-                    location_authority='CONFIRMED_NATIVE_AYAH_PREFIX',
-                    recitation_occurrence_id=self.occurrence_id))
-            return rules
 
         def _emit(self, key, ev, original_transcript, decision, evidence_transcript=None):
             words = norm(original_transcript if evidence_transcript is None else evidence_transcript).split()
@@ -582,33 +350,23 @@ def install(env, Accepted):
                 longest=ev.get('longest',0), unique=ev.get('unique',False))
             try:
                 messages = super()._emit(key, selected, original_transcript, decision, evidence_transcript)
-                # The first native emit may commit a genuine prefix before
-                # reaching a gap. Re-evaluate that gap in this SAME query.
-                # Native _emit still owns inference flags, cursor and ordering.
+                # One authority; no native/adaptive/two-word competing decisions.
                 floor=self.last_emitted_offset.get(key,-1)
                 pending=self.pending_observed.get(key,set())
-                two_rules=(self._two_word_gap_rules(key,pending,floor)
-                           if decision in ('WORD_PROGRESS','WORD_FORWARD') else [])
-                if two_rules:
-                    self.last_context_gap_candidates.extend(deepcopy(two_rules))
-                    offsets={r['missing_word_index'] for r in two_rules}
-                    self.contextual_gap_recovered.setdefault(key,set()).update(offsets)
-                    pending.update(offsets)
-                    extra=super()._emit(key,dict(matched=set(),recovered=set()),original_transcript,decision,evidence_transcript)
-                    if extra and messages:
-                        messages=[self._message_for(key,messages[0]['matched_start_word'],extra[-1]['matched_end_word'],original_transcript,decision)]
-                    else:messages+=extra
-                    self._log('BOUNDED_TWO_WORD_CONTEXT_RECOVERY',rules=two_rules,acoustic_votes_added=0)
-                rule=adaptive.rule(self,key,pending,floor,original_transcript if evidence_transcript is None else evidence_transcript)
-                if rule:
-                    self._adaptive_authorization=rule
-                    try:
+                future=sorted(j for j in pending if j>floor)
+                if future and floor+1 not in pending:
+                    start=future[0]
+                    rules=adaptive.authorize(self,key,floor,key,start,pending)
+                    if rules:
+                        for rule in rules:
+                            offsets=set(rule['missing_word_indices'])
+                            self.contextual_gap_recovered.setdefault(key,set()).update(offsets)
+                            self.pending_observed[key].update(offsets)
+                            self.last_context_gap_candidates.append(rule)
                         extra=super()._emit(key,dict(matched=set(),recovered=set()),original_transcript,decision,evidence_transcript)
                         if extra and messages:
                             messages=[self._message_for(key,messages[0]['matched_start_word'],extra[-1]['matched_end_word'],original_transcript,decision)]
-                            self._log('SAME_UPDATE_CONTIGUOUS_GROUP',location=list(key),acoustic_votes_added=0)
                         else:messages+=extra
-                    finally:self._adaptive_authorization=None
             finally:
                 self._emit_step = None
             if not messages and self.pending_observed.get(key):
@@ -739,9 +497,43 @@ def install(env, Accepted):
             return messages
 
         def _recover_final_word_at_boundary(self, next_key, next_ev, transcript):
-            if self._observed_only_resync:
-                return []
-            return super()._recover_final_word_at_boundary(next_key, next_ev, transcript)
+            return self._resume_forward_evidence(transcript)
+
+        def _record_observed_next_prefix(self, current, floor, key, start, prior):
+            """Carry exact ASR tokens adjacent to an already confirmed ayah end.
+
+            A later distinct anchor selects the next ayah. Never infer a missing
+            canonical word, search another verse, or count rolling views as votes.
+            """
+            if (key != (current[0], current[1]+1) or start <= 0
+                    or floor != len(db[current][0])-1
+                    or self.confirmed.get(current,set()) != set(range(len(db[current][0])))
+                    or self._two_word_observed_scope.get((*current,floor)) !=
+                       (self._source['session_id'],self.occurrence_id,self._source['audio_context_epoch'])):
+                return set()
+            point = adaptive.point(prior,current,floor)
+            raw = prior.get('original_normalized_tokens',[])
+            i = point.get('original_normalized_token_index') if point else None
+            if (not isinstance(i,int) or i < 0 or i >= len(raw)
+                    or raw != norm(prior.get('hypothesis','')).split()
+                    or sha256(prior.get('hypothesis','').encode('utf-8')).hexdigest() != prior.get('hypothesis_sha256')
+                    or raw[i] != db[current][0][floor]
+                    or raw[i+1:i+1+start] != db[key][0][:start]):
+                return set()
+            fresh = prior.get('prayer_occurrence_authorization',{}).get('fresh_token_start',0)
+            if i < fresh:
+                return set()
+            for j in range(start):
+                proof = deepcopy(prior)
+                proof.update(matching_tokens=raw[i+1:i+1+start],
+                    original_normalized_token_indices=list(range(i+1,i+1+start)),
+                    matched_canonical_positions=[dict(surah=key[0],ayah=key[1],canonical_word_index=j,
+                        canonical_token=db[key][0][j],transcript_token=raw[i+1+j],matching_token_index=j,
+                        original_normalized_token_index=i+1+j,support_kind='EXACT_NORMALIZED_ASR_TOKEN')])
+                self.ledger.positions[(*key,j)] = dict(first=proof,latest=proof)
+            self._log('OBSERVED_NEXT_PREFIX_RETAINED',location=list(key),positions=list(range(start)),
+                source_sequence=prior['sequence_number'],acoustic_votes_added=0)
+            return set(range(start))
 
         def _resume_forward_evidence(self, hypothesis):
             """Bounded exact-position resync using the existing source ledger.
@@ -914,6 +706,37 @@ def install(env, Accepted):
                         transcript_token=words[i],matching_token_index=i,
                         original_normalized_token_index=raw_start+i,support_kind='EXACT_NORMALIZED_ASR_TOKEN')])
                 self.ledger.positions[(*key,j)] = dict(first=proof,latest=proof)
+                self._two_word_observed_scope[(*key,j)]=(source['session_id'],self.occurrence_id,source['audio_context_epoch'])
+            prefix = self._record_observed_next_prefix(current,floor,key,start,prior)
+            if prefix:
+                start = 0
+                for gap in gaps:
+                    if (gap['surah'],gap['ayah']) == key:
+                        gap['missingWordIndices'] = [j for j in gap['missingWordIndices'] if j not in prefix]
+                gaps = [gap for gap in gaps if gap['missingWordIndices']]
+            recovered=[]
+            if gaps:
+                rules=adaptive.authorize(self,current,floor,key,start,set(range(start,stop)))
+                if not rules:
+                    self.gap_history.append(dict(gaps=deepcopy(gaps),confirmedLocation=[*key,start],
+                        source=deepcopy(source),reason='CURRENT_POSITION_REACQUIRED_WITH_UNRESOLVED_HISTORY'))
+                    self.gap_history=self.gap_history[-128:]
+                    self._log('CURRENT_POSITION_REACQUIRED',gaps=gaps,position=[*key,start],
+                        compensation=False,historical_gap_is_current_uncertainty=False)
+                else:
+                    # At most the configured ceiling, immediately adjacent to
+                    # current evidence: no historical replay queue or ayah fill.
+                    for rule in rules:
+                        rk=(rule['surah'],rule['ayah']); offsets=set(rule['missing_word_indices'])
+                        self.contextual_gap_recovered.setdefault(rk,set()).update(offsets)
+                        self.confirmed.setdefault(rk,set()).update(offsets)
+                        self.last_context_gap_candidates.append(rule)
+                        if rk != key:
+                            recovered.append(self._message_for(rk,min(offsets),max(offsets)+1,hypothesis,'UNIFIED_CONTEXT_RECOVERY'))
+                            self.last_emitted_offset[rk]=max(offsets)
+                    if key in [(r['surah'],r['ayah']) for r in rules]:
+                        start=min([start]+[j for r in rules if (r['surah'],r['ayah'])==key for j in r['missing_word_indices']])
+                    gaps=[]
             self.confirmed.setdefault(key,set()).update(range(start,stop))
             self.pending_observed.setdefault(key,set()).difference_update(range(start,stop))
             self.last_emitted_offset[key] = stop - 1
@@ -929,6 +752,12 @@ def install(env, Accepted):
             message = self._message_for(key,start,stop,hypothesis,'WORD_FORWARD_EVIDENCE_RESYNC')
             message.update(safety_reason='Exact observed span; skipped positions remain unconfirmed',
                 tracker_reason='Bounded source-backed resynchronization; no gap words emitted')
+            if prefix:
+                message.update(safety_reason='Current exact span plus earlier ASR-observed adjacent prefix',
+                    tracker_reason='Bounded resynchronization retained exact prior token provenance; no inferred words')
+            if message.get('context_inferred_word_indices'):
+                message.update(safety_reason='Unique bounded context recovery; inferred words are not acoustically verified',
+                    tracker_reason='Unified recovery committed ordered positions before forward publication')
             message['unobservedQuranGaps'] = gaps
             if key != current and gaps and (gaps[0]['surah'],gaps[0]['ayah']) == current:
                 message['previousAyahIncomplete'] = deepcopy(gaps[0])
@@ -936,8 +765,44 @@ def install(env, Accepted):
             self._forward_candidate = None
             self._log('FORWARD_EVIDENCE_RESYNCHRONIZED',location=list(key),
                 positions=list(range(start,stop)),unobserved_gaps=gaps,
-                recognition_source=deepcopy(source),missing_words_emitted=False)
-            return [message]
+                recognition_source=deepcopy(source),missing_words_emitted=bool(message.get('context_inferred_word_indices') or recovered))
+            return recovered+[message]
+
+        def _record_repeat(self, hypothesis):
+            key=(self.surah,self.ayah);source=self._source
+            if key not in db:return
+            anchor=self.phrase_acoustic_anchor.get(self._phrase_identity(key))
+            words=norm(hypothesis).split();floor=self.last_emitted_offset.get(key,-1)
+            if (not words or not anchor or source['audio_context_epoch']!=anchor[1]
+                    or source['inference_window_start_sample']<anchor[2]):return
+            hits=[j for j in range(max(0,floor-len(words)+2)) if db[key][0][j:j+len(words)]==words]
+            if len(hits)!=1:return
+            identity=(source['audio_context_epoch'],source['inference_window_start_sample'],source['inference_window_end_sample'],tuple(words))
+            if any(r['identity']==identity for r in self.repetition_history):return
+            self.repetition_history.append(dict(identity=identity,location=list(key),wordStart=hits[0],wordEnd=hits[0]+len(words),
+                classification='EXACT_NEW_AUDIO_REPEAT' if len(words)>=2 else 'CONTEXTUAL_WORD_REPEAT_CANDIDATE',source=deepcopy(source)))
+            self.repetition_history=self.repetition_history[-128:]
+            self._log('NEW_AUDIO_REPETITION_RECORDED',location=list(key),words=len(words),cursor_advanced=False)
+
+        def _repeat_current_ayah(self, hypothesis):
+            key=(self.surah,self.ayah);source=self._source
+            if key not in db or not adaptive.fresh_update(self):return []
+            words=norm(hypothesis).split();canonical=db[key][0]
+            anchor=self.phrase_acoustic_anchor.get(self._phrase_identity(key))
+            if (len(words)<4 or words!=canonical or self.confirmed.get(key)!=set(range(len(canonical)))
+                    or self.contextual_gap_recovered.get(key) or not anchor
+                    or source['audio_context_epoch']!=anchor[1] or source['inference_window_start_sample']<anchor[2]):return []
+            hits=[(s,a,j) for s,a in index.get(words[0],()) if (s,a) in db
+                for j in range(len(db[s,a][0])-len(words)+1) if db[s,a][0][j:j+len(words)]==words]
+            if hits!=[(*key,0)]:return []
+            # New source occurrence, not a backward patch to an old display.
+            self.occurrence_id+=1
+            for field in ('confirmed','pending_observed','last_emitted_offset','contextual_gap_recovered','contextual_waw_recovered'):
+                getattr(self,field).pop(key,None)
+            self._overlay_issued={p for p in self._overlay_issued if p[:2]!=key}
+            messages=self._emit(key,env['ayah_evidence'](words,key),hypothesis,'EXACT_DISJOINT_AYAH_REPETITION')
+            self._current_progress_messages=messages
+            return messages
 
         def _advance_over_unobserved_ayah(self, hypothesis):
             """One wholly unobserved ayah, never a completion/backfill rule.
@@ -1152,9 +1017,11 @@ def install(env, Accepted):
                     or not 0 <= source['inference_window_start_sample'] < source['inference_window_end_sample'] <= source['retained_source_length_samples']
                     or source['inference_window_end_sample']-source['inference_window_start_sample'] != source['inference_window_length_samples']
                     or source['inference_window_start_sample'] < anchor['inference_window_end_sample']
-                    or source.get('hypothesis') != str(hypothesis)
-                    or source.get('hypothesis_sha256') != sha256(str(hypothesis).encode('utf-8')).hexdigest()
-                    or source.get('original_normalized_tokens') != norm(hypothesis).split()):
+                    or source.get('hypothesis_sha256') != sha256(source['hypothesis'].encode('utf-8')).hexdigest()
+                    or source.get('original_normalized_tokens') != norm(source['hypothesis']).split()
+                    or any(type(i) is not int or i<0 or i>=len(source['original_normalized_tokens']) or source['original_normalized_tokens'][i]!='امين'
+                        for i in source.get('excluded_non_quran_token_indices',()))
+                    or [w for i,w in enumerate(source['original_normalized_tokens']) if i not in source.get('excluded_non_quran_token_indices',())] != norm(hypothesis).split()):
                 return []
             previous = self._recovery_previous_source
             if (previous and (any(previous.get(k) != source[k] for k in ('session_id','audio_context_epoch'))
@@ -1220,6 +1087,80 @@ def install(env, Accepted):
             self._log('EXACT_OPENING_PATH_TRANSITION',path=[list(k) for k in path],source_sequence=source['sequence_number'],independent_acoustic_votes=0)
             return messages
 
+        def _relocate_current_exact(self, hypothesis):
+            # Consider a decisive current exact span without waiting indefinitely
+            # for the old lock. ONE exact globally unique >=4-word query is
+            # convincing location evidence, not two votes from rolling repeats.
+            if self.surah is None or not adaptive.fresh_update(self):return []
+            source=self._source;words=norm(hypothesis).split();offset=0
+            for spelling in ('بسم الله الرحمن الرحيم','بسم الله الرحمان الرحيم'):
+                if words[:4]==norm(spelling).split():words=words[4:];offset=4;break
+            if len(words)<4 or len(words)>64 or len(index.get(words[0],()))>4096:return []
+            hits=[(s,a,j) for s,a in index.get(words[0],()) if (s,a) in db
+                for j in range(len(db[s,a][0])-len(words)+1) if db[s,a][0][j:j+len(words)]==words]
+            if len(hits)!=1:return []
+            same_surah=hits[0][0]==self.surah
+            if same_surah:
+                # Wide forward fallback only after failed bounded searches.
+                # Require a disjoint fresh query, not elapsed-time advancement.
+                prior=getattr(self,'_recovery_previous_source',None)
+                anchor=self.phrase_acoustic_anchor.get(self._phrase_identity((self.surah,self.ayah)))
+                if (env['continuous_audio_context'].no_new_word_updates<4 or
+                        hits[0][:2]<(self.surah,self.ayah) or
+                        (hits[0][:2]==(self.surah,self.ayah) and hits[0][2]<=self.last_emitted_offset.get(hits[0][:2],-1)) or
+                        not prior or prior['audio_context_epoch']!=source['audio_context_epoch'] or
+                        not anchor or anchor[1]!=source['audio_context_epoch'] or
+                        source['inference_window_start_sample']<anchor[2]):return []
+            if any(obs.source['session_id']==source['session_id'] and obs.source['audio_context_epoch']==source['audio_context_epoch']
+                and obs.source['sequence_number']<source['sequence_number'] and list(obs.tokens)==words for obs in self.ledger.journal.values()):return []
+            key=hits[0][:2];start=hits[0][2]
+            old_key=(self.surah,self.ayah)
+            for field in ('confirmed','pending_observed','last_emitted_offset','contextual_gap_recovered','contextual_waw_recovered'):
+                getattr(self,field).pop(key,None)
+            self._overlay_issued={p for p in self._overlay_issued if p[:2]!=key}
+            # Middle-of-ayah reacquisition records its missing prefix; it does
+            # not publish that prefix or invent an entire earlier ayah.
+            ev=env['ayah_evidence'](words,key)
+            self.surah,self.ayah=key
+            observation=self.ledger.observe(words,source);self.ledger.record(key,db[key][0],observation,allowed=ev['matched'])
+            stop=start+len(words)
+            self.confirmed[key]=set(range(start,stop));self.last_emitted_offset[key]=stop-1
+            for j in range(start,stop):
+                self._two_word_observed_scope[(*key,j)]=(self._scope,self.occurrence_id,source['audio_context_epoch'])
+            legacy=env['tracker']
+            legacy.last_surah,legacy.last_ayah=key
+            legacy.last_word_end_index=stop;legacy.last_display_text=' '.join(db[key][1][start:stop])
+            self.phrase_acoustic_anchor[self._phrase_identity(key)]=(key,source['audio_context_epoch'],source['inference_window_end_sample'])
+            message=self._message_for(key,start,stop,hypothesis,'DISTINCTIVE_WIDE_SAME_SURAH_REACQUISITION' if same_surah else 'DISTINCTIVE_CURRENT_SURAH_REACQUISITION')
+            if same_surah and key[1]>old_key[1]+1:
+                self.gap_history.append(dict(missingAyahRange=[old_key[1]+1,key[1]-1],surah=key[0],source=deepcopy(source),reason='WIDE_REACQUISITION_NO_BACKLOG'))
+                self.gap_history=self.gap_history[-128:]
+            if start:
+                gap=dict(surah=key[0],ayah=key[1],missingWordIndices=list(range(start)),ayahComplete=False)
+                self.gap_history.append(dict(gaps=[gap],confirmedLocation=[*key,start],source=deepcopy(source),reason='NEW_SURAH_PREFIX_UNRESOLVED'))
+                self.gap_history=self.gap_history[-128:];message['unobservedQuranGaps']=[gap]
+            self.pending_cross_surah=None;self._pending_cross_source=None;self._final_anchor=None
+            self._current_progress_messages=[message]
+            self._log('DISTINCTIVE_CURRENT_SURAH_REACQUISITION',position=[*key,start],independent_acoustic_votes=0)
+            return [message]
+
+        def _after_ameen_boundary(self):
+            # A non-Quran separator in THIS primary query must not strand the
+            # following exact recitation behind a completed Fatiha cursor.
+            source=self._source;removed=source.get('excluded_non_quran_token_indices',())
+            if not removed or (self.surah,self.ayah)!=(1,7):return []
+            last=len(db[1,7][0])-1
+            if last not in self.confirmed.get((1,7),set()) or last in self.contextual_gap_recovered.get((1,7),set()):return []
+            tail=source['original_normalized_tokens'][max(removed)+1:]
+            if len(tail)<4:return []
+            candidates=[key for key in index.get(tail[0],()) if key in db and key[0]!=1
+                and len(db[key][0])>=4 and tail[:len(db[key][0])]==db[key][0]]
+            if len(candidates)!=1:return []
+            count=len(db[candidates[0]][0])
+            first=self._relocate_current_exact(' '.join(tail[:count]))
+            if first and tail[count:]:first+=self._resume_forward_evidence(' '.join(tail[count:]))
+            return first
+
         def process(self, hypothesis):
             if self._outer:
                 return super().process(hypothesis)
@@ -1228,12 +1169,16 @@ def install(env, Accepted):
                 self.reset()
                 env['tracker'].reset()
             self._scope = state.session_id
+            from ameen import filter_quran_ameen
+            matching,excluded=filter_quran_ameen(hypothesis,db,self,norm)
+            if excluded:
+                self._ameen_original=hypothesis;self._ameen_excluded=excluded
+                hypothesis=' '.join(matching)
             self.trace = []
             self._recovery_previous_source = deepcopy(self._source)
             self._source = self._source_record_E(hypothesis)
             before_location = self.surah
             before_key = (self.surah,self.ayah)
-            self._observed_only_resync = True
             completed_before = (self.surah is not None and self.ayah == last_ayah[self.surah]
                 and self.last_emitted_offset.get(before_key,-1) == len(db[before_key][0])-1)
             cross_anchor = deepcopy(self._final_anchor) if completed_before else None
@@ -1248,6 +1193,7 @@ def install(env, Accepted):
                     self.ledger.observe(pending_words, self._source)
             self._new_occurrence_candidate(hypothesis)
             self._outer = True
+            self._record_repeat(hypothesis)
             previous_cross_pending = self.pending_cross_surah
             try:
                 messages = self._resume_forward_evidence(hypothesis)
@@ -1255,23 +1201,33 @@ def install(env, Accepted):
                     messages = super().process(hypothesis)
                 if (self.surah == before_location and
                         not any(m.get('surah') for m in messages)):
-                    resumed = self._resume_pending_ayah(hypothesis)
-                    if resumed:
-                        messages += resumed + super().process(hypothesis)
-                    else:
-                        messages += self._resume_forward_evidence(hypothesis)
-                        if not any(m.get('surah') for m in messages):
-                            messages += self._advance_over_unobserved_ayah(hypothesis)
+                    messages += self._resume_forward_evidence(hypothesis)
+                    if not any(m.get('surah') for m in messages):
+                        messages += self._advance_over_unobserved_ayah(hypothesis)
+                if self.surah == before_location and not any(m.get('surah') for m in messages):
+                    messages += self._repeat_current_ayah(hypothesis)
+                if self.surah == before_location and not any(m.get('surah') for m in messages):
+                    messages += self._relocate_current_exact(hypothesis)
                 if self.surah == before_location and not any(m.get('surah') for m in messages):
                     messages += self._exact_opening_transition(hypothesis,cross_anchor)
+                messages += self._after_ameen_boundary()
             finally:
                 self._outer = False
             if self.pending_cross_surah is not None and self.pending_cross_surah is not previous_cross_pending:
                 self._pending_cross_source = deepcopy(self._source)
             if before_location is not None and self.surah is not None and self.surah != before_location:
+                ameen_split=(before_location==1 and bool(self._source.get('excluded_non_quran_token_indices'))
+                    and any(m.get('surah')==before_location for m in messages))
                 self.occurrence_id += 1
+                for pos,item in self.ledger.positions.items():
+                    if item['latest']['sequence_number']==self._source['sequence_number']:
+                        occurrence=self.occurrence_id-1 if ameen_split and pos[0]==before_location else self.occurrence_id
+                        self._two_word_observed_scope[pos]=(self._scope,occurrence,self._source['audio_context_epoch'])
                 for m in messages:
-                    m['recitation_occurrence_id'] = self.occurrence_id
+                    if ameen_split and m.get('surah')==before_location:
+                        m['recitation_occurrence_id']=self.occurrence_id-1
+                        m['_ameen_previous_occurrence']=self.occurrence_id-1
+                    else:m['recitation_occurrence_id'] = self.occurrence_id
                 self._log('ACCEPTED_CROSS_SURAH_TRANSITION', previous_surah=before_location,
                     surah=self.surah, occurrence=self.occurrence_id,
                     authority=('EXACT_SINGLE_QUERY_OPENING_PATH' if any(m.get('tracking_rule')=='EXACT_SINGLE_QUERY_OPENING_PATH' for m in messages)

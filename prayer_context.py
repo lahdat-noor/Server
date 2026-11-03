@@ -34,6 +34,18 @@ class Context:
     fallback: bool
     broadcast_intent: str = 'LIVE'
 
+    def expected_recitation(self, rakah):
+        """Conventional expectation, not proof of audible speech or posture.
+
+        The wrapper supplies prayer/group/count, not per-rakah acoustic settings.
+        Qiyam/Taraweeh (including Shaf/Witr) use the audible night-prayer default.
+        """
+        if type(rakah) is not int or rakah<1:return 'UNKNOWN'
+        if self.prayer_name in ('Dhuhr','Asr'):return 'SILENT'
+        if self.prayer_name in ('Maghrib','Isha'):return 'AUDIBLE' if rakah<=2 else 'SILENT'
+        if self.prayer_name in ('Fajr','Qiyam','Taraweeh'):return 'AUDIBLE'
+        return 'UNKNOWN'
+
 
 def parse_context(raw, ayah_lengths):
     if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
