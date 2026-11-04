@@ -629,17 +629,17 @@ def install(env, Accepted):
                     and obs.source['sequence_number'] < source['sequence_number']
                     for obs in self.ledger.journal.values()):
                 return []
-            # Search reach is bounded; widening is driven by failed recognition
-            # updates, never estimated recitation speed or elapsed prayer time.
-            def forward_window(ayah_count, word_cap):
+            # The established Surah bounds location; gap length never delays an
+            # otherwise exact unambiguous forward position.
+            def forward_window():
                 positions = []
-                for a in range(self.ayah, self.ayah + ayah_count):
+                for a in range(self.ayah, last_ayah[self.surah]+1):
                     key = (self.surah, a)
                     if key not in db:
                         break
                     first = floor + 1 if key == current else 0
                     positions.extend((*key, j) for j in range(first, len(db[key][0])))
-                return set(positions[:word_cap])
+                return set(positions)
             def locations(tokens):
                 matches = []
                 for s,a in index.get(tokens[0], ()):
@@ -686,14 +686,14 @@ def install(env, Accepted):
                     if matches:
                         return offset, suffix, all_matches, matches
                 return 0, original_words, [], []
-            raw_start, words, all_hits, hits = scan(forward_window(4, 64))
-            selected = choose(hits, all_hits, words)
-            if selected is None and env['continuous_audio_context'].no_new_word_updates >= 4:
-                raw_start, words, all_hits, hits = scan(forward_window(12, 256))
+            adjacent=(db[current][0][floor+1:floor+1+len(words)]==words)
+            if adjacent:
+                # This is the known NEXT cursor slot, not a position jump.
+                # Repeated words elsewhere in the ayah must not steal its match.
+                raw_start=0;selected=(*current,floor+1);hits=[selected];all_hits=hits
+            else:
+                raw_start, words, all_hits, hits = scan(forward_window())
                 selected = choose(hits, all_hits, words)
-                self._log('FORWARD_SEARCH_EXPANDED', ayah_count=12,word_cap=256,
-                    candidate_positions=hits,selected=selected,
-                    reason='NO_RELIABLE_INITIAL_MATCH_AFTER_UNPRODUCTIVE_UPDATES')
             if not hits:
                 return []
             # Additional observations constrain location, never synthesize ASR
@@ -742,19 +742,33 @@ def install(env, Accepted):
                     and self.ledger.positions[(*key,j)]['first']['sequence_number'] < source['sequence_number']
                     for j in range(start,stop)):
                 return []
+            # Do not call actually transcribed contiguous words "inferred".
+            # Let the unchanged native emitter consume its exact current/next
+            # ayah evidence before using canonical compensation for omissions.
+            if key[1]<=current[1]+1:
+                path=[(*current,j) for j in range(floor+1,len(db[current][0]))]
+                if key==current:path=[(*key,j) for j in range(floor+1,start)]
+                else:path += [(*key,j) for j in range(start)]
+                tokens=[db[p[:2]][0][p[2]] for p in path]
+                if tokens and raw_start>=len(tokens) and original_words[raw_start-len(tokens):raw_start]==tokens:
+                    evidence={k:env['ayah_evidence'](original_words,k) for k in {current,key}}
+                    if (all(evidence[p[:2]] and p[2] in evidence[p[:2]]['matched'] for p in path)
+                            and all(self._allow_local(k,ev) for k,ev in evidence.items())):
+                        return []
             # Keep the distinction between display frontier and observed words.
             # No fake contiguous prefix is inserted into pending/confirmed.
             gaps = []
             for a in range(current[1], key[1] + 1):
                 gap_key = (self.surah, a)
                 end = start if gap_key == key else len(db[gap_key][0])
-                missing = [j for j in range(end)
+                first = floor+1 if gap_key==current else 0
+                missing = [j for j in range(first,end)
                     if j not in self.confirmed.get(gap_key, set())]
                 if missing:
                     gaps.append(dict(surah=gap_key[0],ayah=a,ayahComplete=False,
                         missingWordIndices=missing,canonicalWordCount=len(db[gap_key][0]),
                         observedInAsr=False,contextInferred=False))
-            if not gaps:
+            if not gaps and not adjacent:
                 return []
             observation = self.ledger.observe(words, source)
             # Record exact token coordinates explicitly: SequenceMatcher alone
@@ -772,6 +786,7 @@ def install(env, Accepted):
                 self._two_word_observed_scope[(*key,j)]=(source['session_id'],self.occurrence_id,source['audio_context_epoch'])
             prefix = self._record_observed_next_prefix(current,floor,key,start,prior)
             if prefix:
+                self.confirmed.setdefault(key,set()).update(prefix)
                 start = 0
                 for gap in gaps:
                     if (gap['surah'],gap['ayah']) == key:
@@ -779,7 +794,7 @@ def install(env, Accepted):
                 gaps = [gap for gap in gaps if gap['missingWordIndices']]
             recovered=[]
             if gaps:
-                rules=adaptive.authorize(self,current,floor,key,start,set(range(start,stop)))
+                rules=adaptive.authorize(self,current,floor,key,selected[2],set(range(selected[2],stop)),forward_confirmed=True)
                 if not rules:
                     self.gap_history.append(dict(gaps=deepcopy(gaps),confirmedLocation=[*key,start],
                         source=deepcopy(source),reason='CURRENT_POSITION_REACQUIRED_WITH_UNRESOLVED_HISTORY'))
@@ -812,7 +827,7 @@ def install(env, Accepted):
             tracker.last_surah,tracker.last_ayah = key
             tracker.last_word_end_index = stop
             tracker.last_display_text = ' '.join(db[key][1][start:stop])
-            message = self._message_for(key,start,stop,hypothesis,'WORD_FORWARD_EVIDENCE_RESYNC')
+            message = self._message_for(key,start,stop,hypothesis,'WORD_PROGRESS' if adjacent else 'WORD_FORWARD_EVIDENCE_RESYNC')
             message.update(safety_reason='Exact observed span; skipped positions remain unconfirmed',
                 tracker_reason='Bounded source-backed resynchronization; no gap words emitted')
             if prefix:

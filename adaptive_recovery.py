@@ -16,8 +16,7 @@ class AdaptiveSingleWordRecovery:
         for key,(words,_) in self.db.items():
             for j,w in enumerate(words):self.positions[w].append((*key,j))
         self.cache={}
-        self.compensation_ceiling=int(os.environ.get('LAHDAT_QURAN_COMPENSATION_MAX_WORDS','4'))
-        if not 0<=self.compensation_ceiling<=16:raise ValueError('Invalid compensation ceiling (0..16)')
+        self.compensation_ceiling=4
 
     @staticmethod
     def point(source,key,j):
@@ -45,7 +44,7 @@ class AdaptiveSingleWordRecovery:
                 current['inference_window_end_sample']<=previous['inference_window_end_sample']):return False
         return True
 
-    def authorize(self, tracker, left_key, floor, target, start, pending):
+    def authorize(self, tracker, left_key, floor, target, start, pending, forward_confirmed=False):
         """One bounded decision for a contiguous omission, never a location vote.
 
         Configurable provisional ceiling (initially four), no whole ayah, no inferred left anchor, no unknown
@@ -58,6 +57,35 @@ class AdaptiveSingleWordRecovery:
         db=self.db;source=tracker._source
         if not self.fresh_update(tracker) or left_key not in db or target not in db:
             return []
+        if forward_confirmed:
+            # Location was already resolved by the existing exact forward gate.
+            # This decision only caps canonical DISPLAY compensation, not resync.
+            if (target[0]!=left_key[0] or target<left_key or floor<0
+                    or (target==left_key and start<=floor)
+                    or start not in pending or not self.exact(source_for_target :=
+                        tracker.ledger.positions.get((*target,start),{}).get('latest',{}),target,start)
+                    or not self.same(source_for_target,source)):
+                return []
+            path=[]
+            for a in range(left_key[1],target[1]+1):
+                k=(left_key[0],a)
+                if k not in db:return []
+                first=floor+1 if k==left_key else 0
+                last=start if k==target else len(db[k][0])
+                path.extend((*k,j) for j in range(first,last))
+            missing=[p for p in path if p[2] not in tracker.confirmed.get(p[:2],set())]
+            if not 1<=len(missing)<=self.compensation_ceiling:return []
+            rules=[]
+            for k in sorted({p[:2] for p in missing}):
+                indices=[p[2] for p in missing if p[:2]==k]
+                rules.append(dict(surah=k[0],ayah=k[1],missing_word_index=indices[0],missing_word_indices=indices,
+                    gap_kind='FORWARD_RESYNC_CANONICAL_GAP',action='CANONICAL_BACKFILL',
+                    observed_in_asr=False,can_prove_spoken=False,label='CONTEXT_INFERRED',
+                    left_source=deepcopy(tracker.ledger.positions[(*left_key,floor)]['latest']),
+                    right_source=deepcopy(source_for_target),continuity='CONFIRMED_SAME_SURAH_FORWARD_POSITION',
+                    maximum_gap_words=self.compensation_ceiling,competing_locations=[list((*target,start))]))
+            tracker._log('UNIFIED_CONTEXT_RECOVERY',rules=rules,acoustic_votes_added=0)
+            return rules
         if not (self.env['ENABLE_SINGLE_WORD_CONTEXT_BACKFILL'] and self.env['ENABLE_SINGLE_WORD_CONTEXT_GAP_DIAGNOSTICS']):
             return []
         if target[0]!=left_key[0] or target[1] not in (left_key[1],left_key[1]+1) or floor<0:

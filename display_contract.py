@@ -10,6 +10,7 @@ PAYLOAD_FIELDS = (
     'groupId', 'groupIndex', 'rakah', 'evidence',
     'syncStatus', 'dimensions', 'reason',
     'visible', 'presentationLayer', 'durationMs', 'clearPolicy', 'clearTargetMessageId',
+    'context_inferred_word_indices', 'word_evidence_labels', 'context_recovery_records', 'caption_basis',
 )
 
 
@@ -51,10 +52,8 @@ def annotate_messages(messages, session, sequence, ayah_words, broadcast_id=None
                     last in progress.contextual_waw_recovered.get(key, ()))
         message.update(displayType='QURAN', wordStart=start, wordEnd=end,
                        canonicalWordCount=count,
-                       ayahComplete=bool(valid and end == count and observed and not inferred
+                       ayahComplete=bool(valid and end == count
                                          and set(range(count)) <= progress.confirmed.get(key, set())
-                                         and not progress.contextual_gap_recovered.get(key)
-                                         and not progress.contextual_waw_recovered.get(key)
                                          and message.get('safety') == 'SAFE_TO_DISPLAY'))
         if message.get('decision')=='FATIHA_BASMALA_CONFIRMED' and key==(1,1):
             proof={p['canonical_word_index'] for src in message.get('evidence_records',[])
