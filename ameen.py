@@ -24,7 +24,12 @@ def filter_quran_ameen(text, db, tracker, norm):
             and tail[:len(db[s,1][0])]==db[s,1][0]] if tail else []
         valid_tail=not tail or len(openings)==1
         confirmed_tail=done and bool(prefix) and prefix==flat[-len(prefix):]
-        supported_prefix=(full_suffix and tracker.surah in (None,1)) or confirmed_tail or (i==0 and (done or (near and len(openings)==1)))
+        # Saved FC evidence: a truncated last Quran token followed by an exact
+        # Ameen (e.g. "الضال آمين"). Only in an already-complete ending; never
+        # use this fragment to confirm Quran or renew the ending's time anchor.
+        clipped_tail=(done and len(prefix)==1 and len(prefix[0])>=4 and
+            len(prefix[0])<len(ending[-1]) and ending[-1].startswith(prefix[0]))
+        supported_prefix=(full_suffix and tracker.surah in (None,1)) or confirmed_tail or clipped_tail or (i==0 and (done or (near and len(openings)==1)))
         if valid_tail and supported_prefix:excluded.append(i)
     return [w for i,w in enumerate(words) if i not in excluded],excluded
 
@@ -59,7 +64,10 @@ class AmeenCoordinator:
         p=self.runtime;t=session.word_progress;source=getattr(t,'_source',None);state=session.continuous_audio_context
         if (not source or source['session_id']!=session.session_id or source['audio_context_epoch']!=state.context_epoch
                 or source['sequence_number']!=state.next_sequence-1):return []
-        observed=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
+        # Recognition accounting is preserved before publication dedup. A
+        # suppressed display fragment must not erase a fresh ending proof.
+        recognition=t.recognition_progress_messages(messages)
+        observed=[m for m in list(messages)+list(recognition) if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
         ending=any((m['surah'],m['ayah'])==(1,7) for m in observed)
         later=any(m['surah']!=1 for m in observed)
         last=len(session.environment['AYAH_WORDS'][1,7][0])-1

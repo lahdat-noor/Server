@@ -18,10 +18,14 @@ def install(env, WorkingE):
         return [(s,a,j) for s,a,j in positions.get(words[0],[]) if
                 db[(s,a)][0][j:j+len(words)]==words] if words else []
 
-    def lexical(token):
-        # Drop separate pause-symbol components, retaining canonical letters
-        # and their original diacritics. Never normalize arbitrary ASR to text.
-        return ' '.join(p for p in token.split() if any(unicodedata.category(c).startswith('L') for c in p))
+    def lexical(token,attach_pause=False):
+        # Preserve canonical letters/diacritics. Located slots also retain
+        # their pause marks without treating them as additional word positions.
+        parts=token.split()
+        words=[p for p in parts if any(unicodedata.category(c).startswith('L') for c in p)]
+        if attach_pause and len(words)==1:
+            return ''.join(parts) # Retain the pause mark in its ONE canonical slot.
+        return ' '.join(words)
 
     class TextFirstQuranTracker(WorkingE):
         def reset(self):
@@ -45,6 +49,10 @@ def install(env, WorkingE):
             self._historical_pending={}
             self._history_waiting_messages=[]
             self._historical_context_gaps={}
+            self._pending_opening_basmala=None
+            # Publication record of an opening accepted by the EXISTING
+            # locator/rakah authority. Never advanced by epochs or repetitions.
+            self._accepted_basmala_opening=None
 
         def _pub_log(self,event,**data):
             self.publication_events.append(dict(event=event,**deepcopy(data)))
@@ -66,6 +74,9 @@ def install(env, WorkingE):
                 self._audio_anchors[identity]=(source['sequence_number'],source['audio_context_epoch'],source['inference_window_end_sample'])
 
         def _early(self,hypothesis):
+            if getattr(self,'_require_located_publication',False):
+                self._pub_log('EARLY_HOLD',reason='ADMITTED_PRAYER_REQUIRES_VERSE_CONTEXT')
+                return []
             words=norm(hypothesis).split()
             if self._pre_resolved:
                 self._pub_log('EARLY_HOLD',reason='OLD_PREVIEW_SCOPE_ENDED');return []
@@ -142,8 +153,11 @@ def install(env, WorkingE):
                 supported=[m for m in record['candidate_positions'] if (m['surah'],m['ayah'],m['root_start'])==root]
                 if len(supported)!=1:raise AssertionError('missing preview reconciliation proof')
                 span=supported[0]
-                self._commit(root[:2],span['start_word'],span['end_word'],record['source'])
-                self._pub_log('PRELOCK_TEXT_MAPPED_WITHOUT_RETRANSMISSION',publication_id=record['publication_id'],
+                # An unlocated preview is not a numbered canonical delivery.
+                # Do not seed canonical offsets from legacy preview accounting.
+                if not getattr(self,'_require_located_publication',False):
+                    self._commit(root[:2],span['start_word'],span['end_word'],record['source'])
+                self._pub_log('PRELOCK_TEXT_MAPPED_CANONICAL_STILL_REQUIRED',publication_id=record['publication_id'],
                     location=list(root[:2]),start=span['start_word'],stop=span['end_word'],
                     original_source=record['source'],location_confirmation=self._source)
             self._pre_resolved=True
@@ -297,6 +311,77 @@ def install(env, WorkingE):
                     self._commit(key,start,stop,self._source)
             return output
 
+        def publication_text(self,message):
+            # Wire projection only. Keep matching/recovery response text exact.
+            key=(message.get('surah'),message.get('ayah'))
+            start,stop=message.get('matched_start_word'),message.get('matched_end_word')
+            if key in db and type(start) is int and type(stop) is int and 0<=start<stop<=len(db[key][0]):
+                span=db[key][1][start:stop]
+                if message.get('text')==' '.join(span):
+                    return ' '.join(lexical(w,attach_pause=True) for w in span)
+            return message.get('text')
+
+        def _queue_opening_basmala(self,hypothesis):
+            p=env['recognition_session'].prayer
+            self._basmala_held_in_current_query=True
+            previous=self._pending_opening_basmala
+            if not (previous and previous['generation']==p.recitation_generation and
+                    previous['source']['audio_context_epoch']==self._source['audio_context_epoch'] and
+                    self._source['inference_window_start_sample']<previous['source']['inference_window_end_sample']):
+                self._pending_opening_basmala=dict(source=deepcopy(self._source),hypothesis=hypothesis,
+                    generation=p.recitation_generation,opening=deepcopy(self._accepted_basmala_opening))
+            self._pub_log('BASMALA_OPENING_PENDING',reason='AWAIT_EXISTING_ACCEPTED_OPENING')
+            return []
+
+        def _resolve_opening_basmala(self,messages):
+            session=env.get('recognition_session');p=getattr(session,'prayer',None)
+            if p is None:return messages
+            located=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
+            old=self._accepted_basmala_opening
+            fresh=self._source.get('prayer_occurrence_authorization')
+            cross=any(r['event']=='ACCEPTED_CROSS_SURAH_TRANSITION' for r in self.trace)
+            if located and (old is None or cross or (old['generation']!=p.recitation_generation and
+                    (fresh or p.recitation_phase=='EXPECTING_FATIHA'))):
+                self._accepted_basmala_opening=dict(generation=p.recitation_generation,
+                    sequence=self._source['sequence_number'],surah=self.surah,basmala=False)
+            opening=self._accepted_basmala_opening
+            if located and any((m.get('surah'),m.get('ayah'))==(1,1) for m in located):
+                opening['basmala']=True
+            pending=self._pending_opening_basmala
+            if not pending:return messages
+            src=pending['source']
+            if (not p.machine.quran_allowed() or pending['generation']!=p.recitation_generation or
+                    src['session_id']!=self._source['session_id'] or
+                    src['audio_context_epoch']!=self._source['audio_context_epoch'] or
+                    src['inference_window_end_sample']<self._source['inference_window_start_sample']):
+                self._pending_opening_basmala=None
+                self._pub_log('BASMALA_PENDING_RETIRED',reason='SOURCE_OR_OPENING_SCOPE_ENDED')
+                return messages
+            if not located or not opening or opening['generation']!=p.recitation_generation:return messages
+            # Occurrence increments from an ordinary verse repeat do not qualify.
+            if pending['opening'] is not None and pending['opening']['sequence']==opening['sequence']:
+                if self._source['sequence_number']>src['sequence_number']:
+                    self._pending_opening_basmala=None
+                    self._pub_log('BASMALA_PENDING_RETIRED',reason='CONFIRMED_CONTINUATION_OF_EXISTING_SURAH')
+                return messages
+            self._pending_opening_basmala=None
+            if opening['basmala']:return messages
+            canonical=' '.join(db[1,1][1])
+            m=dict(mode='QURAN',surah=None,ayah=None,text=canonical,display_text=canonical,
+                matched_start_word=0,matched_end_word=4,decision='BASMALA_DISPLAY',
+                safety='SAFE_TO_DISPLAY',display_mode='FULL_PHRASE',overlap_count=4,
+                transcription=pending['hypothesis'],original_recognition_source=deepcopy(src))
+            if located[0]['surah']==1 and located[0]['ayah'] in (1,2,3):
+                from integrated_tracking import EvidenceLedger
+                ledger=EvidenceLedger();obs=ledger.observe(norm(pending['hypothesis']).split(),src)
+                ledger.record((1,1),db[1,1][0],obs)
+                m.update(surah=1,ayah=1,decision='FATIHA_BASMALA_CONFIRMED',
+                    recitation_occurrence_id=self.occurrence_id,
+                    evidence_records=[v['first'] for v in ledger.positions.values()])
+            opening['basmala']=True
+            self._pub_log('BASMALA_ACCEPTED_OPENING',opening=opening,original_source=src)
+            return [m]+messages
+
         def process(self,hypothesis):
             if self._publication_active:return super().process(hypothesis)
             state=env['continuous_audio_context']
@@ -323,7 +408,7 @@ def install(env, WorkingE):
                         self._pub_log('CONFLICT_OVERLAP_HOLD',reason='CANNOT_DISTINGUISH_REVISION_FROM_NEW_PHRASE')
                         return [m for m in messages if not m.get('surah')]
                     self._conflict_until=None
-                output=self._filter_and_commit(self._reconcile_historical_spans(messages))
+                output=self._filter_and_commit(self._resolve_opening_basmala(self._reconcile_historical_spans(messages)))
                 for message in output:
                     message['publication_open_gaps']={f'{occ}:{s}:{a}':sorted(js) for (occ,s,a),js in self._open_publication_gaps.items() if js}
                     message['publication_underlying_cursor']=[self.surah,self.ayah]

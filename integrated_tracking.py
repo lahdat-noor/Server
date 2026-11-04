@@ -163,7 +163,12 @@ def install(env, Accepted):
                     break
             # Basmala is a standalone display phrase, not a Quran-location prefix.
             # Preserve the full fresh query below for the existing phrase emitter.
-            key = self._exact_adjacent_path(opening) or Core._find_first(self, opening)
+            expected = self._expected_fatiha_reference(opening)
+            if basmala_only:
+                expected=self._expected_fatiha_reference(words)
+            elif expected is not None and words[:4]==db[1,1][0] and self._credible_first(env['ayah_evidence'](words,(1,1))):
+                expected=((1,1),True)
+            key = expected[0] if expected is not None else (self._exact_adjacent_path(opening) or Core._find_first(self, opening))
             if key is None and not basmala_only:
                 return False
             self.occurrence_id += 1
@@ -243,12 +248,14 @@ def install(env, Accepted):
                     self._candidate_cache.popitem(last=False)
             self.location_candidates = deepcopy(self._candidate_cache[token_key])
 
-        def _exact_adjacent_path(self, words):
+        def _exact_adjacent_path(self, words, expected_surah=None):
             # A complete, unique multi-ayah query can retain its TRUE beginning
             # instead of locking only the highest-scoring later ayah.
             if len(words)<6:return None
             hits=[]
-            for key in index.get(words[0],()):
+            keys=([(expected_surah,a) for a in range(1,last_ayah[expected_surah]+1)]
+                  if expected_surah is not None else index.get(words[0],()))
+            for key in keys:
                 if key not in db or db[key][0][0]!=words[0]:continue
                 flat=[];count=0
                 for a in range(key[1],key[1]+4):
@@ -258,10 +265,66 @@ def install(env, Accepted):
                 if flat==words and count>=2:hits.append(key)
             return hits[0] if len(hits)==1 else None
 
+        def _reliable_expected_fatiha(self):
+            session=env.get('recognition_session');p=getattr(session,'prayer',None)
+            return bool(p is not None and p.machine.quran_allowed() and
+                p.recitation_phase=='EXPECTING_FATIHA' and
+                p.standing_confidence=='SUPPORTED' and p.rakah_confidence=='SUPPORTED' and
+                p.expected_recitation()!='UNKNOWN')
+
+        def _expected_fatiha_reference(self, words):
+            """Same initial acoustic/text gates, restricted to the expected surah.
+
+            None means conflicting/non-Fatiha evidence uses the existing locator.
+            (None, True) means compatible but insufficient evidence: hold.
+            Neither outcome creates confirmation or recovered words.
+            """
+            if not words or not self._reliable_expected_fatiha():return None
+            # Do not force an embedded Fatiha-like substring out of a clearly
+            # different recitation/prose hypothesis. Only an ordered compatible
+            # query uses this reference; conflicting tokens retain A's fallback.
+            flat=[w for a in range(1,8) for w in db[1,a][0]]
+            if sum(b.size for b in SequenceMatcher(None,words,flat,autojunk=False).get_matching_blocks())!=len(words):
+                return None
+            adjacent=self._exact_adjacent_path(words,expected_surah=1)
+            if adjacent is not None:return adjacent,True
+            candidates=[];longest=0
+            for a in range(1,8):
+                key=(1,a);ev=env['ayah_evidence'](words,key)
+                if not ev:continue
+                longest=max(longest,ev['longest'])
+                if self._credible_first(ev):
+                    candidates.append((ev['longest']*5+ev['count']+(2 if ev['unique'] else 0),key))
+            if longest<2:
+                if len(words)==1 and any(words[0] in db[1,a][0] for a in range(1,8)):
+                    return None,True
+                return None
+            candidates.sort(reverse=True)
+            key=(candidates[0][1] if candidates and
+                (len(candidates)==1 or candidates[0][0]!=candidates[1][0]) else None)
+            return key,True
+
+        def _expected_fatiha_basmala(self, words):
+            fresh=(getattr(self,'_source',None) or {}).get('prayer_occurrence_authorization')
+            if (self.surah is not None and not (self.surah==1 and fresh)) or not self._reliable_expected_fatiha():return False
+            basmala=db[1,1][0]
+            if words[:len(basmala)]!=basmala:return False
+            tail=words[len(basmala):]
+            # An explicit different-surah continuation is a conflict, not
+            # authority to force the preceding Basmala into Fatiha 1:1.
+            return not tail or self._expected_fatiha_reference(tail) is not None
+
         def _find_first(self, words):
             self.ledger.observe(words, self._source)
-            self._observe_candidates(words)
-            first = self._exact_adjacent_path(words) or super()._find_first(words)
+            expected=self._expected_fatiha_reference(words)
+            if expected is not None:
+                first=expected[0]
+                self.location_candidates=[]
+                self._log('EXPECTED_FATIHA_REFERENCE',location=list(first) if first else None,
+                    authority='SUPPORTED_PRAYER_PHASE_PLUS_EXISTING_WORD_MATCH_GATES',global_search=False)
+            else:
+                self._observe_candidates(words)
+                first = self._exact_adjacent_path(words) or super()._find_first(words)
             self._locking_key = first
             self._log('LOCATION_CONFIRMED' if first else 'LOCATION_HOLD',
                 location=list(first) if first else None, candidates=self.location_candidates,
@@ -1193,6 +1256,7 @@ def install(env, Accepted):
                     self.ledger.observe(pending_words, self._source)
             self._new_occurrence_candidate(hypothesis)
             self._outer = True
+            self._basmala_held_in_current_query=False
             self._record_repeat(hypothesis)
             previous_cross_pending = self.pending_cross_surah
             try:
@@ -1204,7 +1268,7 @@ def install(env, Accepted):
                     messages += self._resume_forward_evidence(hypothesis)
                     if not any(m.get('surah') for m in messages):
                         messages += self._advance_over_unobserved_ayah(hypothesis)
-                if self.surah == before_location and not any(m.get('surah') for m in messages):
+                if self.surah == before_location and not any(m.get('surah') for m in messages) and not self._basmala_held_in_current_query:
                     messages += self._repeat_current_ayah(hypothesis)
                 if self.surah == before_location and not any(m.get('surah') for m in messages):
                     messages += self._relocate_current_exact(hypothesis)

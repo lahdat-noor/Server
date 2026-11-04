@@ -39,6 +39,10 @@ def annotate_messages(messages, session, sequence, ayah_words, broadcast_id=None
             # Unknown/non-Quran messages are not guessed from their text.
             continue
         count = len(canonical[0])
+        # Default only from the session's actual Quran occurrence. Explicit
+        # old-occurrence fragments in a transition keep their existing identity.
+        if 'recitationOccurrenceId' not in message:
+            message['recitationOccurrenceId']=message.get('recitation_occurrence_id',progress.occurrence_id)
         start, end = message.get('matched_start_word'), message.get('matched_end_word')
         valid = (type(start) is int and type(end) is int and 0 <= start < end <= count)
         last = count - 1
@@ -52,6 +56,13 @@ def annotate_messages(messages, session, sequence, ayah_words, broadcast_id=None
                                          and not progress.contextual_gap_recovered.get(key)
                                          and not progress.contextual_waw_recovered.get(key)
                                          and message.get('safety') == 'SAFE_TO_DISPLAY'))
+        if message.get('decision')=='FATIHA_BASMALA_CONFIRMED' and key==(1,1):
+            proof={p['canonical_word_index'] for src in message.get('evidence_records',[])
+                for p in src['matched_canonical_positions'] if (p['surah'],p['ayah'])==key
+                and p.get('support_kind')=='EXACT_NORMALIZED_ASR_TOKEN'
+                and p.get('original_normalized_token_index') is not None}
+            message['ayahComplete']=bool(valid and start==0 and end==count and
+                proof==set(range(count)) and message.get('safety')=='SAFE_TO_DISPLAY')
         _order_display(message, session)
 
 

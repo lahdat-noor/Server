@@ -2327,6 +2327,10 @@ class QuranWordProgress:
         audio. Genuine rapid repeats may therefore be conservatively held.
         """
         state = current_recognition().continuous_audio_context
+        session = current_recognition()
+        prayer = session.prayer
+        if prayer is not None:
+            return self._queue_opening_basmala(full_transcription)
         if (self.last_basmala_epoch == state.context_epoch and
                 state.inference_window_start_sample <
                 self.last_basmala_window_end_sample):
@@ -2339,7 +2343,7 @@ class QuranWordProgress:
         self.last_basmala_window_end_sample = len(state.samples)
         canonical = get_basmala_display()
         print("[BASMALA_DISPLAY_CONTEXT] independent phrase; Quran lock unchanged")
-        return [{
+        message = {
             "mode": "QURAN", "surah": None, "ayah": None,
             "text": canonical, "display_text": canonical,
             "canonical_text": canonical,
@@ -2349,7 +2353,8 @@ class QuranWordProgress:
             "overlap_count": 4, "transcription": full_transcription,
             "safety_reason": "Exact complete basmala phrase in ASR (text match, not ASR confidence)",
             "tracker_reason": "Standalone phrase; preserved Quran surah and word cursor"
-        }]
+        }
+        return [message]
 
     def _basmala_is_verse_content(self, words):
         # Do not split a literal phrase embedded in a Quran ayah. Location is
@@ -2379,7 +2384,9 @@ class QuranWordProgress:
         # Recognize the full basmala BEFORE the Quran verse current_recognition().tracker. The
         # phrase may occur alone or together with the next Quran verse.
         # Retain the order of any real Quran words before/after the phrase.
-        if not self._basmala_is_verse_content(words):
+        if (contains_basmala(original) and
+                not getattr(self, '_expected_fatiha_basmala', lambda words: False)(words) and
+                not self._basmala_is_verse_content(words)):
             for phrase in ("بسم الله الرحمن الرحيم", "بسم الله الرحمان الرحيم"):
                 phrase_tokens = normalize_arabic(phrase).split()
                 n = len(phrase_tokens)
@@ -2553,7 +2560,7 @@ def _create_recognition_session():
         'get_informative_exact_tokens',
         'ayah_evidence', 'contains_basmala', 'normalize_arabic',
         'strip_post_basmala_overlap')}
-    env.update(tracker=session.tracker,
+    env.update(recognition_session=session, tracker=session.tracker,
                continuous_audio_context=session.continuous_audio_context)
     session.environment = env
     with session.activate():
@@ -3163,6 +3170,9 @@ async def upload_audio_context(
                             int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
                             else state.inference_window_length_samples)
                     matching_transcription = transcription
+                    # The admitted prayer sender requires verse coordinates.
+                    # Do not count an unlocated preview as already delivered.
+                    current_recognition().word_progress._require_located_publication = prayer_runtime is not None
                     if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
                         if fresh_prayer_query and current_recognition().word_progress.begin_prayer_occurrence(
                                 fresh_prayer_query,primary_transcription,prayer_runtime.recitation_boundary):
@@ -3315,6 +3325,8 @@ async def upload_audio_context(
                                             presentation.append(phrase)
                                         ameen_presentation=[]
                                     shown = dict(message)
+                                    shown['text'] = current_recognition().word_progress.publication_text(message)
+                                    shown['display_text'] = shown['text']
                                     shown.update(action='SHOW_QURAN', currentState=prayer_runtime.machine.state)
                                     current_recognition().display_sequence += 1
                                     shown['displaySequence'] = current_recognition().display_sequence
