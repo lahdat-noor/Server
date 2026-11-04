@@ -1689,7 +1689,9 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
     # EMPTY for a clearly spoken basmala. A conservative acoustic fallback is
     # permitted only before any surah lock, and only when there is a recent
     # substantial speech island (never on RMS alone).
-    if current_recognition().word_progress.surah is not None:
+    progress=current_recognition().word_progress
+    completed_fatiha=progress._completed_fatiha_opening()
+    if progress.surah is not None and not completed_fatiha:
         return None
     text_cue = has_partial_basmala_cue(first_transcription)
     empty_cue = (not normalize_arabic(first_transcription).strip() and
@@ -1713,6 +1715,8 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
         print(f"[BASMALA_RECOVERY_SKIPPED] seq={sequence_number} no_separate_speech_island")
         return None
     segment, start_sample, end_sample = candidate
+    if completed_fatiha and start_sample < progress._final_anchor['inference_window_end_sample']:
+        return None
     if empty_cue and not text_cue:
         # Do not retry on a tiny newly detected sound or re-run virtually the
         # same speech island at each 1.10 s transport packet.

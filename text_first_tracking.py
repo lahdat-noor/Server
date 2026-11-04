@@ -321,6 +321,14 @@ def install(env, WorkingE):
                     return ' '.join(lexical(w,attach_pause=True) for w in span)
             return message.get('text')
 
+        def _completed_fatiha_opening(self):
+            p=getattr(env.get('recognition_session'),'prayer',None)
+            opening=self._accepted_basmala_opening
+            return bool(p and p.machine.quran_allowed() and opening and opening['surah']==1
+                and opening['generation']==p.recitation_generation
+                and (self.surah,self.ayah)==(1,7) and self._final_anchor
+                and self.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1)
+
         def _queue_opening_basmala(self,hypothesis):
             p=env['recognition_session'].prayer
             self._basmala_held_in_current_query=True
@@ -340,7 +348,10 @@ def install(env, WorkingE):
             old=self._accepted_basmala_opening
             fresh=self._source.get('prayer_occurrence_authorization')
             cross=any(r['event']=='ACCEPTED_CROSS_SURAH_TRANSITION' for r in self.trace)
-            if located and (old is None or cross or (old['generation']!=p.recitation_generation and
+            if located and cross and old and old['surah'] is None and old['generation']==p.recitation_generation:
+                # Bind an already displayed post-Fatiha opening; do not reopen it.
+                old['surah']=self.surah
+            elif located and (old is None or cross or (old['generation']!=p.recitation_generation and
                     (fresh or p.recitation_phase=='EXPECTING_FATIHA'))):
                 self._accepted_basmala_opening=dict(generation=p.recitation_generation,
                     sequence=self._source['sequence_number'],surah=self.surah,basmala=False)
@@ -357,7 +368,12 @@ def install(env, WorkingE):
                 self._pending_opening_basmala=None
                 self._pub_log('BASMALA_PENDING_RETIRED',reason='SOURCE_OR_OPENING_SCOPE_ENDED')
                 return messages
-            if not located or not opening or opening['generation']!=p.recitation_generation:return messages
+            immediate=(self._completed_fatiha_opening() and
+                src['inference_window_start_sample']>=self._final_anchor['inference_window_end_sample'])
+            if immediate:
+                opening=self._accepted_basmala_opening=dict(generation=p.recitation_generation,
+                    sequence=self._source['sequence_number'],surah=None,basmala=False)
+            if (not located and not immediate) or not opening or opening['generation']!=p.recitation_generation:return messages
             # Occurrence increments from an ordinary verse repeat do not qualify.
             if pending['opening'] is not None and pending['opening']['sequence']==opening['sequence']:
                 if self._source['sequence_number']>src['sequence_number']:
@@ -371,7 +387,7 @@ def install(env, WorkingE):
                 matched_start_word=0,matched_end_word=4,decision='BASMALA_DISPLAY',
                 safety='SAFE_TO_DISPLAY',display_mode='FULL_PHRASE',overlap_count=4,
                 transcription=pending['hypothesis'],original_recognition_source=deepcopy(src))
-            if located[0]['surah']==1 and located[0]['ayah'] in (1,2,3):
+            if located and located[0]['surah']==1 and located[0]['ayah'] in (1,2,3):
                 from integrated_tracking import EvidenceLedger
                 ledger=EvidenceLedger();obs=ledger.observe(norm(pending['hypothesis']).split(),src)
                 ledger.record((1,1),db[1,1][0],obs)
