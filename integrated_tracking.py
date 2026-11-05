@@ -337,6 +337,27 @@ def install(env, Accepted):
             # The extra completed-surah occurrence rule never replaces it.
             return super()._candidate_keys(words)
 
+        def _allow_local(self, key, ev):
+            if not super()._allow_local(key, ev):
+                return False
+            # A shared PARTIAL opening cannot establish which following ayah
+            # was heard. In particular, "ومن شر" must not become an anchor in
+            # 113:3 when the same query belongs to 113:2 or 113:4. Let the
+            # existing forward resolver use the next distinguishing evidence.
+            # A complete repeated ayah still uses the nearest forward slot.
+            if (self.surah is not None and key==(self.surah,self.ayah+1)
+                    and not self.confirmed.get(key)):
+                matched=set(ev['matched']);n=max(matched,default=-1)+1
+                canonical=db[key][0]
+                if (0<n<len(canonical) and matched==set(range(n)) and
+                        any(s==key[0] and a!=key[1] and
+                            tokens[:n]==canonical[:n]
+                            for (s,a),(tokens,_) in db.items())):
+                    self._log('AMBIGUOUS_NEXT_AYAH_PREFIX_HOLD',location=list(key),
+                        positions=sorted(matched),reason='SHARED_PARTIAL_OPENING_NOT_LOCATION_AUTHORITY')
+                    return False
+            return True
+
         def recognition_progress_messages(self, messages):
             """Only this update's acknowledged ASR-backed offsets affect A windows.
 

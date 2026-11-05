@@ -246,6 +246,7 @@ class PrayerRuntime:
         self.standing_probe=None
         self.recovery_log=[]
         self.weak_quran_updates=0
+        self.quran_activity_total=0
         self.known_standing_boundary=None
         self.tasleem_phrases={}
 
@@ -539,6 +540,13 @@ class PrayerRuntime:
         self.utterance.commit(self.evidence, evidence)
 
     def note_quran_result(self, session, raw, messages):
+        total=self.evidence.total;previous=self.quran_activity_total
+        self.quran_activity_total=total
+        # New admitted voiced samples, not an old rolling hypothesis or elapsed
+        # posture time. Reuse the existing 180ms substantial-island criterion
+        # and three-update uncertainty gate; energy never proves Quran words.
+        voiced_floor=max(previous,self.evidence.island_start,self.evidence.last_cue_end)
+        fresh_activity=total>previous and self.evidence.island_end-voiced_floor>=2880
         if not self.machine.quran_allowed():return
         observed=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
         tracker=session.word_progress
@@ -600,11 +608,16 @@ class PrayerRuntime:
                 for r in getattr(tracker,'repetition_history',[])):
             self.weak_quran_updates=0
             self.sync.set_sync_status('quran','SUPPORTED','CURRENT_POSITION_REPETITION_CONFIRMED','QURAN_TRACKER')
-        elif raw.strip() and gaps and self.expected_recitation()!='SILENT':
+        elif any(m.get('safety')=='SAFE_TO_DISPLAY' and m.get('decision')=='BASMALA_DISPLAY' for m in messages):
+            self.weak_quran_updates=0
+            self.sync.set_sync_status('quran','SUPPORTED','BASMALA_OPENING_OBSERVED','QURAN_TRACKER')
+        elif ((raw.strip() and gaps) or fresh_activity) and self.expected_recitation()!='SILENT':
             self.weak_quran_updates+=1
             if self.weak_quran_updates<3:return
             self.sync.set_sync_status('quran','UNCERTAIN','UNRESOLVED_QURAN_EVIDENCE','QURAN_RECOVERY')
-            self.recitation_phase='UNCERTAIN_RECITATION'
+            if gaps:self.recitation_phase='UNCERTAIN_RECITATION'
+        else:
+            self.weak_quran_updates=0
         # Empty/silent results and ordinary pauses do not manufacture failures.
 
     def confirm_recitation(self, session, messages, markers):

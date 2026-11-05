@@ -71,6 +71,7 @@ class SessionService:
             self.bridge.close();self.state='FAILED';raise
         self.worker=Thread(target=self._publish_loop,daemon=True,name='prayer-publish-'+session.session_id)
         self.sync_visible=False
+        self.sync_published=None
         self.previous_sync_callback=session.prayer.sync.on_sync_status_changed
         session.prayer.sync.on_sync_status_changed=self.sync_changed
         self.worker.start();self.state='READY'
@@ -105,8 +106,10 @@ class SessionService:
             events,p.pending_events=p.pending_events,[]
             snapshot=p.sync.snapshot()
             visible=any(value in ('UNCERTAIN','UNAVAILABLE') for value in snapshot['dimensions'].values())
-            if visible!=self.sync_visible:
+            status_identity=(snapshot['status'],tuple(sorted(snapshot['dimensions'].items())))
+            if visible!=self.sync_visible or (visible and status_identity!=self.sync_published):
                 self.sync_visible=visible
+                self.sync_published=status_identity
                 events.append(dict(action='UPDATE_SYNC_STATUS',displayType='SYNC_STATUS',contractVersion=2,
                     text='',syncStatus=snapshot['status'],dimensions=snapshot['dimensions'],reason=snapshot['reason']))
             for event in events:

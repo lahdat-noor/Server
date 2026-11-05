@@ -333,9 +333,21 @@ def install(env, WorkingE):
             p=env['recognition_session'].prayer
             self._basmala_held_in_current_query=True
             previous=self._pending_opening_basmala
+            # A rolling view can overlap the completed Fatiha while a newer
+            # isolated decode proves the same Basmala wholly after its anchor.
+            # Keep the opening identity, but do not let that older source veto
+            # the newer, complete source at the immediate-publication gate.
+            newer_opening_source=bool(previous and self._completed_fatiha_opening() and
+                previous['generation']==p.recitation_generation and
+                previous['source']['session_id']==self._source['session_id'] and
+                previous['source']['audio_context_epoch']==self._source['audio_context_epoch'] and
+                previous['source']['sequence_number']<self._source['sequence_number'] and
+                previous['source']['inference_window_start_sample']<
+                    self._final_anchor['inference_window_end_sample']<=self._source['inference_window_start_sample'] and
+                env['contains_basmala'](hypothesis))
             if not (previous and previous['generation']==p.recitation_generation and
                     previous['source']['audio_context_epoch']==self._source['audio_context_epoch'] and
-                    self._source['inference_window_start_sample']<previous['source']['inference_window_end_sample']):
+                    self._source['inference_window_start_sample']<previous['source']['inference_window_end_sample']) or newer_opening_source:
                 self._pending_opening_basmala=dict(source=deepcopy(self._source),hypothesis=hypothesis,
                     generation=p.recitation_generation,opening=deepcopy(self._accepted_basmala_opening))
             self._pub_log('BASMALA_OPENING_PENDING',reason='AWAIT_EXISTING_ACCEPTED_OPENING')
