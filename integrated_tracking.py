@@ -1132,7 +1132,10 @@ def install(env, Accepted):
             for spelling in ('بسم الله الرحمن الرحيم','بسم الله الرحمان الرحيم'):
                 if words[:4] == norm(spelling).split():
                     words=words[4:];prefix=4;break
-            if len(words)<6:
+            # Canonical short openings can contain fewer than six words.
+            # The exact, globally unique 2–3 WHOLE-ayah proof below remains
+            # authoritative; a fixed token floor must not veto that proof.
+            if not words:
                 return []
             # Global exact substring uniqueness, including mid-ayah competitors.
             hits=[]

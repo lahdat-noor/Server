@@ -82,11 +82,18 @@ class AmeenCoordinator:
         if (tokens!=['امين'] and not partial) or not self.context:
             return None
         evidence=self.runtime.evidence;floor=self.context['end']
-        islands=[r for r in evidence.closed_islands
+        origin=self.runtime.quran_origin
+        if origin is None:return None
+        # Evidence islands count admitted Quran samples from zero; the ASR
+        # window/context and Azure movement floor use microphone capture time.
+        # Translate the SAME islands once, without enlarging their source.
+        capture_islands=[dict(r,acousticIslandStart=origin+r['acousticIslandStart'],
+            acousticIslandEnd=origin+r['acousticIslandEnd']) for r in evidence.closed_islands]
+        islands=[r for r in capture_islands
                  if r['acousticIslandStart']>=floor and r['acousticIslandEnd']-r['acousticIslandStart']>=2880
                  and r['acousticIslandEnd']>start and r['acousticIslandStart']<end]
-        if evidence.in_speech and evidence.island_start>=floor and evidence.island_end-evidence.island_start>=2880:
-            islands.append(dict(acousticIslandStart=evidence.island_start,acousticIslandEnd=evidence.island_end,open=True))
+        if evidence.in_speech and origin+evidence.island_start>=floor and evidence.island_end-evidence.island_start>=2880:
+            islands.append(dict(acousticIslandStart=origin+evidence.island_start,acousticIslandEnd=origin+evidence.island_end,open=True))
         if len(islands)!=1:return None
         row=islands[0];left=row['acousticIslandStart'];right=row['acousticIslandEnd']
         if (row.get('open') or not start<=left<right<=end or left>floor+SOURCE_SLOP
@@ -122,12 +129,20 @@ class AmeenCoordinator:
             self.context=dict(start=start,end=end,sequence=source['sequence_number'])
         events=[]
         # Exclusion can permit following Quran without certifying missing Fatiha.
-        if (indices and source.get('source_kind')=='PRIMARY_ASR' and not self.closed and not self.emitted
+        if (indices and source.get('source_kind')=='PRIMARY_ASR' and not self.closed
                 and self.context and self.ending_supported(session) and not p.next_occurrence_pending):
             c=self.context
             localized=self.localized_standalone(source,start,end) if partial or end>c['end']+SOURCE_SLOP else None
             if ((not partial or localized) and end>=c['end'] and (end<=c['end']+SOURCE_SLOP or localized) and end>p.evidence.last_cue_end
                     and source['sequence_number']>=c['sequence']):
+                # This accepted non-Quran phrase is not failed Quran progress.
+                # Keep the independently confirmed ending; do not certify new
+                # Quran words, posture or count. Duplicates still emit nothing.
+                p.weak_quran_updates=0
+                p.sync.set_sync_status('quran','SUPPORTED','AMEEN_SOURCE_CONFIRMED','FASTCONFORMER')
+                if self.emitted:
+                    if later:self.closed=True;self.record('SUBSEQUENT_QURAN_RETIRES_AMEEN')
+                    return []
                 e=dict(cue='AMEEN',spokenText='آمين',recognizedText=source['hypothesis'],
                     displayNormalization='CANONICAL_AMEEN',source='PRIMARY_ASR',recognizer='FASTCONFORMER',
                     session_id=session.session_id,sequence_number=source['sequence_number'],
