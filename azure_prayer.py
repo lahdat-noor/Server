@@ -126,6 +126,10 @@ class AzurePrayerRuntime(PrayerRuntime):
     def confirm_recitation(self, session, messages, markers):
         with self.state_lock:
             events=super().confirm_recitation(session, messages, markers)
+            if getattr(self,'transport_gap_pending',False) and self.machine.state=='STANDING_RECITATION':
+                if any(m.get('safety')=='SAFE_TO_DISPLAY' and m.get('text') and m.get('surah') is not None
+                        and not m.get('context_inferred_word_indices') and not m.get('historically_recovered_word_indices') for m in messages):
+                    self.transport_gap_pending=False
             return events+self.ameen.on_quran(session,messages)
 
     def commit_cue(self, evidence):
@@ -185,7 +189,7 @@ class AzureCueBridge:
     @error.setter
     def error(self, value):
         self._error=value
-        if value and hasattr(self,'runtime'):
+        if value and hasattr(self,'runtime') and self.runtime.bridge is self and not self.closed:
             self.runtime.sync.set_sync_status('pipeline','UNAVAILABLE',value,'AZURE_PIPELINE')
 
     def _resolve_pending(self, final=False):
@@ -271,7 +275,7 @@ class AzureCueBridge:
                 self.runtime.azure_decisions.append(dict(callbackIndex=getattr(r,'callback_index',None),
                     resultId=getattr(r,'result_id',None), decision=code))
                 return code
-            if self.session.closed or self.error:
+            if self.session.closed or self.error or self.closed or self.runtime.bridge is not self:
                 return decision('SESSION_CLOSED')
             if (self.owner.state != 'active' or time.time() >= self.owner.expires_at
                     or time.monotonic() >= self.owner.lease_until):
@@ -322,6 +326,10 @@ class AzureCueBridge:
             if cue is None:
                 self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 return decision('NO_COMPLETE_STANDALONE_CUE')
+            if cue=='TAKBIR' and getattr(self.runtime,'transport_gap_pending',False):
+                # A gap may hide intermediate postures. Never manufacture the
+                # next movement from a generic phrase without fresh context.
+                return decision('TRANSPORT_GAP_TAKBIR_CONTEXT_UNCONFIRMED')
             evidence = dict(cue=cue, spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
                 utteranceId='azure:'+r.result_id, sourceSampleStart=start, sourceSampleEnd=end,
                 acousticIslandStart=start, acousticIslandEnd=end,
@@ -334,6 +342,8 @@ class AzureCueBridge:
                 callbackIndex=r.callback_index)
             self.runtime.last_evidence = []
             events = self.runtime.defer_or_apply(self.session, evidence)
+            if cue=='TASMI' and self.runtime.machine.state=='STANDING_UP':
+                self.runtime.transport_gap_pending=False
             evidence.update(uploadedSampleStart=self.origin, uploadedSampleEnd=self.fed)
             evidence.pop('speechEnergyThreshold', None)  # No VAD claim for SDK spans.
             for row in self.runtime.last_evidence:

@@ -6,6 +6,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket,WebSocketDisconnect
 from prayer_service import PrayerServices,PCMSourceClosed
+from prayer_recovery import recover,gate,validate_generation,RecoveryError
 
 def _set_quran_origin(service, origin):
     with service.session.prayer.state_lock:
@@ -59,10 +60,23 @@ class AzureIntegratedApp:
             return read
         req=Request(scope,reader());path=scope['path'];sid=None
         auth=req.headers.get('authorization');cap=req.headers.get('x-quran-session')
-        form={};stop_finalization=None
+        form={};stop_finalization=None;service=None;upload_generation=None
         if scope['method']=='POST':
             try:
                 parsed=await req.form();form=dict(parsed);sid=form.get('session_id')
+                if path=='/recover-prayer-audio':
+                    cancelled=Event()
+                    async def watch_recovery_disconnect():
+                        while True:
+                            if (await receive())['type']=='http.disconnect':cancelled.set();return
+                    watcher=asyncio.create_task(watch_recovery_disconnect())
+                    try:
+                        reply=await asyncio.to_thread(recover,self.services,sid,auth,cap,
+                            form.get('broadcast_session_id'),int(form['expected_generation']),form.get('recovery_id'),cancelled)
+                    except asyncio.CancelledError:
+                        cancelled.set();raise
+                    finally:watcher.cancel()
+                    return await JSONResponse(reply)(scope,receive,send)
                 if path=='/finalize-prayer-audio':
                     service=await asyncio.to_thread(self.services.get,sid,auth,cap)
                     expected=int(form['expected_quran_end']) if form.get('expected_quran_end') is not None else None
@@ -70,6 +84,9 @@ class AzureIntegratedApp:
                     return await JSONResponse(reply,200 if reply['success'] else 503)(scope,receive,send)
                 if path=='/upload-audio-context':
                     service=await asyncio.to_thread(self.services.get,sid,auth,cap)
+                    upload_generation=int(req.headers.get('x-prayer-generation','0'))
+                    validate_generation(self.services,service,upload_generation)
+                    if not service.source_bound:raise RecoveryError('FRESH_SOURCE_START_REQUIRED')
                     body=await form['audio'].read();info=sf.info(io.BytesIO(body))
                     if (info.samplerate,info.channels,info.subtype)!=(16000,1,'PCM_16'):
                         raise ValueError('PCM_FORMAT')
@@ -80,7 +97,7 @@ class AzureIntegratedApp:
                     except (TimeoutError,PCMSourceClosed) as exc:
                         with service.ledger.condition:
                             closed=service.ledger.closed
-                            admitted=len(service.ledger.pcm)//2
+                            admitted=service.ledger.origin+len(service.ledger.pcm)//2
                         detail='PCM_SOURCE_CLOSED' if closed else 'PCM_SOURCE_NOT_AVAILABLE'
                         diagnostics=dict(sessionId=sid,sequenceNumber=int(form['sequence_number']),
                             expectedPcmEndSample=origin+len(pcm)//2,admittedPcmEndSample=admitted,
@@ -105,17 +122,30 @@ class AzureIntegratedApp:
                     await asyncio.to_thread(self.services.close,old)
             except Exception as exc:
                 status=getattr(exc,'status',503 if isinstance(exc,(TimeoutError,RuntimeError)) else 409)
-                return await JSONResponse(dict(success=False,error='AZURE_ADMISSION_FAILED',errorType=type(exc).__name__),status)(scope,receive,send)
+                return await JSONResponse(dict(success=False,error='AZURE_ADMISSION_FAILED',errorType=type(exc).__name__,detailCode=getattr(exc,'code','ADMISSION_REJECTED'),retryable=getattr(exc,'retryable',False)),status)(scope,receive,send)
         captured=[]
         async def capture(e):captured.append(e)
-        def execute():asyncio.run(self.server.app(scope,reader(),capture))
+        def execute():
+            if upload_generation is None:return asyncio.run(self.server.app(scope,reader(),capture))
+            with gate(self.services,sid):
+                validate_generation(self.services,service,upload_generation)
+                return asyncio.run(self.server.app(scope,reader(),capture))
         try:
             async with self.slots:await asyncio.to_thread(execute)
+        except RecoveryError as exc:
+            return await JSONResponse(dict(success=False,error='AZURE_ADMISSION_FAILED',detailCode=exc.code,retryable=False),409)(scope,receive,send)
         except Exception:
+            if service is not None:service.bridge.error='QURAN_PROCESSING_FAILED'
             # Input admission and recognition success are different. Keep the
             # source ledger unchanged for an exact retry; never re-feed Azure.
             return await JSONResponse(dict(success=False,error='QURAN_PROCESSING_FAILED'),500)(scope,receive,send)
         code=next(e['status'] for e in captured if e['type']=='http.response.start')
+        if upload_generation is not None and code==200:
+            reply=json.loads(b''.join(e.get('body',b'') for e in captured))
+            if reply.get('success'):
+                service.fresh_quran=True;service.check_recovery()
+            reply.update(transport_generation=service.generation,recovery_restored=service.restored)
+            return await JSONResponse(reply,code)(scope,receive,send)
         if path=='/prayer-state-capabilities' and code==200:
             reply=json.loads(b''.join(e.get('body',b'') for e in captured))
             reply.update(integrationRevision='azure-release1-readiness-20261030-07',
@@ -126,7 +156,7 @@ class AzureIntegratedApp:
                 movementPolicy='AZURE_FINAL_STANDALONE_SOURCE_CONFIRMED',
                 fastConformerMovementEvidenceEnabled=False,utteranceRetryPolicy=None,
                 movementProvider='AZURE_SPEECH',prayerAudioTransport='PCM16_MONO_16000_WEBSOCKET',
-                requiresClientPcmStream=True,eofFinalization=True)
+                requiresClientPcmStream=True,eofFinalization=True,automaticRecoveryVersion=1,recoveryEndpoint='/recover-prayer-audio',maxTransportGenerations=8)
             return await JSONResponse(reply)(scope,receive,send)
         if path=='/initialize-prayer-context' and code==200:
             cancelled=Event()
@@ -165,15 +195,22 @@ class AzureIntegratedApp:
         try:
             service=await asyncio.to_thread(self.services.get,ws.query_params['session_id'],ws.headers.get('authorization'),ws.headers.get('x-quran-session'))
             if service.owner.broadcast_id!=ws.query_params['broadcast_id'] or service.state!='READY':raise ValueError('BROADCAST_MISMATCH')
+            validate_generation(self.services,service,int(ws.query_params.get('transport_generation','0')))
+            with service.lock:
+                if service.socket_claimed:raise ValueError('PCM_SOCKET_ALREADY_CLAIMED')
+                service.socket_claimed=True
         except Exception:return await ws.close(code=1008)
         await ws.accept()
         try:
             while True:
                 e=await ws.receive()
                 if e['type']=='websocket.disconnect':
-                    logging.getLogger('uvicorn.error').warning('[PCMStream] disconnect session=%s code=%s pcm_end=%s quran_end=%s',
-                        service.session.session_id,e.get('code'),len(service.ledger.pcm)//2,service.ledger.quran_end)
+                    logging.getLogger('uvicorn.error').warning('[PCMStream] disconnect session=%s generation=%s code=%s pcm_end=%s quran_end=%s',
+                        service.session.session_id,service.generation,e.get('code'),service.ledger.origin+len(service.ledger.pcm)//2,service.ledger.quran_end)
                     service.bridge.error='PCM_SOCKET_DISCONNECTED';break
+                if e.get('text','').startswith('START:'):
+                    ack=await asyncio.to_thread(service.bind_source,int(e['text'][6:]))
+                    await ws.send_json(ack);continue
                 if e.get('bytes') is not None:
                     data=e['bytes']
                     if len(data)<18:raise ValueError('SHORT_FRAME')
@@ -187,11 +224,12 @@ class AzureIntegratedApp:
                     await ws.send_json(reply);await ws.close();return
                 else:raise ValueError('PCM_PROTOCOL')
         except Exception as exc:
-            logging.getLogger('uvicorn.error').warning('[PCMStream] failed session=%s errorType=%s pcm_end=%s quran_end=%s',
-                service.session.session_id,type(exc).__name__,len(service.ledger.pcm)//2,service.ledger.quran_end)
+            logging.getLogger('uvicorn.error').warning('[PCMStream] failed session=%s generation=%s errorType=%s pcm_end=%s quran_end=%s',
+                service.session.session_id,service.generation,type(exc).__name__,service.ledger.origin+len(service.ledger.pcm)//2,service.ledger.quran_end)
             service.bridge.error='PCM_STREAM_FAILED'
-            await ws.close(code=1011)
+            try:await ws.close(code=1011)
+            except (WebSocketDisconnect,RuntimeError):pass
         finally:
             if service.bridge.error:
-                await asyncio.to_thread(self.services.close,service.session.session_id)
+                await asyncio.to_thread(self.services.close,service.session.session_id,expected_service=service)
     def close(self):self.services.close()
