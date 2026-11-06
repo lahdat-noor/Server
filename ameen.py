@@ -168,7 +168,6 @@ class AmeenCoordinator:
         return events
 
     def can_publish(self, session, event, batch_sequence=None):
-        if tuple(event.get('_ameen_scope',()))!=self.current_scope(session):return False
-        if not self.runtime.machine.quran_allowed() or not self.ending_supported(session):return False
-        if batch_sequence is not None and event.get('_ameen_batch')==batch_sequence:return True
-        return not self.closed and session.word_progress.surah==1
+        # Product policy: retain validated internal evidence and SyncStatus,
+        # but never publish an Ameen caption through either existing sender.
+        return False

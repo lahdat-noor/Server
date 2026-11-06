@@ -494,6 +494,7 @@ class PrayerRuntime:
             if reason != 'TRANSITION':
                 self.last_diagnostic = reason
             if reason in ('TRANSITION', 'RECOVERED_FROM_TASMI','AMBIGUOUS_POSTURE_CUE_OBSERVED') or (reason == 'STATE_HOLD' and evidence['cue'] == 'TAHMID'):
+                self.weak_quran_updates=0
                 recovered = reason == 'RECOVERED_FROM_TASMI'
                 self.standing_confidence=('UNCERTAIN' if reason=='AMBIGUOUS_POSTURE_CUE_OBSERVED' or self.machine.state in ('POST_SUJUD_UNCERTAIN','TILAWAH_PENDING','TASLEEM_OBSERVED') else
                     'RECOVERED_FROM_TASMI' if recovered else 'SUPPORTED')
@@ -545,9 +546,14 @@ class PrayerRuntime:
         # New admitted voiced samples, not an old rolling hypothesis or elapsed
         # posture time. Reuse the existing 180ms substantial-island criterion
         # and three-update uncertainty gate; energy never proves Quran words.
-        voiced_floor=max(previous,self.evidence.island_start,self.evidence.last_cue_end)
+        # Quran activity/islands are local to admitted Quran PCM. Azure cue
+        # offsets are in capture time; compare them on the same sample clock.
+        cue_floor=max(0,self.evidence.last_cue_end-(getattr(self,'quran_origin',0) or 0))
+        voiced_floor=max(previous,self.evidence.island_start,cue_floor)
         fresh_activity=total>previous and self.evidence.island_end-voiced_floor>=2880
-        if not self.machine.quran_allowed():return
+        if not self.machine.quran_allowed():
+            self.weak_quran_updates=0
+            return
         observed=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
         tracker=session.word_progress
         gaps=any(row.get('event') in ('RECOVERY_UNCERTAIN_HOLD','CURSOR_HOLD','FORWARD_SYNC_UNCERTAIN')
@@ -611,7 +617,29 @@ class PrayerRuntime:
         elif any(m.get('safety')=='SAFE_TO_DISPLAY' and m.get('decision')=='BASMALA_DISPLAY' for m in messages):
             self.weak_quran_updates=0
             self.sync.set_sync_status('quran','SUPPORTED','BASMALA_OPENING_OBSERVED','QURAN_TRACKER')
-        elif ((raw.strip() and gaps) or fresh_activity) and self.expected_recitation()!='SILENT':
+        elif fresh_activity and self.expected_recitation()!='SILENT':
+            # A retained hypothesis/hold is not new unresolved recitation.
+            # After a completed Fatiha there is no expected next Quran span
+            # until an accepted opening or an existing scoped cross-surah
+            # candidate supplies that context. This does NOT accept Ameen,
+            # clear a warning, or certify any Quran position.
+            coordinator=getattr(self,'ameen',None)
+            pending=getattr(tracker,'pending_cross_surah',None)
+            pending_source=getattr(tracker,'_pending_cross_source',None)
+            source=getattr(tracker,'_source',None)
+            next_context=bool(pending and pending.get('surah')!=1 and pending_source and source
+                and all(pending_source.get(k)==source.get(k) for k in ('session_id','audio_context_epoch')))
+            if (self.recitation_phase=='AFTER_FATIHA' and not self.quran_expectation
+                    and not (coordinator and coordinator.closed) and not next_context):
+                self.weak_quran_updates=0
+                return
+            key=(tracker.surah,tracker.ayah);db=session.environment['AYAH_WORDS']
+            end=tracker.last_emitted_offset.get(key,-1)+1
+            words=normalize(raw).split()
+            if (words and key in db and len(words)<=end
+                    and words==db[key][0][end-len(words):end]):
+                self.weak_quran_updates=0
+                return
             self.weak_quran_updates+=1
             if self.weak_quran_updates<3:return
             self.sync.set_sync_status('quran','UNCERTAIN','UNRESOLVED_QURAN_EVIDENCE','QURAN_RECOVERY')
