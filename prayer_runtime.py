@@ -439,9 +439,55 @@ class PrayerRuntime:
                     and normalize(opening_text) != 'الله اكبر'):
                 reason = 'OPENING_REQUIRES_STANDALONE_TAKBIR'
             elif (evidence['cue']=='TASLEEM' and before in ('GROUP_COMPLETE','PRAYER_COMPLETE')
+                    and (evidence.get('source')!='AZURE_CONTINUOUS_ASR' or normalize(opening_text) in
+                         ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'))
                     and self.tasleem_phrases.get(self.machine.group_index,(None,0))[1]==1
                     and evidence.get('sourceSampleStart',evidence['acousticIslandStart'])>=self.tasleem_phrases[self.machine.group_index][0]):
                 reason='SUPPLEMENTARY_SPOKEN_TASLEEM'
+            elif (evidence['cue']=='TASLEEM' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
+                    and normalize(opening_text) not in ('السلام عليكم ورحمة الله',
+                                                       'السلام عليكم ورحمة الله وبركاته')):
+                reason='TASLEEM_REQUIRES_COMPLETE_PHRASE'
+            elif (evidence['cue']=='TASLEEM' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
+                    and before not in ('OFFLINE','ALIGNING_ROWS','GROUP_COMPLETE','PRAYER_COMPLETE')):
+                # A trusted ending establishes completion of the CURRENT group,
+                # never the missing postures or the number actually performed.
+                normal=(before=='FINAL_TASHAHHUD' and self.rakah_confidence=='SUPPORTED')
+                self.machine.state=('PRAYER_COMPLETE' if self.machine.group_index+1==len(self.context.groups)
+                                    else 'GROUP_COMPLETE')
+                self.machine.marker=None
+                reason='TRANSITION' if normal else 'RECOVERED_FROM_TASLEEM'
+                if not normal:
+                    self.rakah_confidence='UNCERTAIN'
+                    evidence['recovery']=dict(reason='COMPLETION_FROM_SOURCE_CONFIRMED_TASLEEM',
+                        previousState=before,establishedState=self.machine.state,
+                        lastConfirmedRakah=self.machine.rakah,performedRakahCountConfirmed=False,
+                        retroactiveEvents=[])
+            elif evidence['cue']=='TAKBIR' and before=='GROUP_COMPLETE':
+                # The next group's independently confirmed opening anchors its
+                # first rakah; it does not repair the previous group's history.
+                self.rakah_confidence='SUPPORTED'
+                reason=self.machine.apply(evidence['cue'])
+            elif (evidence['cue']=='TASMI' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
+                    and before not in ('OFFLINE','ALIGNING_ROWS','GROUP_COMPLETE','PRAYER_COMPLETE')):
+                if before=='STANDING_UP':
+                    reason='STATE_HOLD'
+                else:
+                    self.machine.state,self.machine.marker='STANDING_UP',None
+                    reason='TRANSITION' if before in ('BOWING','TILAWAH_PENDING') else 'RECOVERED_FROM_TASMI'
+                    if before not in ('BOWING','TILAWAH_PENDING','PRAYER_START','STANDING_RECITATION'):
+                        self.rakah_confidence='UNCERTAIN'
+                    if reason=='RECOVERED_FROM_TASMI':
+                        evidence['recovery']=dict(reason='RUKU_CUE_NOT_OBSERVED' if before in ('PRAYER_START','STANDING_RECITATION') else 'INTERMEDIATE_MOVEMENTS_NOT_OBSERVED',
+                            previousState=before,establishedState='STANDING_UP',retroactiveEvents=[])
+            elif (evidence['cue']=='DUA' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
+                    and before=='BOWING' and self.rakah_confidence=='SUPPORTED'
+                    and self.machine.group.section=='witr' and self.machine.rakah==self.machine.group.count
+                    and self.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'):
+                self.machine.state='DUA'
+                reason='RECOVERED_FROM_DUA'
+                evidence['recovery']=dict(reason='POST_RUKU_DUA_WITH_RISING_CUE_NOT_OBSERVED',
+                    previousState=before,establishedState='DUA',retroactiveEvents=[])
             elif evidence['cue']=='DUA' and self.rakah_confidence!='SUPPORTED':
                 reason='DUA_REQUIRES_SUPPORTED_RAKAH'
             elif before=='DUA' and (evidence['cue']=='SUJUD_DHIKR' or
@@ -493,10 +539,10 @@ class PrayerRuntime:
                 continue
             if reason != 'TRANSITION':
                 self.last_diagnostic = reason
-            if reason in ('TRANSITION', 'RECOVERED_FROM_TASMI','AMBIGUOUS_POSTURE_CUE_OBSERVED') or (reason == 'STATE_HOLD' and evidence['cue'] == 'TAHMID'):
+            if reason in ('TRANSITION', 'RECOVERED_FROM_TASMI','RECOVERED_FROM_TASLEEM','RECOVERED_FROM_DUA','AMBIGUOUS_POSTURE_CUE_OBSERVED') or (reason == 'STATE_HOLD' and evidence['cue'] == 'TAHMID'):
                 self.weak_quran_updates=0
                 recovered = reason == 'RECOVERED_FROM_TASMI'
-                self.standing_confidence=('UNCERTAIN' if reason=='AMBIGUOUS_POSTURE_CUE_OBSERVED' or self.machine.state in ('POST_SUJUD_UNCERTAIN','TILAWAH_PENDING','TASLEEM_OBSERVED') else
+                self.standing_confidence=('UNCERTAIN' if reason in ('AMBIGUOUS_POSTURE_CUE_OBSERVED','RECOVERED_FROM_TASLEEM') or self.machine.state in ('POST_SUJUD_UNCERTAIN','TILAWAH_PENDING','TASLEEM_OBSERVED') else
                     'RECOVERED_FROM_TASMI' if recovered else 'SUPPORTED')
                 self.sync.set_sync_status('prayer','UNCERTAIN' if self.standing_confidence=='UNCERTAIN' or self.rakah_confidence!='SUPPORTED' else 'SUPPORTED',
                     reason,'PRAYER_STATE')
@@ -522,7 +568,7 @@ class PrayerRuntime:
                 if self.rakah_confidence!='SUPPORTED' or self.standing_confidence=='UNCERTAIN':
                     evidence.update(rakahConfidence=self.rakah_confidence,lastConfirmedRakah=self.machine.rakah,postureConfidence=self.standing_confidence)
                 self.commit_cue(evidence)
-                if evidence['cue']=='TASLEEM' and before=='FINAL_TASHAHHUD' and self.machine.state in ('GROUP_COMPLETE','PRAYER_COMPLETE'):
+                if evidence['cue']=='TASLEEM' and self.machine.state in ('GROUP_COMPLETE','PRAYER_COMPLETE'):
                     self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],1)
                 self.known_standing_boundary=(dict(state=self.machine.state,rakah=self.machine.rakah,
                     group=self.machine.group_index,generation=self.recitation_generation,source_end=self.evidence.last_cue_end)

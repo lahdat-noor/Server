@@ -142,7 +142,17 @@ class SingleImamPublisher:
                      status, (time.perf_counter() - start) * 1000)
 
     def finish(self, response, session_id, sequence, authorization, mosque,
-               requested=False, publish_audio=True, capability=None):
+               requested=False, publish_audio=True, capability=None, diagnostic_records=None):
+        records=[] if diagnostic_records is None else diagnostic_records
+        try:
+            return self._finish(response,session_id,sequence,authorization,mosque,
+                                requested,publish_audio,capability,records)
+        finally:
+            if diagnostic_records is None:
+                for level,fmt,args in records:log.log(level,fmt,*args)
+
+    def _finish(self, response, session_id, sequence, authorization, mosque,
+                requested, publish_audio, capability, records):
         if not isinstance(response, dict) or not response.get("success"):
             return response
         if "publication" in response or not requested:
@@ -176,7 +186,7 @@ class SingleImamPublisher:
                         message["publication_owner"] = "skip"
                         message["publication_error"] = "Publishing context unavailable; reset/start required"
                         report["skipped"] += 1
-                        log.warning("[ServerQuran] scoped context unavailable seq=%s fragment=%s", sequence, index)
+                        records.append((logging.WARNING,"[ServerQuran] scoped context unavailable seq=%s fragment=%s",( sequence, index)))
                         continue
                     raise PublicationError(409, "Publishing was not registered; Unity fallback before send")
                 with ctx.lock:
@@ -186,7 +196,7 @@ class SingleImamPublisher:
                         message["publication_owner"] = "skip"
                         message["publication_error"] = "Publishing context " + ctx.state + "; reset/start required"
                         report["skipped"] += 1
-                        log.warning("[ServerQuran] context %s; publication skipped seq=%s fragment=%s", ctx.state, sequence, index)
+                        records.append((logging.WARNING,"[ServerQuran] context %s; publication skipped seq=%s fragment=%s",( ctx.state, sequence, index)))
                         continue
                     if ctx.uncertain:
                         message["publication_owner"] = "unknown"
@@ -206,25 +216,25 @@ class SingleImamPublisher:
                             self.backend.publish(ctx.mosque_id, text)
                         message["publication_owner"] = "server"
                         report["accepted"] += 1
-                        log.info("[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)", sequence, index)
+                        records.append((logging.INFO,"[ServerQuran] REST accepted seq=%s fragment=%s (not delivery confirmation)",( sequence, index)))
                     except Exception:
                         ctx.uncertain = True
                         message["publication_owner"] = "unknown"
                         message["publication_error"] = "Send outcome unknown; no retry/fallback, stop/start required"
                         report["unknown"] += 1
-                        log.error("[ServerQuran] send outcome unknown seq=%s fragment=%s", sequence, index)
+                        records.append((logging.ERROR,"[ServerQuran] send outcome unknown seq=%s fragment=%s",( sequence, index)))
                     finally:
                         publish_ms += (time.perf_counter() - send_start) * 1000
             except (PublicationError, SessionError) as exc:
                 message["publication_owner"] = "unity"
                 message["publication_error"] = str(exc)
                 report["fallback"] += 1
-                log.warning("[ServerQuran] Unity fallback before send seq=%s fragment=%s status=%s", sequence, index, exc.status)
+                records.append((logging.WARNING,"[ServerQuran] Unity fallback before send seq=%s fragment=%s status=%s",( sequence, index, exc.status)))
         total_ms = (time.perf_counter() - start) * 1000
         report["timing_ms"] = {"auth_ownership": 0.0, "active_broadcast": 0.0,
                                "rest_publish": round(publish_ms, 2), "publication_total": round(total_ms, 2)}
-        log.info("[ServerQuranTiming] seq=%s auth_ownership_ms=0 active_broadcast_ms=0 rest_publish_ms=%.2f publication_total_ms=%.2f",
-                 sequence, publish_ms, total_ms)
+        records.append((logging.INFO,"[ServerQuranTiming] seq=%s auth_ownership_ms=0 active_broadcast_ms=0 rest_publish_ms=%.2f publication_total_ms=%.2f",(
+                 sequence, publish_ms, total_ms)))
         return response
 
 

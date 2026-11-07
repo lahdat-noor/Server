@@ -9,6 +9,7 @@ from queue import Queue, Full, Empty
 from threading import RLock, Thread
 import hashlib
 import time
+import logging
 from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands
 
 
@@ -54,10 +55,10 @@ class AzurePrayerRuntime(PrayerRuntime):
             for r in self.quran_observations)
 
     def defer_or_apply(self, session, evidence):
-        if self.ambiguous_cues and evidence['cue']=='TASMI':
+        if self.ambiguous_cues and evidence['cue'] in ('TASMI','TASLEEM'):
             # Distinctive later evidence recovers CURRENT posture; never replay
             # an ambiguous older Takbir as a fictitious observed Ruku.
-            self.azure_decisions.append(dict(resultId=self.ambiguous_cues[0][1].get('resultId'),decision='TAKBIR_RETIRED_BY_DISTINCTIVE_TASMI'))
+            self.azure_decisions.append(dict(resultId=self.ambiguous_cues[0][1].get('resultId'),decision='TAKBIR_RETIRED_BY_DISTINCTIVE_'+evidence['cue']))
             self.ambiguous_cues=[]
             return self.apply_cues(session,[evidence],evidence['sourceSampleStart'])
         if self.ambiguous_cues or self.quran_takbir_expected(evidence):
@@ -269,9 +270,27 @@ class AzureCueBridge:
                 self.queue.task_done()
 
     def _process(self, r):
+        diagnostics=[]
+        try:
+            return self._process_locked(r,diagnostics)
+        finally:
+            for fmt,args in diagnostics:logging.getLogger('uvicorn.error').info(fmt,*args)
+
+    def _process_locked(self, r, diagnostics):
         # Waiting for Quran/publication state must not hold PCM admission's lock.
         with self.owner.lock, self.runtime.state_lock, self.lock:
+            before_state=self.runtime.machine.state
             def decision(code):
+                if code!='PARTIAL_ONLY':
+                    offset=getattr(r,'offset_ticks',None);duration=getattr(r,'duration_ticks',None)
+                    source_start=self.origin+offset*16000//10000000 if type(offset) is int else None
+                    source_end=self.origin+((offset+duration)*16000+9999999)//10000000 if type(offset) is int and type(duration) is int else None
+                    diagnostics.append((
+                        '[PrayerCueDecision] session=%s broadcast=%s epoch=%s result=%s callback=%s text=%r offset=%s duration=%s admitted_end=%s decision=%s before=%s after=%s rakah=%s confidence=%s expected_epoch=%s source_start=%s source_end=%s monotonic_ns=%s', (
+                        self.identity[0],self.identity[1],getattr(r,'epoch',None),getattr(r,'result_id',None),
+                        getattr(r,'callback_index',None),str(getattr(r,'text',''))[:256],getattr(r,'offset_ticks',None),
+                        getattr(r,'duration_ticks',None),self.fed,code,before_state,self.runtime.machine.state,
+                        self.runtime.machine.rakah,self.runtime.rakah_confidence,self.identity[2],source_start,source_end,time.perf_counter_ns())))
                 self.runtime.azure_decisions.append(dict(callbackIndex=getattr(r,'callback_index',None),
                     resultId=getattr(r,'result_id',None), decision=code))
                 return code
@@ -312,6 +331,8 @@ class AzureCueBridge:
             # save an old invalid Takbir to apply after a later state change.
             self.last_final_end = end
             cue = dict(PHRASES).get(fingerprint[0])
+            if cue=='TASLEEM' and fingerprint[0] not in ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'):
+                return decision('TASLEEM_REQUIRES_COMPLETE_PHRASE')
             # Explicit scheduled post-ruku Witr opening may continue into the
             # same final. Never split mixed movement commands without timings.
             if (cue is None and self.runtime.machine.state=='STANDING_UP'
@@ -343,6 +364,10 @@ class AzureCueBridge:
             self.runtime.last_evidence = []
             events = self.runtime.defer_or_apply(self.session, evidence)
             if cue=='TASMI' and self.runtime.machine.state=='STANDING_UP':
+                self.runtime.transport_gap_pending=False
+            if cue=='TASLEEM' and events and self.runtime.machine.state in ('GROUP_COMPLETE','PRAYER_COMPLETE'):
+                # A trusted ending closes the ambiguous old movement history.
+                # It does not certify audio restoration or the performed count.
                 self.runtime.transport_gap_pending=False
             evidence.update(uploadedSampleStart=self.origin, uploadedSampleEnd=self.fed)
             evidence.pop('speechEnergyThreshold', None)  # No VAD claim for SDK spans.

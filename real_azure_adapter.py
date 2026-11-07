@@ -5,6 +5,7 @@ No SDK import/recognizer construction at module import. No credentials in source
 from dataclasses import dataclass
 from threading import Condition, Event, Lock, Thread
 import json, os, re, time
+import logging
 from azure_types import Result, RATE
 
 
@@ -64,7 +65,7 @@ class RealAzureAdapter:
             return [self._redact(v) for v in value]
         return value
 
-    def _record(self, kind, **fields):
+    def _record(self, kind, *, console=True, **fields):
         with self.journal_lock:
             row = self._redact(dict(index=len(self.events)+1, kind=kind,
                 unix_ns=time.time_ns(), monotonic_ns=time.perf_counter_ns(),
@@ -73,7 +74,17 @@ class RealAzureAdapter:
             if self._journal_file is not None:
                 self._journal_file.write(json.dumps(row, ensure_ascii=False)+'\n')
                 self._journal_file.flush()
-            return row
+        if console:self._emit_record(row)
+        return row
+
+    def _emit_record(self, row):
+        if row['kind'] not in ('pcm_written','recognizing'):
+            # Low-rate existing lifecycle/final records only. No raw native
+            # JSON, credentials or per-frame/partial logging.
+            diagnostic={k:v for k,v in row.items() if k not in ('native_json',)}
+            if 'text' in diagnostic:diagnostic['text']=str(diagnostic['text'])[:256]
+            logging.getLogger('uvicorn.error').info('[AzureNative] session=%s broadcast=%s epoch=%s %s',
+                self.key.audio_id,self.key.broadcast_id,self.key.epoch,json.dumps(diagnostic,ensure_ascii=False))
 
     def _run_bounded(self, factory, timeout, label):
         done = Event()
@@ -125,27 +136,33 @@ class RealAzureAdapter:
         duration = int(native.duration)
         if offset < 0 or duration < 0:
             raise ValueError('negative SDK coordinates')
-        row = self._record('recognized' if final else 'recognizing',
+        row = self._record('recognized' if final else 'recognizing', console=False,
             text=text, result_id=native.result_id, final=final,
             offset_ticks=offset, duration_ticks=duration, reason=reason,
             sdk_session_id=getattr(event, 'session_id', self.session_id),
             native_json=getattr(native, 'json', None))
-        expected = self.sdk.ResultReason.RecognizedSpeech if final else self.sdk.ResultReason.RecognizingSpeech
-        if native.reason != expected:
-            return  # Preserve NoMatch in the journal, never invent a cue.
-        observation = AzureObservation(self.key, native.result_id, text, final,
-            offset, duration, row['unix_ns'], row['monotonic_ns'],
-            row['fed_samples'], getattr(event, 'session_id', self.session_id),
-            row['index'], reason)
-        self.callback(observation)
+        try:
+            expected = self.sdk.ResultReason.RecognizedSpeech if final else self.sdk.ResultReason.RecognizingSpeech
+            if native.reason != expected:
+                return  # Preserve NoMatch in the journal, never invent a cue.
+            observation = AzureObservation(self.key, native.result_id, text, final,
+                offset, duration, row['unix_ns'], row['monotonic_ns'],
+                row['fed_samples'], getattr(event, 'session_id', self.session_id),
+                row['index'], reason)
+            self.callback(observation)
+        finally:
+            # Deliver evidence before potentially slow console I/O.
+            self._emit_record(row)
 
     def _session_started(self, event):
         self.session_id = getattr(event, 'session_id', '')
         self._record('session_started', sdk_session_id=self.session_id)
 
     def _session_stopped(self, event):
-        self._record('session_stopped', sdk_session_id=getattr(event, 'session_id', self.session_id))
+        row=self._record('session_stopped', console=False, sdk_session_id=getattr(event, 'session_id', self.session_id),
+                     unexpected=self.state=='RUNNING' and not self._stream_closed,adapter_state=self.state)
         self.stopped.set()
+        self._emit_record(row)
 
     def _cancelled(self, event):
         # Python SDK cancellation fields live on cancellation_details, not event.
@@ -158,13 +175,14 @@ class RealAzureAdapter:
         normal = native_reason == getattr(self.sdk.CancellationReason, 'EndOfStream', object())
         if not normal:
             self.error = self.error or 'SDK_CANCELLED'
-        self._record('cancelled', reason=reason, error_code=code,
+        row=self._record('cancelled', console=False, reason=reason, error_code=code,
                      details_omitted=True, normal_end_of_stream=normal,
                      diagnostic_source='cancellation_details' if details is not None else 'direct_compatibility',
                      adapter_state=self.state)
         self.cancelled.set()
         # Cancellation ends useful input even if SessionStopped follows later.
         self.stopped.set()
+        self._emit_record(row)
 
     def start(self, callback):
         with self.operation_lock:

@@ -2,6 +2,7 @@
 from threading import RLock,Condition,Thread,Event
 from queue import Queue,Full
 import time,hashlib,os
+import logging
 from azure_prayer import AzureCueBridge
 from azure_session_input import AzureSessionInput,bounded_drain
 from azure_types import Key
@@ -110,9 +111,20 @@ class SessionService:
             except Exception:self.error='PRAYER_PUBLICATION_FAILED';self.bridge.error=self.error
             finally:self.wakes.task_done()
     def publish(self):
+        diagnostics=[]
+        try:
+            return self._publish_locked(diagnostics)
+        finally:
+            log=logging.getLogger('uvicorn.error')
+            for level,fmt,args in diagnostics:log.log(level,fmt,*args)
+
+    def _publish_locked(self, diagnostics):
         p=self.session.prayer
         with self.owner.lock,p.state_lock:
-            if self.owner.state!='active' or self.owner.uncertain or self.error:return
+            if self.owner.state!='active' or self.owner.uncertain or self.error:
+                if p.pending_events:
+                    diagnostics.append((logging.WARNING,'[PrayerPublish] session=%s stage=blocked owner=%s uncertain=%s error=%s pending=%s',(self.session.session_id,self.owner.state,self.owner.uncertain,self.error,len(p.pending_events))))
+                return
             events,p.pending_events=p.pending_events,[]
             snapshot=p.sync.snapshot()
             visible=any(value in ('UNCERTAIN','UNAVAILABLE') for value in snapshot['dimensions'].values())
@@ -132,8 +144,15 @@ class SessionService:
                 if event.get('displayType')=='PRAYER_EVENT':event['clearTargetMessageId']=event['messageId']
                 response=dict(success=True,messages=[event])
                 self.attempted.append(event['messageId'])
-                self.server.publisher.finish(response,self.session.session_id,event['sequenceNumber'],
-                    self.auth,self.owner.mosque_id,True,True,self.cap)
+
+                diagnostics.append((logging.INFO,'[PrayerPublish] session=%s stage=attempt message=%s display=%s result=%s state=%s monotonic_ns=%s',(self.session.session_id,event['messageId'],event['displaySequence'],event.get('evidence',{}).get('resultId'),event.get('currentState'),time.perf_counter_ns())))
+                try:
+                    self.server.publisher.finish(response,self.session.session_id,event['sequenceNumber'],
+                        self.auth,self.owner.mosque_id,True,True,self.cap,diagnostic_records=diagnostics)
+                except Exception as exc:
+                    diagnostics.append((logging.ERROR,'[PrayerPublish] session=%s stage=exception message=%s errorType=%s',(self.session.session_id,event['messageId'],type(exc).__name__)))
+                    raise
+                diagnostics.append((logging.INFO,'[PrayerPublish] session=%s stage=result message=%s display=%s owner=%s errorPresent=%s deliveryConfirmed=false monotonic_ns=%s',(self.session.session_id,event['messageId'],event['displaySequence'],event.get('publication_owner'),bool(event.get('publication_error')),time.perf_counter_ns())))
                 self.responses.append(response)
                 if event.get('publication_owner')!='server':
                     self.error='PRAYER_PUBLICATION_NOT_CONFIRMED';self.bridge.error=self.error
@@ -147,6 +166,7 @@ class SessionService:
                 return dict(success=False,azure_finalized=False,error='FINALIZATION_TIMEOUT')
             return self.final_reply
         failure=None
+        logging.getLogger('uvicorn.error').info('[PrayerFinalize] session=%s stage=begin generation=%s pcm_end=%s written=%s quran_end=%s pending=%s',self.session.session_id,self.generation,self.ledger.origin+len(self.ledger.pcm)//2,self.feeder.written,self.ledger.quran_end,len(self.session.prayer.pending_events))
         try:
             self.feeder.close()  # EOF first, bounded SDK callbacks, then bridge drain.
             self.bridge.drain();self.wake();bounded_drain(self.wakes)
@@ -162,6 +182,7 @@ class SessionService:
             all_pcm_verified_against_quran=bool(self.ledger.quran)
                 and next(iter(self.ledger.quran.values()))[0]==self.ledger.origin and self.ledger.quran_end==self.ledger.origin+len(self.ledger.pcm)//2)
         self.state='FINALIZED' if failure is None else 'FAILED'
+        logging.getLogger('uvicorn.error').info('[PrayerFinalize] session=%s stage=done generation=%s state=%s error=%s written=%s pcm_end=%s quran_end=%s published=%s',self.session.session_id,self.generation,self.session.prayer.machine.state,failure,self.feeder.written,self.ledger.origin+len(self.ledger.pcm)//2,self.ledger.quran_end,len(self.attempted))
         self.final_done.set()
         return self.final_reply
     def close(self):

@@ -220,6 +220,7 @@ class AzureIntegratedApp:
                     await ws.send_json(ack)
                 elif e.get('text')=='EOF' or e.get('text','').startswith('EOF:'):
                     expected=int(e['text'][4:]) if e['text'].startswith('EOF:') else None
+                    logging.getLogger('uvicorn.error').info('[PCMStream] eof_received session=%s generation=%s expected_quran_end=%s pcm_end=%s written=%s',service.session.session_id,service.generation,expected,service.ledger.origin+len(service.ledger.pcm)//2,service.feeder.written)
                     reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
                     await ws.send_json(reply);await ws.close();return
                 else:raise ValueError('PCM_PROTOCOL')
