@@ -1694,10 +1694,16 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
     if progress.surah is not None and not completed_fatiha:
         return None
     text_cue = has_partial_basmala_cue(first_transcription)
+    # A complete phrase in a widened window can still be source-ambiguous.
+    # Reuse the existing bounded independent decode, never authorize it from
+    # the expected prayer sequence or the overlapping PRIMARY text alone.
+    overlap_cue = bool(completed_fatiha and contains_basmala(first_transcription)
+                       and state.inference_window_start_sample <
+                       progress._final_anchor['inference_window_end_sample'])
     empty_cue = (not normalize_arabic(first_transcription).strip() and
                  len(state.samples) >= int(BASMALA_EMPTY_MIN_SOURCE_SECONDS *
                                            AUDIO_CONTEXT_SAMPLE_RATE))
-    if not text_cue and not empty_cue:
+    if not text_cue and not empty_cue and not overlap_cue:
         return None
     if state.basmala_recovery_attempts >= BASMALA_RECOVERY_MAX_ATTEMPTS_PER_EPOCH:
         return None
@@ -1761,7 +1767,7 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
         except Exception:
             pass
     full_phrase = contains_basmala(recovered_text)
-    trigger = "PARTIAL_TEXT" if text_cue else "EMPTY_ISOLATED_SPEECH"
+    trigger = "PARTIAL_TEXT" if text_cue else "OVERLAPPING_COMPLETE_BASMALA" if overlap_cue else "EMPTY_ISOLATED_SPEECH"
     print(f"[BASMALA_ACOUSTIC_RECOVERY] seq={sequence_number} "
           f"trigger={trigger} "
           f"start={start_seconds:.2f}s duration={duration_seconds:.2f}s "
@@ -3135,6 +3141,7 @@ async def upload_audio_context(
                         state, primary_transcription, sequence_number)
                     if rescue is not None:
                         recovery_trigger = ("PARTIAL_TEXT" if has_partial_basmala_cue(primary_transcription)
+                                            else "OVERLAPPING_COMPLETE_BASMALA" if contains_basmala(primary_transcription)
                                             else "EMPTY_ISOLATED_SPEECH")
                         recovered, recovery_inference_seconds, recovery_start, recovery_duration = rescue
                         inference_seconds += recovery_inference_seconds

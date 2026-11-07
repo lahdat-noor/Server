@@ -631,6 +631,9 @@ def install(env, Accepted):
             current = (self.surah, self.ayah)
             floor = self.last_emitted_offset.get(current, -1)
             source = self._source
+            if self._transport_recovery_source():
+                recovered=self._reacquire_transport_target(hypothesis)
+                if recovered:return recovered
             words = norm(hypothesis).split()
             if floor < 0 or not words or source['session_id'] != self._scope:
                 return []
@@ -913,6 +916,9 @@ def install(env, Accepted):
             """
             if self.surah is None or not adaptive.fresh_update(self):
                 return []
+            if self._transport_recovery_source():
+                recovered=self._reacquire_transport_target(hypothesis)
+                if recovered:return recovered
             current = (self.surah,self.ayah)
             skipped = (self.surah,self.ayah+1)
             target = (self.surah,self.ayah+2)
@@ -1189,11 +1195,96 @@ def install(env, Accepted):
             self._log('EXACT_OPENING_PATH_TRANSITION',path=[list(k) for k in path],source_sequence=source['sequence_number'],independent_acoustic_votes=0)
             return messages
 
+        def _transport_recovery_source(self):
+            # The last verified location is a preference, not acoustic proof
+            # in a newly admitted source clock. Only an actual authenticated
+            # transport gap may replace the old same-epoch anchor requirement.
+            src=self._source
+            if (self.surah is None or not adaptive.fresh_update(self)
+                    or src.get('session_id')!=self._scope
+                    or src.get('source_kind')!='PRIMARY_ASR'):return False
+            session=env.get('recognition_session')
+            gaps=getattr(session,'transport_gaps',())
+            anchor=self.phrase_acoustic_anchor.get(self._phrase_identity((self.surah,self.ayah)))
+            return bool(anchor and anchor[1]<src['audio_context_epoch']
+                and any(g.get('context_epoch')==src['audio_context_epoch'] for g in gaps))
+
+        def _reacquire_transport_target(self,hypothesis):
+            if not self._transport_recovery_source():return []
+            src=self._source;words=norm(hypothesis).split()
+            if not 3<=len(words)<=64:return []
+            # One original exact ordered query, including cross-ayah spans.
+            # Do not stitch rolling results or use an old word as a new vote.
+            hits=[]
+            for s,a in index.get(words[0],()):
+                if (s,a) not in db:continue
+                for start,token in enumerate(db[s,a][0]):
+                    if token!=words[0]:continue
+                    path=[];tokens=[]
+                    for ayah in range(a,a+len(words)):
+                        key=(s,ayah)
+                        if key not in db:break
+                        first=start if ayah==a else 0
+                        for j in range(first,len(db[key][0])):
+                            path.append((*key,j));tokens.append(db[key][0][j])
+                            if len(tokens)==len(words):break
+                        if len(tokens)==len(words):break
+                    if tokens==words:hits.append(path)
+                    if len(hits)>1:return []
+            if len(hits)!=1:return []
+            path=hits[0];first=path[0];old=(self.surah,self.ayah)
+            same=first[0]==self.surah
+            if same and (first[:2]<old or (first[:2]==old and path[-1][:2]==old
+                    and path[-1][2]<=self.last_emitted_offset.get(old,-1))):return []
+            # A three-word exception is a whole distinctive same-surah ayah,
+            # never a partial phrase or a broad cross-surah short-word guess.
+            if len(words)<4 and not (same and first[2]==0 and path[-1][:2]==first[:2]
+                    and len(words)==len(db[first[:2]][0])):return []
+            if any(obs.source['session_id']==src['session_id'] and obs.source['audio_context_epoch']==src['audio_context_epoch']
+                   and obs.source['sequence_number']<src['sequence_number'] and tuple(words)==obs.tokens
+                   for obs in self.ledger.journal.values()):return []
+            messages=[];offset=0
+            while offset<len(path):
+                key=path[offset][:2];stop=offset+1
+                while stop<len(path) and path[stop][:2]==key:stop+=1
+                start=path[offset][2];end=path[stop-1][2]+1
+                obs=Observation(tuple(words[offset:stop]),deepcopy(src),tuple(range(offset,stop)))
+                self.ledger.record(key,db[key][0],obs,allowed=set(range(start,end)))
+                self.confirmed.setdefault(key,set()).update(range(start,end))
+                self.last_emitted_offset[key]=end-1
+                for j in range(start,end):self._two_word_observed_scope[(*key,j)]=(self._scope,self.occurrence_id,src['audio_context_epoch'])
+                self.phrase_acoustic_anchor[self._phrase_identity(key)]=(key,src['audio_context_epoch'],src['inference_window_end_sample'])
+                message=self._message_for(key,start,end,hypothesis,'TRANSPORT_GAP_EXACT_FORWARD_REACQUISITION')
+                missing=[j for j in range(start) if j not in self.confirmed.get(key,set())]
+                if missing:message['unobservedQuranGaps']=[dict(surah=key[0],ayah=key[1],missingWordIndices=missing,ayahComplete=False)]
+                messages.append(message);offset=stop
+            skipped=[]
+            if same:
+                for a in range(old[1]+1,first[1]):skipped.append(dict(surah=old[0],ayah=a,status='UNOBSERVED_SKIPPED',observed_in_asr=False,context_inferred=False,recognized_word_count=0))
+            transition=dict(from_location=list(old),to_location=list(first[:2]),skipped_ayahs=skipped,
+                            authority='FRESH_EXACT_UNIQUE_POST_TRANSPORT_QUERY',recognition_source=deepcopy(src),recitation_occurrence_id=self.occurrence_id)
+            if same and first[:2]!=old:
+                tail=list(range(self.last_emitted_offset.get(old,-1)+1,len(db[old][0])))
+                if tail:transition['unobserved_word_spans']=[dict(surah=old[0],ayah=old[1],missingWordIndices=tail)]
+            messages[0]['same_surah_forward_transition' if same else 'forward_reacquisition']=transition
+            self.gap_history.append(dict(transition=transition,reason='TRANSPORT_GAP_NO_BACKFILL'));self.gap_history=self.gap_history[-128:]
+            self.surah,self.ayah=path[-1][:2]
+            self.last_full_ayah=((self.surah,self.ayah) if path[-1][2]+1==len(db[self.surah,self.ayah][0])
+                                 and len(self.confirmed[self.surah,self.ayah])==len(db[self.surah,self.ayah][0]) else None)
+            legacy=env['tracker'];legacy.last_surah,legacy.last_ayah=self.surah,self.ayah
+            legacy.last_word_end_index=path[-1][2]+1;legacy.last_display_text=messages[-1]['text']
+            self.pending_cross_surah=None;self._pending_cross_source=None;self._final_anchor=None
+            self._current_progress_messages=self._current_progress_messages+messages
+            self._log('TRANSPORT_GAP_FORWARD_REACQUIRED',position=list(first),skipped_ayahs=skipped)
+            return messages
+
         def _relocate_current_exact(self, hypothesis):
             # Consider a decisive current exact span without waiting indefinitely
             # for the old lock. ONE exact globally unique >=4-word query is
             # convincing location evidence, not two votes from rolling repeats.
             if self.surah is None or not adaptive.fresh_update(self):return []
+            recovered=self._reacquire_transport_target(hypothesis)
+            if recovered:return recovered
             source=self._source;words=norm(hypothesis).split();offset=0
             for spelling in ('بسم الله الرحمن الرحيم','بسم الله الرحمان الرحيم'):
                 if words[:4]==norm(spelling).split():words=words[4:];offset=4;break
@@ -1313,6 +1404,9 @@ def install(env, Accepted):
                     messages += self._relocate_current_exact(hypothesis)
                 if self.surah == before_location and not any(m.get('surah') for m in messages):
                     messages += self._exact_opening_transition(hypothesis,cross_anchor)
+                if self.surah == before_location and not any(m.get('surah') for m in messages):
+                    short_opening=getattr(self,'_short_opening_transition',None)
+                    if short_opening:messages+=short_opening(hypothesis)
                 messages += self._after_ameen_boundary()
             finally:
                 self._outer = False

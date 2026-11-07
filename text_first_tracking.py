@@ -329,6 +329,61 @@ def install(env, WorkingE):
                 and (self.surah,self.ayah)==(1,7) and self._final_anchor
                 and self.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1)
 
+        def _short_opening_transition(self, hypothesis):
+            from integrated_tracking import Observation
+            # The ordinary three-word guard remains intact. A short whole
+            # opening additionally needs an already independently accepted
+            # post-Fatiha Basmala and fresh separated acoustic source.
+            opening=self._accepted_basmala_opening
+            p=getattr(env.get('recognition_session'),'prayer',None)
+            src=self._source;words=norm(hypothesis).split()
+            if (not p or not p.machine.quran_allowed() or not opening
+                    or opening.get('surah') is not None or not opening.get('basmala')
+                    or opening['generation']!=p.recitation_generation
+                    or not 1<=len(words)<3 or not self._completed_fatiha_cursor()):return []
+            prior=opening.get('source')
+            if (not prior or any(src.get(k)!=prior.get(k) for k in ('session_id','audio_context_epoch'))
+                    or src['sequence_number']<=prior['sequence_number']
+                    or src['inference_window_end_sample']<=prior['inference_window_end_sample']):return []
+            if src['inference_window_start_sample']<prior['inference_window_end_sample']:
+                # A final hypothesis may arrive during the following pause.
+                # Reuse retained voiced intervals, not the Basmala retry ROI's
+                # one-second recency cutoff. All intervals must still be inside
+                # this exact ASR source, wholly after the accepted Basmala.
+                state=env['continuous_audio_context'];evidence=p.evidence
+                shift=evidence.total-len(state.samples)
+                islands=list(evidence.closed_islands)
+                if evidence.in_speech:
+                    islands.append(dict(acousticIslandStart=evidence.island_start,acousticIslandEnd=evidence.island_end))
+                fresh=[i for i in islands if
+                    max(prior['inference_window_end_sample'],src['inference_window_start_sample'])<=i['acousticIslandStart']-shift
+                    and i['acousticIslandEnd']-shift<=src['inference_window_end_sample']
+                    and i['acousticIslandEnd']-i['acousticIslandStart']>=2880]
+                if len(fresh)!=1:return []
+            # Whole-query uniqueness includes mid-ayah competitors, not just
+            # openings. An ambiguous token never becomes location authority.
+            hits=[(s,a,j) for (s,a),(tokens,_) in db.items()
+                  for j in range(len(tokens)-len(words)+1) if tokens[j:j+len(words)]==words]
+            if len(hits)!=1:return []
+            s,a,j=hits[0]
+            if s==1 or a!=1 or j or words!=db[s,a][0]:return []
+            old=self.surah;self.surah,self.ayah=s,a
+            obs=Observation(tuple(words),deepcopy(src),tuple(range(len(words))))
+            self.ledger.record((s,a),db[s,a][0],obs,allowed=set(range(len(words))))
+            self.confirmed[s,a]=set(range(len(words)));self.last_emitted_offset[s,a]=len(words)-1
+            self.last_full_ayah=(s,a)
+            self.phrase_acoustic_anchor[self._phrase_identity((s,a))]=((s,a),src['audio_context_epoch'],src['inference_window_end_sample'])
+            message=self._message_for((s,a),0,len(words),hypothesis,'SUPPORTED_SHORT_SURAH_OPENING')
+            legacy=env['tracker'];legacy.last_surah,legacy.last_ayah=s,a
+            legacy.last_word_end_index=len(words);legacy.last_display_text=message['text']
+            self._current_progress_messages=self._current_progress_messages+[message]
+            self._log('SHORT_OPENING_SOURCE_CONFIRMED',previous_surah=old,surah=s)
+            return [message]
+
+        def _completed_fatiha_cursor(self):
+            return ((self.surah,self.ayah)==(1,7) and self._final_anchor is not None
+                    and self.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1)
+
         def _queue_opening_basmala(self,hypothesis):
             p=env['recognition_session'].prayer
             self._basmala_held_in_current_query=True
@@ -407,6 +462,7 @@ def install(env, WorkingE):
                     recitation_occurrence_id=self.occurrence_id,
                     evidence_records=[v['first'] for v in ledger.positions.values()])
             opening['basmala']=True
+            opening['source']=deepcopy(src)
             self._pub_log('BASMALA_ACCEPTED_OPENING',opening=opening,original_source=src)
             return [m]+messages
 
