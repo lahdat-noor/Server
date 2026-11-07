@@ -377,12 +377,20 @@ class PrayerRuntime:
     def fresh_rakah_query(self, raw, samples, window_start):
         # This is a non-mutating preview; run() remains the sole audio observer.
         boundary = self.recitation_boundary
-        if boundary is None or self.machine.state != 'PRAYER_START':
+        recovered_pending = (self.machine.state == 'STANDING_RECITATION'
+            and self.next_occurrence_pending
+            and self.standing_confidence == 'RECOVERED_FROM_RECITATION')
+        if boundary is None or (self.machine.state != 'PRAYER_START' and not recovered_pending):
             return None
         from copy import deepcopy
         probe = deepcopy(self.evidence)
         probe.append(samples)
-        if probe.island_start < boundary or probe.island_end <= boundary:
+        # Compatible Azure + exact Quran already recovered this source-scoped
+        # standing interval. A conservative initial locator HOLD must be retryable;
+        # it must not require a second, invented Takbir or an energy-island edge.
+        if recovered_pending and window_start < boundary:
+            return None
+        if not recovered_pending and (probe.island_start < boundary or probe.island_end <= boundary):
             return None
         words, hits = commands(raw)
         overlap = 0
@@ -690,9 +698,38 @@ class PrayerRuntime:
             if self.weak_quran_updates<3:return
             self.sync.set_sync_status('quran','UNCERTAIN','UNRESOLVED_QURAN_EVIDENCE','QURAN_RECOVERY')
             if gaps:self.recitation_phase='UNCERTAIN_RECITATION'
+            # A deferred expected-opening warning must still be reconsidered
+            # when the SAME internal status persists. Reuse the existing wakeup.
+            notify=getattr(getattr(self,'bridge',None),'notify',None)
+            if notify is not None:notify()
         else:
             self.weak_quran_updates=0
         # Empty/silent results and ordinary pauses do not manufacture failures.
+
+    def defer_quran_warning(self, session, snapshot):
+        """Presentation only: one existing three-result budget for an opening.
+
+        Internal uncertainty still starts at three. No timer/new counter, false
+        SUPPORTED value, or grace for unrelated loss/pipeline failure is added.
+        """
+        if (snapshot['dimensions']['quran']!='UNCERTAIN'
+                or snapshot['dimensions']['pipeline']!='SUPPORTED'
+                or snapshot['reason']!='UNRESOLVED_QURAN_EVIDENCE'
+                or not 0<=self.weak_quran_updates<6):return False
+        tracker=session.word_progress
+        # A new rakah may initially produce EMPTY/partial output; requiring its
+        # successful recognition before giving presentation grace is circular.
+        if self.next_occurrence_pending or self.recitation_phase=='EXPECTING_FATIHA':return True
+        db=session.environment['AYAH_WORDS']
+        if ((tracker.surah,tracker.ayah)==(1,7) and not self.quran_expectation
+                and tracker.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1):return True
+        pending=getattr(tracker,'pending_cross_surah',None)
+        source=getattr(tracker,'_source',None)
+        pending_source=getattr(tracker,'_pending_cross_source',None)
+        return bool(pending and pending.get('surah')!=tracker.surah and source and pending_source
+            and source.get('session_id')==session.session_id
+            and all(pending_source.get(k)==source.get(k)
+                for k in ('session_id','audio_context_epoch','sequence_number')))
 
     def confirm_recitation(self, session, messages, markers):
         events = []
