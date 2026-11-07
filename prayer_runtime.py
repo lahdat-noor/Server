@@ -203,17 +203,9 @@ class PrayerMachine:
                 kernel.state = mapping[old]
                 kernel._advance(GP1Cue.TAKBIR)
                 self.state = kernel.state.value
-            elif old == 'SUJUD_SECOND':
-                if self.rakah == self.group.count:
-                    self.state = 'FINAL_TASHAHHUD'
-                elif self.rakah == 2 and self.context.prayer_name in ('Dhuhr', 'Asr', 'Maghrib', 'Isha'):
-                    self.state = 'MIDDLE_TASHAHHUD'
-                else:
-                    self.rakah += 1
-                    self.state = 'PRAYER_START'
-            elif old == 'MIDDLE_TASHAHHUD':
-                self.rakah += 1
-                self.state = 'PRAYER_START'
+            elif old in ('SUJUD_SECOND', 'MIDDLE_TASHAHHUD', 'FINAL_TASHAHHUD'):
+                # The spoken Takbir does not distinguish sitting from standing.
+                self.state = 'POST_SUJUD_UNCERTAIN'
             elif old == 'TILAWAH_SUJUD':
                 self.state, self.marker = 'STANDING_RECITATION', None
             else:
@@ -350,7 +342,7 @@ class PrayerRuntime:
         next_count=bool(not tilawah and fatiha and self.rakah_confidence=='SUPPORTED' and boundary
             and boundary==dict(state=before,rakah=self.machine.rakah,group=self.machine.group_index,
                 generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
-            and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD') and self.machine.rakah<self.machine.group.count)
+            and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN') and self.machine.rakah<self.machine.group.count)
         if next_count:self.machine.rakah+=1
         self.machine.state='STANDING_RECITATION'
         self.standing_confidence='RECOVERED_FROM_RECITATION'
@@ -514,13 +506,11 @@ class PrayerRuntime:
                 self.machine.state='STANDING_UP'
                 self.rakah_confidence='UNCERTAIN'
                 reason='TRANSITION'
-            elif (self.rakah_confidence!='SUPPORTED' and evidence['cue']=='TAKBIR'
-                    and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','GROUP_COMPLETE')):
-                # Count uncertainty does not prevent a known sitting->standing
-                # posture change. After second Sujud the sitting/standing
-                # alternatives remain ambiguous; emit spoken cue, no ordinal.
-                self.machine.state='PRAYER_START' if before=='MIDDLE_TASHAHHUD' else 'POST_SUJUD_UNCERTAIN'
-                reason='TRANSITION'
+            elif evidence['cue']=='TAKBIR' and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','FINAL_TASHAHHUD','POST_SUJUD_UNCERTAIN'):
+                self.machine.state='POST_SUJUD_UNCERTAIN'
+                evidence['transitionAlternatives']=['STANDING_RECITATION','MIDDLE_TASHAHHUD','FINAL_TASHAHHUD',
+                    'PRAYER_COMPLETE' if self.machine.group_index+1==len(self.context.groups) else 'GROUP_COMPLETE']
+                reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
             elif self.rakah_confidence!='SUPPORTED' and evidence['cue']=='TASLEEM' and before in ('POST_SUJUD_UNCERTAIN','TASLEEM_OBSERVED','SUJUD_SECOND','MIDDLE_TASHAHHUD'):
                 self.machine.state='TASLEEM_OBSERVED'
                 reason='TRANSITION' # spoken ending evidence, NOT counted completion
@@ -580,7 +570,7 @@ class PrayerRuntime:
                     self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],1)
                 self.known_standing_boundary=(dict(state=self.machine.state,rakah=self.machine.rakah,
                     group=self.machine.group_index,generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
-                    if self.machine.state in ('SUJUD_SECOND','MIDDLE_TASHAHHUD') and self.rakah_confidence=='SUPPORTED' else None)
+                    if self.machine.state in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN') and self.rakah_confidence=='SUPPORTED' else None)
                 if self.standing_probe is not None and self.standing_probe['start']<evidence['acousticIslandEnd']:
                     self.standing_probe=None # common path: Azure overrides commit_cue
                 events.append(self.event(session, before, evidence))
