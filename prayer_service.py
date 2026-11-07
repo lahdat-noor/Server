@@ -129,10 +129,7 @@ class SessionService:
             snapshot=p.sync.snapshot()
             visible=any(value in ('UNCERTAIN','UNAVAILABLE') for value in snapshot['dimensions'].values())
             status_identity=(snapshot['status'],tuple(sorted(snapshot['dimensions'].items())))
-            published_dimensions=dict(self.sync_published[1]) if self.sync_published else {}
-            defer_warning=(published_dimensions.get('quran') not in ('UNCERTAIN','UNAVAILABLE')
-                and p.defer_quran_warning(self.session,snapshot))
-            if not defer_warning and (visible!=self.sync_visible or (visible and status_identity!=self.sync_published)):
+            if visible!=self.sync_visible or (visible and status_identity!=self.sync_published):
                 self.sync_visible=visible
                 self.sync_published=status_identity
                 events.append(dict(action='UPDATE_SYNC_STATUS',displayType='SYNC_STATUS',contractVersion=2,
