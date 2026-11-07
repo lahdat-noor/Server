@@ -377,12 +377,20 @@ class PrayerRuntime:
     def fresh_rakah_query(self, raw, samples, window_start):
         # This is a non-mutating preview; run() remains the sole audio observer.
         boundary = self.recitation_boundary
-        if boundary is None or self.machine.state != 'PRAYER_START':
+        recovered_pending = (self.machine.state == 'STANDING_RECITATION'
+            and self.next_occurrence_pending
+            and self.standing_confidence == 'RECOVERED_FROM_RECITATION')
+        if boundary is None or (self.machine.state != 'PRAYER_START' and not recovered_pending):
             return None
         from copy import deepcopy
         probe = deepcopy(self.evidence)
         probe.append(samples)
-        if probe.island_start < boundary or probe.island_end <= boundary:
+        # Compatible Azure + exact Quran already recovered this source-scoped
+        # standing interval. A conservative initial locator HOLD must be retryable;
+        # it must not require a second, invented Takbir or an energy-island edge.
+        if recovered_pending and window_start < boundary:
+            return None
+        if not recovered_pending and (probe.island_start < boundary or probe.island_end <= boundary):
             return None
         words, hits = commands(raw)
         overlap = 0
