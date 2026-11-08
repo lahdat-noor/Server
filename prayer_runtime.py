@@ -214,7 +214,10 @@ class PrayerMachine:
             elif old == 'MIDDLE_TASHAHHUD':
                 self.rakah += 1
                 self.state = 'PRAYER_START'
-            elif old == 'TILAWAH_SUJUD':
+            elif old == 'TILAWAH_SUJUD' or (old == 'TILAWAH_PENDING' and self.marker
+                    and self.context.tilawah_policy != 'DISABLED'):
+                # Marker plus two distinct source-confirmed Takbirs supports
+                # return without requiring audible prostration dhikr.
                 self.state, self.marker = 'STANDING_RECITATION', None
             else:
                 return 'INVALID_PREDECESSOR'
@@ -442,7 +445,7 @@ class PrayerRuntime:
             before = self.machine.state
             opening_text = evidence.get('spokenText', '')
             # A Takbir leaving standing at a known marker is an ambiguous
-            # candidate; require subsequent Sujud dhikr before announcing Sujud.
+            # candidate; subsequent source-confirmed evidence resolves the posture.
             if (evidence['cue'] == 'TAKBIR' and before in ('OFFLINE', 'ALIGNING_ROWS')
                     and normalize(opening_text) != 'الله اكبر'):
                 reason = 'OPENING_REQUIRES_STANDALONE_TAKBIR'
@@ -506,7 +509,7 @@ class PrayerRuntime:
             elif before=='DUA' and evidence['cue']=='TASLEEM' and self.standing_confidence=='UNCERTAIN':
                 self.machine.state='TASLEEM_OBSERVED';reason='TRANSITION'
             elif evidence['cue']=='TAKBIR' and before=='TILAWAH_PENDING':
-                reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
+                reason=self.machine.apply(evidence['cue']) if self.machine.marker and self.context.tilawah_policy!='DISABLED' else 'AMBIGUOUS_POSTURE_CUE_OBSERVED'
             elif evidence['cue']=='TASMI' and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN'):
                 # A distinctive current rising phrase may recover posture even
                 # when both standing and bowing cues were lost. Never count a
@@ -563,7 +566,7 @@ class PrayerRuntime:
                         self.quran_observations=[]
                         self.sync.set_sync_status('quran','NOT_APPLICABLE' if self.expected_recitation()=='SILENT' else 'UNKNOWN',
                             'EXPECTED_SILENT_RECITATION' if self.expected_recitation()=='SILENT' else 'NEW_RAKAH','PRAYER_STATE')
-                    elif before=='TILAWAH_SUJUD':
+                    elif before in ('TILAWAH_PENDING','TILAWAH_SUJUD'):
                         self.quran_audio_floor=evidence['acousticIslandEnd'];self.recitation_boundary=None
                         self.next_occurrence_pending=False;self.recitation_phase='SUBSEQUENT_RECITATION'
                         self.sync.set_sync_status('quran','SUPPORTED','TILAWAH_CURSOR_RETAINED','PRAYER_STATE')
