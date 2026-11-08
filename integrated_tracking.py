@@ -1233,6 +1233,7 @@ def install(env, Accepted):
                     if len(hits)>1:return []
             if len(hits)!=1:return []
             path=hits[0];first=path[0];old=(self.surah,self.ayah)
+            old_floor=self.last_emitted_offset.get(old,-1)
             same=first[0]==self.surah
             if same and (first[:2]<old or (first[:2]==old and path[-1][:2]==old
                     and path[-1][2]<=self.last_emitted_offset.get(old,-1))):return []
@@ -1243,16 +1244,42 @@ def install(env, Accepted):
             if any(obs.source['session_id']==src['session_id'] and obs.source['audio_context_epoch']==src['audio_context_epoch']
                    and obs.source['sequence_number']<src['sequence_number'] and tuple(words)==obs.tokens
                    for obs in self.ledger.journal.values()):return []
-            messages=[];offset=0
+            messages=[];offset=0;rules=[]
             while offset<len(path):
                 key=path[offset][:2];stop=offset+1
                 while stop<len(path) and path[stop][:2]==key:stop+=1
                 start=path[offset][2];end=path[stop-1][2]+1
                 obs=Observation(tuple(words[offset:stop]),deepcopy(src),tuple(range(offset,stop)))
                 self.ledger.record(key,db[key][0],obs,allowed=set(range(start,end)))
+                observed_start=start
+                if offset==0 and same:
+                    # The authenticated gap changes the audio clock, not the
+                    # established recitation occurrence. Reuse Candidate17's
+                    # bounded DISPLAY authorizer after exact location proof.
+                    left=self.ledger.positions.get((*old,old_floor),{}).get('latest')
+                    if (left and adaptive.exact(left,old,old_floor)
+                            and left['session_id']==src['session_id']
+                            and left['sequence_number']<src['sequence_number']
+                            and left['audio_context_epoch']<=src['audio_context_epoch']
+                            and self._two_word_observed_scope.get((*old,old_floor))==
+                                (self._scope,self.occurrence_id,left['audio_context_epoch'])):
+                        rules=adaptive.authorize(self,old,old_floor,key,start,
+                            set(range(start,end)),forward_confirmed=True)
+                    for rule in rules:
+                        rk=(rule['surah'],rule['ayah']);offsets=set(rule['missing_word_indices'])
+                        self.contextual_gap_recovered.setdefault(rk,set()).update(offsets)
+                        self.confirmed.setdefault(rk,set()).update(offsets)
+                        self.last_context_gap_candidates.append(rule)
+                        if rk!=key:
+                            messages.append(self._message_for(rk,min(offsets),max(offsets)+1,
+                                hypothesis,'UNIFIED_CONTEXT_RECOVERY'))
+                            self.last_emitted_offset[rk]=max(self.last_emitted_offset.get(rk,-1),max(offsets))
+                        else:
+                            start=min(start,min(offsets))
                 self.confirmed.setdefault(key,set()).update(range(start,end))
                 self.last_emitted_offset[key]=end-1
-                for j in range(start,end):self._two_word_observed_scope[(*key,j)]=(self._scope,self.occurrence_id,src['audio_context_epoch'])
+                # Never give inferred positions acoustic source membership.
+                for j in range(observed_start,end):self._two_word_observed_scope[(*key,j)]=(self._scope,self.occurrence_id,src['audio_context_epoch'])
                 self.phrase_acoustic_anchor[self._phrase_identity(key)]=(key,src['audio_context_epoch'],src['inference_window_end_sample'])
                 message=self._message_for(key,start,end,hypothesis,'TRANSPORT_GAP_EXACT_FORWARD_REACQUISITION')
                 missing=[j for j in range(start) if j not in self.confirmed.get(key,set())]
@@ -1260,14 +1287,17 @@ def install(env, Accepted):
                 messages.append(message);offset=stop
             skipped=[]
             if same:
-                for a in range(old[1]+1,first[1]):skipped.append(dict(surah=old[0],ayah=a,status='UNOBSERVED_SKIPPED',observed_in_asr=False,context_inferred=False,recognized_word_count=0))
+                for a in range(old[1]+1,first[1]):
+                    if not set(range(len(db[old[0],a][0])))<=self.confirmed.get((old[0],a),set()):
+                        skipped.append(dict(surah=old[0],ayah=a,status='UNOBSERVED_SKIPPED',observed_in_asr=False,context_inferred=False,recognized_word_count=0))
             transition=dict(from_location=list(old),to_location=list(first[:2]),skipped_ayahs=skipped,
                             authority='FRESH_EXACT_UNIQUE_POST_TRANSPORT_QUERY',recognition_source=deepcopy(src),recitation_occurrence_id=self.occurrence_id)
             if same and first[:2]!=old:
                 tail=list(range(self.last_emitted_offset.get(old,-1)+1,len(db[old][0])))
                 if tail:transition['unobserved_word_spans']=[dict(surah=old[0],ayah=old[1],missingWordIndices=tail)]
             messages[0]['same_surah_forward_transition' if same else 'forward_reacquisition']=transition
-            self.gap_history.append(dict(transition=transition,reason='TRANSPORT_GAP_NO_BACKFILL'));self.gap_history=self.gap_history[-128:]
+            self.gap_history.append(dict(transition=transition,compensation_rules=deepcopy(rules),
+                reason='TRANSPORT_GAP_BOUNDED_CONTEXT_RECOVERY' if rules else 'TRANSPORT_GAP_NO_BACKFILL'));self.gap_history=self.gap_history[-128:]
             self.surah,self.ayah=path[-1][:2]
             self.last_full_ayah=((self.surah,self.ayah) if path[-1][2]+1==len(db[self.surah,self.ayah][0])
                                  and len(self.confirmed[self.surah,self.ayah])==len(db[self.surah,self.ayah][0]) else None)
