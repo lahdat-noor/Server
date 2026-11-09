@@ -1,6 +1,7 @@
 """Controlled integration entrypoint: authenticated PCM socket + original Quran routes."""
 import asyncio,json,io,struct,os,logging,time
 from threading import Event
+from collections import deque
 import soundfile as sf
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -16,6 +17,40 @@ class AzureIntegratedApp:
     def __init__(self,server,factory=None):
         self.server=server;self.services=PrayerServices(server,factory,streaming=True)
         self.slots=asyncio.Semaphore(8)
+    @staticmethod
+    def _admit_pcm_with_trace(service, seq, start, pcm, row):
+        row['worker_start_ns']=time.perf_counter_ns()
+        try:return service.frame(seq,start,pcm)
+        except Exception as exc:
+            row['admission_error']=type(exc).__name__
+            raise
+        finally:row['admission_end_ns']=time.perf_counter_ns()
+
+    @staticmethod
+    def _pcm_ack_snapshot(trace):
+        return dict(sessionId=trace['sessionId'],broadcastSessionId=trace['broadcastSessionId'],
+            transportGeneration=trace['transportGeneration'],clock='server_perf_counter_ns',
+            origin_ns=trace['origin_ns'],snapshot_ns=time.perf_counter_ns(),utc_ns=time.time_ns(),
+            capacity=64,totalFrames=trace['total'],failure=trace['failure'],
+            records=[dict(row) for row in trace['rows']])
+
+    def pcm_ack_diagnostic_snapshot(self,session_id):
+        # Explicit local/operator inspection only; not a new HTTP/WS protocol.
+        service=self.services.sessions.get(session_id) or self.services.retired.get(session_id)
+        trace=getattr(service,'pcm_ack_trace',None)
+        return self._pcm_ack_snapshot(trace) if trace is not None else None
+
+    def _emit_pcm_ack_failure(self,trace):
+        if trace['emitted']:return
+        trace['emitted']=True
+        try:
+            snapshot=self._pcm_ack_snapshot(trace)
+            def write():
+                try:logging.getLogger('uvicorn.error').warning('[PCMAckTrace] %s',json.dumps(snapshot,separators=(',',':')))
+                except Exception:pass  # Diagnostics never affect cleanup or recovery.
+            asyncio.get_running_loop().run_in_executor(None,write)
+        except Exception:pass
+
     def broadcast_ready(self, mosque, broadcast_id):
         # Public discovery only: no credentials, recognizer creation, database
         # requests or lease renewal. Busy/ambiguous initialization fails closed.
@@ -235,9 +270,14 @@ class AzureIntegratedApp:
         except Exception:return await ws.close(code=1008)
         await ws.accept()
         service.join_pcm_connected=True
+        trace=dict(sessionId=service.session.session_id,broadcastSessionId=service.owner.broadcast_id,
+            transportGeneration=service.generation,origin_ns=time.perf_counter_ns(),
+            rows=deque(maxlen=64),total=0,failure=None,emitted=False)
+        service.pcm_ack_trace=trace
         try:
             while True:
                 e=await ws.receive()
+                received_ns=time.perf_counter_ns()
                 if e['type']=='websocket.disconnect':
                     logging.getLogger('uvicorn.error').warning('[PCMStream] disconnect session=%s generation=%s code=%s pcm_end=%s quran_end=%s',
                         service.session.session_id,service.generation,e.get('code'),service.ledger.origin+len(service.ledger.pcm)//2,service.ledger.quran_end)
@@ -250,12 +290,19 @@ class AzureIntegratedApp:
                     if len(data)<18:raise ValueError('SHORT_FRAME')
                     seq,start,count=struct.unpack('<IQI',data[:16])
                     if count*2!=len(data)-16 or count>1600:raise ValueError('FRAME_LENGTH')
-                    ack=await asyncio.to_thread(service.frame,seq,start,data[16:])
+                    row=dict(sequence=seq,startSample=start,samples=count,receive_ns=received_ns,
+                        dispatch_ns=time.perf_counter_ns())
+                    trace['rows'].append(row);trace['total']+=1
+                    ack=await asyncio.to_thread(self._admit_pcm_with_trace,service,seq,start,data[16:],row)
+                    row.update(ackSequence=ack.get('sequence'),admittedSamples=ack.get('admitted_samples'),
+                        ack_send_start_ns=time.perf_counter_ns())
                     await ws.send_json(ack)
+                    row['ack_send_end_ns']=time.perf_counter_ns()
                 elif e.get('text')=='EOF' or e.get('text','').startswith('EOF:'):
                     expected=int(e['text'][4:]) if e['text'].startswith('EOF:') else None
                     logging.getLogger('uvicorn.error').info('[PCMStream] eof_received session=%s generation=%s expected_quran_end=%s pcm_end=%s written=%s',service.session.session_id,service.generation,expected,service.ledger.origin+len(service.ledger.pcm)//2,service.feeder.written)
                     reply=await asyncio.to_thread(service.finalize,expected_quran_end=expected)
+                    if not reply.get('success'):trace['failure']='FINALIZATION_FAILED'
                     await ws.send_json(reply);await ws.close();return
                 else:raise ValueError('PCM_PROTOCOL')
         except Exception as exc:
@@ -266,6 +313,11 @@ class AzureIntegratedApp:
             except (WebSocketDisconnect,RuntimeError):pass
         finally:
             service.join_pcm_connected=False
-            if service.bridge.error:
-                await asyncio.to_thread(self.services.close,service.session.session_id,expected_service=service)
+            try:
+                if service.bridge.error:
+                    await asyncio.to_thread(self.services.close,service.session.session_id,expected_service=service)
+            finally:
+                if service.bridge.error or trace['failure']:
+                    trace['failure']=trace['failure'] or service.bridge.error
+                    self._emit_pcm_ack_failure(trace)
     def close(self):self.services.close()
