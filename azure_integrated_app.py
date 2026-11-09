@@ -16,6 +16,31 @@ class AzureIntegratedApp:
     def __init__(self,server,factory=None):
         self.server=server;self.services=PrayerServices(server,factory,streaming=True)
         self.slots=asyncio.Semaphore(8)
+    def broadcast_ready(self, mosque, broadcast_id):
+        # Public discovery only: no credentials, recognizer creation, database
+        # requests or lease renewal. Busy/ambiguous initialization fails closed.
+        if self.server.recognizer_model is None or not self.services.lock.acquire(False):return False
+        try:
+            if self.services.stopping:return False
+            candidates=[s for s in self.services.sessions.values()
+                if s.owner.mosque_id==mosque and s.owner.broadcast_id==broadcast_id]
+        finally:self.services.lock.release()
+        if len(candidates)!=1:return False
+        service=candidates[0];owner=service.owner
+        if not owner.lock.acquire(False):return False
+        try:
+            if not service.lock.acquire(False):return False
+            try:
+                return bool(owner.state=='active' and not owner.uncertain
+                    and time.monotonic()<owner.lease_until and time.time()<owner.expires_at
+                    and service.state=='READY' and not service.closed and not service.error
+                    and not service.session.closed and service.source_bound
+                    and getattr(service,'join_pcm_connected',False)
+                    and not service.bridge.error and not service.bridge.closed
+                    and not service.feeder.error and not service.feeder.closed)
+            finally:service.lock.release()
+        finally:owner.lock.release()
+
     async def __call__(self,scope,receive,send):
         if scope['type']=='websocket':return await self.socket(scope,receive,send)
         if scope['type']=='lifespan':
@@ -26,6 +51,14 @@ class AzureIntegratedApp:
                     await asyncio.to_thread(self.services.close)
                     await send({'type':'lifespan.shutdown.complete'});return
         if scope['type']!='http':return await self.server.app(scope,receive,send)
+        if scope['method']=='GET' and scope['path']=='/broadcast-readiness':
+            query=Request(scope).query_params
+            mosque=query.get('mosque_id','');broadcast_id=query.get('broadcast_session_id','')
+            valid=bool(mosque and broadcast_id and len(mosque)<=128 and len(broadcast_id)<=128)
+            reply=dict(ready=self.broadcast_ready(mosque,broadcast_id) if valid else False,
+                mosqueId=mosque if valid else '',broadcastSessionId=broadcast_id if valid else '')
+            return await JSONResponse(reply,200 if valid else 400,
+                headers={'Cache-Control':'no-store'})(scope,receive,send)
         if scope['method']=='GET' and scope['path']=='/runtime-readiness':
             # Local native allocation only: never instantiate a recognizer or use credentials.
             import platform
@@ -201,6 +234,7 @@ class AzureIntegratedApp:
                 service.socket_claimed=True
         except Exception:return await ws.close(code=1008)
         await ws.accept()
+        service.join_pcm_connected=True
         try:
             while True:
                 e=await ws.receive()
@@ -231,6 +265,7 @@ class AzureIntegratedApp:
             try:await ws.close(code=1011)
             except (WebSocketDisconnect,RuntimeError):pass
         finally:
+            service.join_pcm_connected=False
             if service.bridge.error:
                 await asyncio.to_thread(self.services.close,service.session.session_id,expected_service=service)
     def close(self):self.services.close()
