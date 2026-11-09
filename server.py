@@ -1687,11 +1687,29 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
         return None
     # The v4 text-only trigger never ran when the PRIMARY decoder returned
     # EMPTY for a clearly spoken basmala. A conservative acoustic fallback is
-    # permitted only before any surah lock, and only when there is a recent
-    # substantial speech island (never on RMS alone).
-    progress=current_recognition().word_progress
+    # permitted before a surah lock or at a validated fresh rakah opening,
+    # and only with a recent substantial speech island (never on RMS alone).
+    session=current_recognition()
+    progress=session.word_progress
+    prayer=session.prayer
+    # A validated new rakah may still retain the preceding surah cursor until
+    # fresh Quran evidence establishes the new occurrence. Never reset it here.
+    fresh_opening = bool(prayer is not None and not session.closed
+        and state is session.continuous_audio_context
+        and prayer.machine.state == 'PRAYER_START'
+        and prayer.recitation_phase == 'EXPECTING_FATIHA'
+        and prayer.next_occurrence_pending
+        and prayer.standing_confidence == 'SUPPORTED'
+        and prayer.rakah_confidence == 'SUPPORTED'
+        and prayer.recitation_boundary is not None
+        and prayer.quran_audio_floor == prayer.recitation_boundary)
+    boundary = prayer.recitation_boundary if fresh_opening else None
+    source_base = prayer.evidence.total - len(state.samples) if fresh_opening else 0
+    if fresh_opening and not (0 <= source_base <= boundary < prayer.evidence.total):
+        return None  # boundary must belong to this retained transport source
+    opening_scope = (state.context_epoch, prayer.recitation_generation) if fresh_opening else None
     completed_fatiha=progress._completed_fatiha_opening()
-    if progress.surah is not None and not completed_fatiha:
+    if progress.surah is not None and not completed_fatiha and not fresh_opening:
         return None
     text_cue = has_partial_basmala_cue(first_transcription)
     # A complete phrase in a widened window can still be source-ambiguous.
@@ -1721,6 +1739,9 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
         print(f"[BASMALA_RECOVERY_SKIPPED] seq={sequence_number} no_separate_speech_island")
         return None
     segment, start_sample, end_sample = candidate
+    if fresh_opening and not (source_base + start_sample > boundary
+            and start_sample < end_sample <= len(state.samples)):
+        return None  # padded crop must be wholly after the verified opening
     if completed_fatiha and start_sample < progress._final_anchor['inference_window_end_sample']:
         return None
     if empty_cue and not text_cue:
@@ -1766,6 +1787,12 @@ def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_numbe
             recovery_path.unlink(missing_ok=True)
         except Exception:
             pass
+    if fresh_opening and (session.closed or state is not session.continuous_audio_context
+            or opening_scope != (state.context_epoch, prayer.recitation_generation)
+            or prayer.machine.state != 'PRAYER_START'
+            or not prayer.next_occurrence_pending
+            or prayer.recitation_boundary != boundary):
+        return None  # late inference cannot cross an occurrence/transport change
     full_phrase = contains_basmala(recovered_text)
     trigger = "PARTIAL_TEXT" if text_cue else "OVERLAPPING_COMPLETE_BASMALA" if overlap_cue else "EMPTY_ISOLATED_SPEECH"
     print(f"[BASMALA_ACOUSTIC_RECOVERY] seq={sequence_number} "
@@ -3152,6 +3179,12 @@ async def upload_audio_context(
                             # Actual display still passes the existing v3 current_recognition().tracker.
                             transcription = recovered
                             recovery_used = True
+                            if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
+                                # observe() already admitted this packet. Revalidate the
+                                # isolated result without appending the audio a second time.
+                                fresh_prayer_query = prayer_runtime.fresh_rakah_query(
+                                    recovered, samples[:0],
+                                    absolute_base + int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)))
                 norm = normalize_arabic(transcription) if transcription else ""
                 if not quran_tracking_allowed:
                     messages = audio_context_hold('PRAYER_QURAN_TRACKING_GATED',
@@ -3186,7 +3219,8 @@ async def upload_audio_context(
                     current_recognition().word_progress._require_located_publication = prayer_runtime is not None
                     if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
                         if fresh_prayer_query and current_recognition().word_progress.begin_prayer_occurrence(
-                                fresh_prayer_query,primary_transcription,prayer_runtime.recitation_boundary):
+                                fresh_prayer_query,transcription if recovery_used else primary_transcription,
+                                prayer_runtime.recitation_boundary):
                             matching_transcription = fresh_prayer_query
                             prayer_runtime.next_occurrence_pending = False
                         else:
