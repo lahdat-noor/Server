@@ -1675,6 +1675,55 @@ from audio_context import (
 
 
 
+def azure_fatiha_basmala_recovery(session, state, prayer, transcription):
+    """Narrow Azure fallback; never a general Azure-to-Quran text source.
+
+    Reuse the existing exact Fatiha occurrence/word emitter, with honest Azure
+    provenance. Retained evidence cannot reopen an established occurrence.
+    """
+    evidence=getattr(prayer,'azure_fatiha_basmala',None)
+    bridge=getattr(prayer,'bridge',None)
+    progress=session.word_progress
+    # Retained buffer and SDK spans use different origins; compare absolute samples.
+    origin=getattr(prayer,'quran_origin',None)
+    if origin is None:return []
+    base=origin+prayer.evidence.total-len(state.samples)
+    if (not evidence or not bridge or evidence['identity']!=bridge.identity
+            or evidence['generation']!=prayer.recitation_generation
+            or evidence['rakah']!=prayer.machine.rakah or evidence['group']!=prayer.machine.group_index
+            or evidence['boundary']!=prayer.recitation_boundary
+            or not (prayer.next_occurrence_pending or (prayer.machine.state=='PRAYER_START'
+                and progress.surah is None and not progress.last_emitted_offset))
+            or prayer.recitation_phase!='EXPECTING_FATIHA'
+            or prayer.machine.state not in ('PRAYER_START','STANDING_RECITATION')
+            or prayer.rakah_confidence!='SUPPORTED' or prayer.standing_confidence!='SUPPORTED'
+            or not prayer.quran_healthy() or getattr(prayer,'transport_gap_pending',False)
+            or evidence['start']<=origin+evidence['boundary']
+            or not base<=evidence['start']<evidence['end']<=base+len(state.samples)
+            or contains_basmala(transcription)):
+        return []
+    words=normalize_arabic(transcription or '').split()
+    if words and progress._expected_fatiha_reference(words) is None and not has_partial_basmala_cue(transcription):
+        return []  # Contradictory recitation is not a fresh Fatiha opening.
+    progress._require_located_publication=True
+    if not progress.begin_prayer_occurrence(evidence['text'],evidence['text'],evidence['boundary']):
+        return []
+    progress.set_recognition_source('AZURE_FATIHA_BASMALA',evidence['start']-base,evidence['end']-evidence['start'])
+    progress._request_recognition_source.update(azure_result_id=evidence['resultId'],
+        azure_recognizer_epoch=evidence['identity'][2],source_sample_start=evidence['start'],source_sample_end=evidence['end'])
+    messages=progress.process(evidence['text'])
+    for message in messages:
+        if (message.get('surah'),message.get('ayah'))==(1,1):
+            message['evidence']=dict(source='AZURE_CONTINUOUS_ASR',cue='BASMALA',
+                resultId=evidence['resultId'],sourceSampleStart=evidence['start'],sourceSampleEnd=evidence['end'],
+                audio_context_epoch=evidence['identity'][2],rakah=evidence['rakah'],
+                authority='VERIFIED_FATIHA_OPENING_COMPLETE_AZURE_FINAL',
+                independent_acoustic_verification=False)
+    if any(m.get('safety')=='SAFE_TO_DISPLAY' and (m.get('surah'),m.get('ayah'))==(1,1) for m in messages):
+        prayer.next_occurrence_pending=False
+    return messages
+
+
 def attempt_basmala_acoustic_recovery(state, first_transcription, sequence_number):
     """One conditional full-context ASR retry on a speech-isolated WAV.
 
@@ -3163,6 +3212,7 @@ async def upload_audio_context(
                     and prayer_runtime.quran_audio_floor is not None
                     and absolute_base + state.inference_window_start_sample >= prayer_runtime.quran_audio_floor))
     
+                azure_basmala_messages = []
                 if asr_error is None and quran_tracking_allowed and new_rms >= SILENCE_RMS_THRESHOLD:
                     rescue = attempt_basmala_acoustic_recovery(
                         state, primary_transcription, sequence_number)
@@ -3185,6 +3235,9 @@ async def upload_audio_context(
                                 fresh_prayer_query = prayer_runtime.fresh_rakah_query(
                                     recovered, samples[:0],
                                     absolute_base + int(round(recovery_start * AUDIO_CONTEXT_SAMPLE_RATE)))
+                if asr_error is None and quran_tracking_allowed and new_rms >= SILENCE_RMS_THRESHOLD:
+                    azure_basmala_messages = azure_fatiha_basmala_recovery(
+                        current_recognition(), state, prayer_runtime, transcription) if prayer_runtime is not None else []
                 norm = normalize_arabic(transcription) if transcription else ""
                 if not quran_tracking_allowed:
                     messages = audio_context_hold('PRAYER_QURAN_TRACKING_GATED',
@@ -3236,6 +3289,8 @@ async def upload_audio_context(
                             transcription)
                     decision = messages[-1].get("decision", "") if messages else ""
     
+                messages = azure_basmala_messages + messages
+
                 # The NEXT window becomes wider when there are no new ASR-backed
                 # word observations. Canonical backfill is NOT acoustic evidence;
                 # subtract context-inferred indices before counting model progress.

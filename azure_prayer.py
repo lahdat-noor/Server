@@ -88,7 +88,11 @@ class AzurePrayerRuntime(PrayerRuntime):
             self.ambiguous_cues.pop(0)
             if resolved:
                 self.azure_decisions.append(dict(resultId=e.get('resultId'),decision='BOUNDED_DEFERRAL_RELEASED_NO_CONFIRMED_QURAN_CONFLICT'))
-                events+=self.apply_cues(session,[e],e['sourceSampleStart'])
+                recovered_events=self.apply_cues(session,[e],e['sourceSampleStart'])
+                if e.get('observedCueAlreadyDisplayed'):
+                    for event in recovered_events:
+                        event.update(text='',visible=False,safety='DO_NOT_DISPLAY')
+                events+=recovered_events
             else:
                 self.azure_decisions.append(dict(resultId=e.get('resultId'),decision=
                     'QURAN_TAKBIR_CONFLICT_HOLD' if contradicted else 'QURAN_TAKBIR_UNRESOLVED_HOLD'))
@@ -345,12 +349,30 @@ class AzureCueBridge:
                         and all(kind=='DUA' for _,_,kind in hits)):
                     cue='DUA'
             if cue is None:
+                # Retain only a complete, source-validated Fatiha-opening phrase.
+                # Quran occurrence validation/publication remains in the HTTP path.
+                p=self.runtime
+                basmala=normalize('\u0628\u0633\u0645 \u0627\u0644\u0644\u0647 \u0627\u0644\u0631\u062d\u0645\u0646 \u0627\u0644\u0631\u062d\u064a\u0645')
+                if (fingerprint[0]==basmala and (p.next_occurrence_pending
+                        or (p.machine.state=='PRAYER_START' and self.session.word_progress.surah is None
+                            and not self.session.word_progress.last_emitted_offset))
+                        and p.recitation_phase=='EXPECTING_FATIHA'
+                        and p.machine.state in ('PRAYER_START','STANDING_RECITATION')
+                        and p.rakah_confidence=='SUPPORTED' and p.standing_confidence=='SUPPORTED'
+                        and p.recitation_boundary is not None and p.quran_origin is not None
+                        and start>p.quran_origin+p.recitation_boundary
+                        and not getattr(p,'transport_gap_pending',False)):
+                    retained=getattr(p,'azure_fatiha_basmala',None)
+                    if not (retained and retained['identity']==self.identity
+                            and retained['generation']==p.recitation_generation
+                            and retained['boundary']==p.recitation_boundary):
+                        p.azure_fatiha_basmala=dict(text=r.text,start=start,end=end,
+                            identity=self.identity,generation=p.recitation_generation,
+                            boundary=p.recitation_boundary,resultId=r.result_id,
+                            rakah=p.machine.rakah,group=p.machine.group_index)
+                    return decision('FATIHA_BASMALA_RETAINED_FOR_QURAN_VALIDATION')
                 self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 return decision('NO_COMPLETE_STANDALONE_CUE')
-            if cue=='TAKBIR' and getattr(self.runtime,'transport_gap_pending',False):
-                # A gap may hide intermediate postures. Never manufacture the
-                # next movement from a generic phrase without fresh context.
-                return decision('TRANSPORT_GAP_TAKBIR_CONTEXT_UNCONFIRMED')
             evidence = dict(cue=cue, spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
                 utteranceId='azure:'+r.result_id, sourceSampleStart=start, sourceSampleEnd=end,
                 acousticIslandStart=start, acousticIslandEnd=end,
@@ -362,7 +384,17 @@ class AzureCueBridge:
                 sequence_number=self.session.continuous_audio_context.next_sequence-1,
                 callbackIndex=r.callback_index)
             self.runtime.last_evidence = []
-            events = self.runtime.defer_or_apply(self.session, evidence)
+            gap_takbir=cue=='TAKBIR' and getattr(self.runtime,'transport_gap_pending',False)
+            events = [] if gap_takbir else self.runtime.defer_or_apply(self.session, evidence)
+            if cue=='TAKBIR' and not events:
+                # Observed speech is independent of an inferred movement. Do not
+                # commit a generic cue as posture/count evidence after an outage.
+                evidence['decision']='OBSERVED_TAKBIR_MOVEMENT_UNCONFIRMED'
+                evidence['observedCueAlreadyDisplayed']=True
+                evidence['movementConfirmed']=False
+                events=[self.runtime.event(self.session,before_state,evidence)]
+                events[0].update(eventType='SPOKEN_PHRASE',movementConfirmed=False)
+                self.runtime.last_evidence=[evidence]
             if cue=='TASMI' and self.runtime.machine.state=='STANDING_UP':
                 self.runtime.transport_gap_pending=False
             if cue=='TASLEEM' and events and self.runtime.machine.state in ('GROUP_COMPLETE','PRAYER_COMPLETE'):
@@ -376,7 +408,9 @@ class AzureCueBridge:
                 row.pop('speechEnergyThreshold', None)
             self.runtime.pending_events.extend(events)
             if events:
-                self.runtime.revision += 1
+                # A caption-only observation must not invalidate concurrent Quran work.
+                if any(e.get('eventType')!='SPOKEN_PHRASE' for e in events):
+                    self.runtime.revision += 1
                 notify=getattr(self,'notify',None)
                 if notify is not None:notify()
             return decision(self.runtime.last_evidence[-1]['decision'])
