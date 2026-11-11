@@ -314,6 +314,63 @@ def install(env, Accepted):
             # authority to force the preceding Basmala into Fatiha 1:1.
             return not tail or self._expected_fatiha_reference(tail) is not None
 
+        def _schedule_scope(self):
+            session=env.get('recognition_session');p=getattr(session,'prayer',None)
+            state=env['continuous_audio_context'];src=getattr(self,'_source',None) or {}
+            if (p is None or not p.machine.quran_allowed() or p.rakah_confidence!='SUPPORTED'
+                    or p.standing_confidence!='SUPPORTED'
+                    or p.recitation_phase not in ('AFTER_FATIHA','SUBSEQUENT_RECITATION')
+                    or src.get('session_id')!=state.session_id
+                    or src.get('audio_context_epoch')!=state.context_epoch
+                    or src.get('sequence_number')!=state.next_sequence-1
+                    or src.get('source_kind')!='PRIMARY_ASR'):
+                return None
+            if not 0<=p.machine.group_index<len(p.context.groups):return None
+            group=p.machine.group
+            if not 1<=p.machine.rakah<=group.count:return None
+            return (state.session_id,state.context_epoch,p.recitation_generation,
+                    group.identity,p.machine.rakah,p.recitation_phase)
+
+        def _scheduled_exact_location(self, words, path):
+            # A real first search, not a score bonus or a source of Quran words.
+            # Full exact >=4-token uniqueness is the existing wide-location proof.
+            scope=self._schedule_scope()
+            if scope is None or scope!=getattr(self,'_scheduled_query_scope',None):return None
+            p=env['recognition_session'].prayer
+            readings=p.context.scheduled_readings(scope[3],scope[4])
+            if not readings:return None
+            self._log('SCHEDULED_SEARCH',path=path,scope=list(scope),
+                readings=[dict(recitation_id=r.recitation_id,surah=r.surah_id,
+                    start_ayah=r.start_ayah,end_ayah=r.end_ayah,order=r.order) for r in readings])
+            if not words or len(words)>64 or not adaptive.fresh_update(self):
+                self._log('SCHEDULED_UNCONFIRMED',reason='EXACT_QUERY_OR_FRESHNESS_REQUIRED')
+                return None
+            first_positions=index.get(words[0],())
+            if len(first_positions)>4096:return None
+            matches=[];seen=set()
+            for reading in readings:
+                for key in sorted(first_positions):
+                    if key in seen or key[0]!=reading.surah_id or not reading.start_ayah<=key[1]<=reading.end_ayah:continue
+                    seen.add(key)
+                    for j in range(len(db[key][0])-len(words)+1):
+                        if db[key][0][j:j+len(words)]==words:matches.append((*key,j))
+            if len(matches)!=1:
+                self._log('SCHEDULED_UNCONFIRMED',reason='NO_SINGLE_EXACT_PLANNED_LOCATION')
+                return None
+            if ((path=='INITIAL_LOCATION' and not self._credible_first(env['ayah_evidence'](words,matches[0][:2])))
+                    or (path!='INITIAL_LOCATION' and len(words)<4)):
+                self._log('SCHEDULED_UNCONFIRMED',reason='EXISTING_LOCATION_CONFIRMATION_REQUIRED')
+                return None
+            # Checking canonical competitors is an ambiguity safeguard, not a
+            # fallback ranking pass. A schedule cannot resolve repeated speech.
+            competitors=[(s,a,j) for s,a in first_positions if (s,a) in db
+                for j in range(len(db[s,a][0])-len(words)+1) if db[s,a][0][j:j+len(words)]==words]
+            if competitors!=matches:
+                self._log('SCHEDULED_UNCONFIRMED',reason='GLOBAL_EXACT_AMBIGUITY')
+                return None
+            self._log('SCHEDULED_EXACT_CANDIDATE',path=path,location=list(matches[0]))
+            return matches[0]
+
         def _find_first(self, words):
             self.ledger.observe(words, self._source)
             expected=self._expected_fatiha_reference(words)
@@ -323,8 +380,15 @@ def install(env, Accepted):
                 self._log('EXPECTED_FATIHA_REFERENCE',location=list(first) if first else None,
                     authority='SUPPORTED_PRAYER_PHASE_PLUS_EXISTING_WORD_MATCH_GATES',global_search=False)
             else:
-                self._observe_candidates(words)
-                first = self._exact_adjacent_path(words) or super()._find_first(words)
+                planned=self._scheduled_exact_location(words,'INITIAL_LOCATION')
+                if planned is not None:
+                    first=planned[:2]
+                    self.location_candidates=[]
+                    self._log('SCHEDULED_CONFIRMED',path='INITIAL_LOCATION',location=list(first))
+                else:
+                    self._log('GLOBAL_SEARCH',path='INITIAL_LOCATION')
+                    self._observe_candidates(words)
+                    first = self._exact_adjacent_path(words) or super()._find_first(words)
             self._locking_key = first
             self._log('LOCATION_CONFIRMED' if first else 'LOCATION_HOLD',
                 location=list(first) if first else None, candidates=self.location_candidates,
@@ -333,8 +397,8 @@ def install(env, Accepted):
             return first
 
         def _candidate_keys(self, words):
-            # Preserve A's already accepted mid-recitation cross-surah policy.
-            # The extra completed-surah occurrence rule never replaces it.
+            # This is the actual global candidate-generation stage.
+            self._log('GLOBAL_SEARCH',path='CANONICAL_TOKEN_INDEX')
             return super()._candidate_keys(words)
 
         def _allow_local(self, key, ev):
@@ -1308,19 +1372,39 @@ def install(env, Accepted):
             self._log('TRANSPORT_GAP_FORWARD_REACQUIRED',position=list(first),skipped_ayahs=skipped)
             return messages
 
-        def _relocate_current_exact(self, hypothesis):
+        def _relocate_current_exact(self, hypothesis, scheduled_only=False):
             # Consider a decisive current exact span without waiting indefinitely
             # for the old lock. ONE exact globally unique >=4-word query is
             # convincing location evidence, not two votes from rolling repeats.
             if self.surah is None or not adaptive.fresh_update(self):return []
-            recovered=self._reacquire_transport_target(hypothesis)
-            if recovered:return recovered
+            if not scheduled_only:
+                recovered=self._reacquire_transport_target(hypothesis)
+                if recovered:return recovered
             source=self._source;words=norm(hypothesis).split();offset=0
             for spelling in ('بسم الله الرحمن الرحيم','بسم الله الرحمان الرحيم'):
                 if words[:4]==norm(spelling).split():words=words[4:];offset=4;break
-            if len(words)<4 or len(words)>64 or len(index.get(words[0],()))>4096:return []
-            hits=[(s,a,j) for s,a in index.get(words[0],()) if (s,a) in db
-                for j in range(len(db[s,a][0])-len(words)+1) if db[s,a][0][j:j+len(words)]==words]
+            if not words or len(words)>64 or len(index.get(words[0],()))>4096 or (not scheduled_only and len(words)<4):return []
+            if scheduled_only:
+                planned=self._scheduled_exact_location(words,'REACQUISITION')
+                if planned is None:return []
+                if planned[0]==self.surah and not self._transport_recovery_source():
+                    # An established cursor owns ordinary bounded compensation.
+                    # A plan must not preempt its local word/recovery decisions.
+                    self._log('SCHEDULED_CURSOR_CONTINUATION',location=list(planned))
+                    return []
+                # Preserve the original Basmala-before-location handoff even
+                # when the scheduled fast path avoids the global matcher.
+                if offset:self._emit_standalone_basmala(hypothesis)
+                # Keep authenticated transport compensation BEFORE any cursor
+                # relocation, so planned search cannot bypass bounded recovery.
+                recovered=self._reacquire_transport_target(hypothesis)
+                if recovered:
+                    self._log('SCHEDULED_CONFIRMED',path='TRANSPORT_REACQUISITION',location=list(planned))
+                    return recovered
+                hits=[planned]
+            else:
+                hits=[(s,a,j) for s,a in index.get(words[0],()) if (s,a) in db
+                    for j in range(len(db[s,a][0])-len(words)+1) if db[s,a][0][j:j+len(words)]==words]
             if len(hits)!=1:return []
             same_surah=hits[0][0]==self.surah
             if same_surah:
@@ -1336,6 +1420,7 @@ def install(env, Accepted):
                         source['inference_window_start_sample']<anchor[2]):return []
             if any(obs.source['session_id']==source['session_id'] and obs.source['audio_context_epoch']==source['audio_context_epoch']
                 and obs.source['sequence_number']<source['sequence_number'] and list(obs.tokens)==words for obs in self.ledger.journal.values()):return []
+            if scheduled_only:self._log('SCHEDULED_CONFIRMED',path='REACQUISITION',location=list(hits[0]))
             key=hits[0][:2];start=hits[0][2]
             old_key=(self.surah,self.ayah)
             for field in ('confirmed','pending_observed','last_emitted_offset','contextual_gap_recovered','contextual_waw_recovered'):
@@ -1400,6 +1485,7 @@ def install(env, Accepted):
             self.trace = []
             self._recovery_previous_source = deepcopy(self._source)
             self._source = self._source_record_E(hypothesis)
+            self._scheduled_query_scope = self._schedule_scope()
             before_location = self.surah
             before_key = (self.surah,self.ayah)
             completed_before = (self.surah is not None and self.ayah == last_ayah[self.surah]
@@ -1420,7 +1506,10 @@ def install(env, Accepted):
             self._record_repeat(hypothesis)
             previous_cross_pending = self.pending_cross_surah
             try:
-                messages = self._resume_forward_evidence(hypothesis)
+                messages = self._relocate_current_exact(hypothesis,scheduled_only=True) if self.surah is not None else []
+                if not messages:
+                    if self.surah is not None:self._log('CURSOR_TRACKING_FALLBACK',path='EXISTING_EVIDENCE_PIPELINE')
+                    messages = self._resume_forward_evidence(hypothesis)
                 if not messages:
                     messages = super().process(hypothesis)
                 if (self.surah == before_location and

@@ -24,6 +24,20 @@ class Group:
 
 
 @dataclass(frozen=True)
+class ScheduledReading:
+    group_id: str
+    rakah_id: int
+    rakah_number: int
+    recitation_id: int
+    order: int
+    surah_id: int
+    start_ayah: int
+    end_ayah: int
+    chain_id: object
+    chain_order: object
+
+
+@dataclass(frozen=True)
 class Context:
     mode: str
     prayer_name: str
@@ -33,6 +47,10 @@ class Context:
     tilawah_policy: str
     fallback: bool
     broadcast_intent: str = 'LIVE'
+    readings: tuple = ()
+
+    def scheduled_readings(self, group_id, rakah):
+        return tuple(r for r in self.readings if r.group_id == group_id and r.rakah_number == rakah)
 
     def expected_recitation(self, rakah):
         """Conventional expectation, not proof of audible speech or posture.
@@ -97,6 +115,7 @@ def parse_context(raw, ayah_lengths):
     rows = p.get('rakahs')
     if not isinstance(rows, list) or len(rows) > 100:
         raise ContextError('rakahs must be an array of at most 100 rows')
+    readings = []
     fallback = not p['hasPrayer']
     if fallback:
         if rows or p['hasPlan'] or name not in FARD:
@@ -138,7 +157,7 @@ def parse_context(raw, ayah_lengths):
             if not isinstance(recitations, list) or len(recitations) > 100:
                 raise ContextError('Invalid recitations')
             rec_ids = set()
-            for c in recitations:
+            for order, c in enumerate(recitations, 1):
                 if not isinstance(c, dict):
                     raise ContextError('Invalid recitation')
                 cid = integer(c.get('recitationId'), 'recitationId')
@@ -154,6 +173,8 @@ def parse_context(raw, ayah_lengths):
                     raise ContextError('Invalid chainId')
                 if c.get('chainOrder') is not None:
                     integer(c['chainOrder'], 'chainOrder')
+                readings.append(ScheduledReading(f'{key[0]}-{key[1]}', rid, r['rakahNumber'],
+                    cid, order, surah, start, end, c.get('chainId'), c.get('chainOrder')))
                 reading_count += 1
         if p['hasPlan'] != bool(reading_count):
             raise ContextError('hasPlan inconsistent with recitations')
@@ -191,4 +212,4 @@ def parse_context(raw, ayah_lengths):
         raise ContextError('DUA requires scheduled Witr')
     if tilawah not in ('DISABLED', 'MARKER_THEN_TAKBIR_AND_SUJUD_DHIKR'):
         raise ContextError('Unknown tilawahPolicy')
-    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent)
+    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent, tuple(readings))
