@@ -13,6 +13,28 @@ import logging
 from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands
 
 
+# Conservative invocation syntax, not a memorized supplication script. This is
+# considered only after supported post-Ruku standing in the final Witr rakah.
+_DUA_REQUESTS = frozenset(('اغفر','ارحم','ارحمنا','ارحمني','اهدنا','اهدني',
+    'عافنا','عافني','تولنا','تولني','بارك','قنا','قني','اعنا','اعني',
+    'اصلح','ارزقنا','ارزقني','احفظنا','احفظني'))
+
+
+def _qunoot_invocation(text):
+    words=normalize(text).split()
+    if (len(words)<3 or words[0]!='اللهم'
+            or not all(all('\u0600'<=c<='\u06ff' and c.isalpha() for c in w) for w in words)):
+        return False
+    if words[1] in _DUA_REQUESTS:return True
+    return len(words)>=4 and words[1:3] in (['انا','نسالك'],['اني','اسالك'])
+
+
+def _incomplete_qunoot_invocation(text):
+    words=normalize(text).split()
+    return (words==['اللهم'] or (len(words)==2 and words[0]=='اللهم'
+            and words[1] in _DUA_REQUESTS.union(('انا','اني'))))
+
+
 @dataclass(frozen=True)
 class AzureResult:
     session_id: str
@@ -179,6 +201,7 @@ class AzureCueBridge:
         self.finals = {}
         self.partials = {}
         self.last_final_end = origin
+        self.qunoot_opening_pending = None # One final, confined to this bridge/epoch.
         self.last_callback = 0
         self.closed = False
         self.error = None
@@ -186,6 +209,9 @@ class AzureCueBridge:
         self.queue = Queue(capacity)
         self.worker = Thread(target=self._work, daemon=True, name='azure-prayer-'+session.session_id)
         self.runtime.bridge = self
+        if self.runtime.context.open_ended and getattr(self.runtime,'transport_gap_pending',False):
+            self.runtime.rakah_confidence='UNCERTAIN'
+            self.runtime.observed_rakah_total=None
         self.worker.start()
 
     @property
@@ -333,21 +359,72 @@ class AzureCueBridge:
                 return decision('OVERLAPPING_OR_LATE_FINAL')
             # Consume complete final source even for invalid predecessors. Never
             # save an old invalid Takbir to apply after a later state change.
+            previous_final_end=self.last_final_end
             self.last_final_end = end
+            pending=self.qunoot_opening_pending
+            self.qunoot_opening_pending=None # Only the immediately following final may complete it.
+            opening_segments=None
             cue = dict(PHRASES).get(fingerprint[0])
             if cue=='TASLEEM' and fingerprint[0] not in ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'):
                 return decision('TASLEEM_REQUIRES_COMPLETE_PHRASE')
             # Explicit scheduled post-ruku Witr opening may continue into the
             # same final. Never split mixed movement commands without timings.
-            if (cue is None and self.runtime.machine.state=='STANDING_UP'
+            if (cue is None and self.runtime.machine.state in ('STANDING_UP','BOWING')
                     and self.runtime.machine.group.section=='witr'
                     and self.runtime.machine.rakah==self.runtime.machine.group.count
                     and self.runtime.rakah_confidence=='SUPPORTED'
                     and self.runtime.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'):
                 words,hits=commands(r.text)
                 if (any(kind=='DUA' and fingerprint[0].startswith(phrase+' ') for phrase,kind in PHRASES)
-                        and all(kind=='DUA' for _,_,kind in hits)):
+                        and all(kind in ('DUA','TAHMID') for _,_,kind in hits)):
                     cue='DUA'
+            p=self.runtime
+            opening_scope=(p.machine.group_index,p.machine.rakah,p.recitation_generation,p.revision)
+            contextual_entry=(p.context.prayer_name in ('Taraweeh','Qiyam')
+                and p.machine.state=='STANDING_UP' and p.standing_confidence=='SUPPORTED'
+                and ((p.context.open_ended and p.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE')
+                    or (not p.context.open_ended and p.rakah_confidence=='SUPPORTED' and p.machine.group.section=='witr'
+                        and p.machine.rakah==p.machine.group.count
+                        and p.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'))
+                and not getattr(p,'transport_gap_pending',False))
+            if contextual_entry and cue in (None,'DUA'):
+                _,hits=commands(r.text)
+                if all(kind in ('DUA','TAHMID') for _,_,kind in hits):
+                    current=dict(text=r.text,resultId=r.result_id,sourceSampleStart=start,
+                        sourceSampleEnd=end,audio_context_epoch=r.epoch)
+                    retained=(pending and pending['scope']==opening_scope
+                        and pending['segment']['sourceSampleEnd']==previous_final_end)
+                    combined=(pending['segment']['text'].strip()+' '+r.text.strip()) if retained else r.text
+                    explicit=any(kind=='DUA' and normalize(r.text).startswith(phrase+' ') for phrase,kind in PHRASES)
+                    if explicit or _qunoot_invocation(r.text) or (retained and _qunoot_invocation(combined)) or cue=='DUA':
+                        cue='DUA'
+                        opening_segments=([pending['segment']] if retained else [])+[current]
+                    elif len(r.text)<=512 and _incomplete_qunoot_invocation(r.text):
+                        self.qunoot_opening_pending=dict(scope=opening_scope,segment=current)
+                        return decision('QUNOOT_OPENING_AWAITING_NEXT_FINAL')
+            if cue=='DUA' and len(r.text)>65536:
+                return decision('DUA_TRANSCRIPT_LIMIT_OR_CONTEXT_MISMATCH')
+            if opening_segments and sum(len(row['text'])+1 for row in opening_segments)-1>65536:
+                return decision('DUA_TRANSCRIPT_LIMIT_OR_CONTEXT_MISMATCH')
+            if (cue in (None,'DUA','TAHMID') and self.runtime.machine.state=='DUA'
+                    and getattr(self.runtime,'dua_transcript',None)):
+                _,hits=commands(r.text)
+                if any(kind not in ('DUA','TAHMID') for _,_,kind in hits):
+                    return decision('DUA_MIXED_MOVEMENT_UNSPLITTABLE')
+                if not any('\u0600' <= c <= '\u06ff' and c.isalpha() for c in r.text):
+                    return decision('DUA_NO_ARABIC_SPEECH')
+                evidence=dict(cue='DUA_SEGMENT',spokenText=r.text,source='AZURE_CONTINUOUS_ASR',
+                    sourceSampleStart=start,sourceSampleEnd=end,session_id=r.session_id,
+                    broadcastSessionId=r.broadcast_id,audio_context_epoch=r.epoch,
+                    resultId=r.result_id,callbackIndex=r.callback_index,
+                    sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND',
+                    decision='DUA_FINAL_TRANSCRIPT_SEGMENT')
+                packet=self.runtime.dua_segment(self.session,evidence)
+                if packet is None:return decision('DUA_TRANSCRIPT_LIMIT_OR_CONTEXT_MISMATCH')
+                self.runtime.pending_events.append(packet)
+                notify=getattr(self,'notify',None)
+                if notify is not None:notify()
+                return decision('DUA_FINAL_TRANSCRIPT_SEGMENT')
             if cue is None:
                 # Retain only a complete, source-validated Fatiha-opening phrase.
                 # Quran occurrence validation/publication remains in the HTTP path.
@@ -384,6 +461,12 @@ class AzureCueBridge:
                 sequence_number=self.session.continuous_audio_context.next_sequence-1,
                 callbackIndex=r.callback_index)
             self.runtime.last_evidence = []
+            if opening_segments:
+                # Original final text/timestamps above remain unmodified. Earlier
+                # buffered words carry their own real source intervals, not a
+                # fabricated single SDK utterance or invented word timestamps.
+                evidence['qunootOpeningSegments']=opening_segments
+                evidence['qunootOpeningText']=' '.join(row['text'].strip() for row in opening_segments)
             gap_takbir=cue=='TAKBIR' and getattr(self.runtime,'transport_gap_pending',False)
             events = [] if gap_takbir else self.runtime.defer_or_apply(self.session, evidence)
             if cue=='TAKBIR' and not events:

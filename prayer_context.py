@@ -48,6 +48,11 @@ class Context:
     fallback: bool
     broadcast_intent: str = 'LIVE'
     readings: tuple = ()
+    structure_mode: str = 'PLANNED'
+
+    @property
+    def open_ended(self):
+        return self.structure_mode == 'OPEN_ENDED'
 
     def scheduled_readings(self, group_id, rakah):
         return tuple(r for r in self.readings if r.group_id == group_id and r.rakah_number == rakah)
@@ -92,6 +97,13 @@ def parse_context(raw, ayah_lengths):
     name = p.get('prayerName')
     if name not in (*FARD, 'Taraweeh', 'Qiyam'):
         raise ContextError('Unknown prayerName')
+    structure_mode = data.get('structureMode', 'PLANNED')
+    if structure_mode not in ('PLANNED','OPEN_ENDED'):
+        raise ContextError('Unknown structureMode')
+    if structure_mode == 'OPEN_ENDED' and (name not in ('Taraweeh','Qiyam')
+            or data.get('structureIntent') != 'INTENTIONALLY_UNSPECIFIED'
+            or data.get('planLoadStatus') != 'SUCCESS_ABSENT'):
+        raise ContextError('OPEN_ENDED requires explicit unspecified night structure after successful absent-plan read')
     for flag in ('hasPrayer', 'hasPlan'):
         if type(p.get(flag)) is not bool:
             raise ContextError('Boolean ' + flag + ' required')
@@ -116,8 +128,13 @@ def parse_context(raw, ayah_lengths):
     if not isinstance(rows, list) or len(rows) > 100:
         raise ContextError('rakahs must be an array of at most 100 rows')
     readings = []
-    fallback = not p['hasPrayer']
-    if fallback:
+    fallback = not p['hasPrayer'] and structure_mode != 'OPEN_ENDED'
+    if structure_mode == 'OPEN_ENDED':
+        if (p['hasPrayer'] or p['hasPlan'] or rows
+                or any(p.get(k) is not None for k in ('totalRakahCount','mainRakahCount','tasleemCount'))):
+            raise ContextError('OPEN_ENDED cannot reinterpret saved/partial structure or supplied totals')
+        groups = () # No dummy lengths, sections or future groups.
+    elif fallback:
         if rows or p['hasPlan'] or name not in FARD:
             raise ContextError('Missing schedule structure allowed only for named Fard fallback')
         groups = (Group('main-1', 'main', FARD[name]),)
@@ -206,10 +223,12 @@ def parse_context(raw, ayah_lengths):
         groups = tuple(groups)
     dua = data.get('duaPolicy', 'DISABLED')
     tilawah = data.get('tilawahPolicy', 'DISABLED')
-    if dua not in ('DISABLED', 'WITR_POST_RUKU_EXPLICIT_PHRASE'):
+    if dua not in ('DISABLED', 'WITR_POST_RUKU_EXPLICIT_PHRASE','CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'):
         raise ContextError('Unknown duaPolicy')
-    if dua != 'DISABLED' and (name not in ('Qiyam', 'Taraweeh') or not any(g.section == 'witr' for g in groups)):
+    if dua == 'CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE' and structure_mode != 'OPEN_ENDED':
+        raise ContextError('Contextual DUA requires explicit OPEN_ENDED mode')
+    if dua == 'WITR_POST_RUKU_EXPLICIT_PHRASE' and (structure_mode != 'PLANNED' or name not in ('Qiyam', 'Taraweeh') or not any(g.section == 'witr' for g in groups)):
         raise ContextError('DUA requires scheduled Witr')
     if tilawah not in ('DISABLED', 'MARKER_THEN_TAKBIR_AND_SUJUD_DHIKR'):
         raise ContextError('Unknown tilawahPolicy')
-    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent, tuple(readings))
+    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent, tuple(readings), structure_mode)

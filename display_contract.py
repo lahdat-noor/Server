@@ -8,6 +8,8 @@ PAYLOAD_FIELDS = (
     'displaySequence', 'previousAyahIncomplete', 'unobservedQuranGaps',
     'action', 'currentState', 'eventType', 'previousState', 'prayerName',
     'groupId', 'groupIndex', 'rakah', 'evidence',
+    'duaTranscriptId', 'duaSegmentIndex', 'duaTranscriptPhase',
+    'structureMode', 'groupType', 'observedRakahTotal', 'rakahConfidence',
     'syncStatus', 'dimensions', 'reason',
     'visible', 'presentationLayer', 'durationMs', 'clearPolicy', 'clearTargetMessageId',
     'context_inferred_word_indices', 'word_evidence_labels', 'context_recovery_records', 'caption_basis',

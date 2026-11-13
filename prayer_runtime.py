@@ -18,6 +18,11 @@ def normalize(text):
     return ' '.join(re.sub(r'[^\w\s]', ' ', text).split())
 
 
+def azure_caption_text(text):
+    """Presentation only. Never feed this value back into cue classification."""
+    return text.rstrip('؟?. \t\r\n')
+
+
 PHRASES = (
     ('سمع الله لمن حمده ربنا ولك الحمد', 'TASMI'),
     ('السلام عليكم ورحمة الله وبركاته', 'TASLEEM'),
@@ -26,6 +31,7 @@ PHRASES = (
     ('ربنا ولك الحمد', 'TAHMID'), ('ربنا لك الحمد', 'TAHMID'),
     ('سبحان ربي الاعلى', 'SUJUD_DHIKR'),
     ('اللهم اهدنا فيمن هديت', 'DUA'), ('اللهم انا نستعينك', 'DUA'),
+    ('اللهم اهدني فيمن هديت', 'DUA'), ('اللهم اني استعينك', 'DUA'),
     ('استووا', 'ALIGN'), ('استقيموا', 'ALIGN'), ('اعتدلوا', 'ALIGN'),
 )
 
@@ -156,9 +162,13 @@ class PrayerMachine:
     group_index: int = 0
     rakah: int = 0
     marker: object = None
+    completed_rakahs: int = 0 # Current open group, not an assumed target length.
 
     @property
     def group(self):
+        if self.context.open_ended:
+            from prayer_context import Group
+            return Group(f'open-{self.group_index+1}', 'unclassified', None)
         return self.context.groups[self.group_index]
 
     def quran_allowed(self):
@@ -174,17 +184,20 @@ class PrayerMachine:
             self.state = 'STANDING_RECITATION'
         elif cue == 'TASMI' and old in ('BOWING', 'TILAWAH_PENDING', 'PRAYER_START', 'STANDING_RECITATION'):
             self.state, self.marker = 'STANDING_UP', None
-        elif cue == 'DUA' and old == 'STANDING_UP' and self.group.section == 'witr' and self.rakah == self.group.count and self.context.dua_policy != 'DISABLED':
+        elif (cue == 'DUA' and old == 'STANDING_UP' and
+                ((self.context.open_ended and self.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE')
+                 or (not self.context.open_ended and self.group.section == 'witr' and self.rakah == self.group.count and self.context.dua_policy != 'DISABLED'))):
             self.state = 'DUA'
         elif cue == 'SUJUD_DHIKR' and old == 'TILAWAH_PENDING':
             self.state = 'TILAWAH_SUJUD'
         elif cue == 'TASLEEM' and old == 'FINAL_TASHAHHUD':
-            self.state = 'PRAYER_COMPLETE' if self.group_index + 1 == len(self.context.groups) else 'GROUP_COMPLETE'
+            self.state = 'PRAYER_COMPLETE' if not self.context.open_ended and self.group_index + 1 == len(self.context.groups) else 'GROUP_COMPLETE'
         elif cue == 'TAKBIR':
             if old in ('OFFLINE', 'ALIGNING_ROWS'):
                 self.rakah, self.state = 1, 'PRAYER_START'
             elif old == 'GROUP_COMPLETE':
                 self.group_index += 1
+                self.completed_rakahs = 0
                 self.rakah, self.state = 1, 'PRAYER_START'
             elif old in ('PRAYER_START', 'STANDING_RECITATION'):
                 if self.marker and self.context.tilawah_policy != 'DISABLED':
@@ -204,7 +217,10 @@ class PrayerMachine:
                 kernel._advance(GP1Cue.TAKBIR)
                 self.state = kernel.state.value
             elif old == 'SUJUD_SECOND':
-                if self.rakah == self.group.count:
+                if self.context.open_ended:
+                    # This Takbir does not distinguish sitting from rising.
+                    self.state = 'POST_SUJUD_UNCERTAIN'
+                elif self.rakah == self.group.count:
                     self.state = 'FINAL_TASHAHHUD'
                 elif self.rakah == 2 and self.context.prayer_name in ('Dhuhr', 'Asr', 'Maghrib', 'Isha'):
                     self.state = 'MIDDLE_TASHAHHUD'
@@ -225,6 +241,8 @@ class PrayerMachine:
                 self.marker = None
         else:
             return 'INVALID_PREDECESSOR'
+        if self.context.open_ended and old=='SITTING_BETWEEN' and self.state=='SUJUD_SECOND':
+            self.completed_rakahs=self.rakah
         return 'TRANSITION' if self.state != old else 'STATE_HOLD'
 
 
@@ -246,6 +264,7 @@ class PrayerRuntime:
         self.recitation_generation=0
         self.standing_confidence='UNKNOWN'
         self.rakah_confidence='SUPPORTED'
+        if context.open_ended:self.observed_rakah_total=0
         self.standing_probe=None
         self.recovery_log=[]
         self.weak_quran_updates=0
@@ -353,11 +372,16 @@ class PrayerRuntime:
         next_count=bool(not tilawah and fatiha and self.rakah_confidence=='SUPPORTED' and boundary
             and boundary==dict(state=before,rakah=self.machine.rakah,group=self.machine.group_index,
                 generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
-            and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD') and self.machine.rakah<self.machine.group.count)
+            and ((self.context.open_ended and before in ('SUJUD_SECOND','POST_SUJUD_UNCERTAIN')
+                  and self.machine.completed_rakahs==self.machine.rakah)
+                 or (not self.context.open_ended and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD')
+                     and self.machine.rakah<self.machine.group.count)))
         if next_count:self.machine.rakah+=1
         self.machine.state='STANDING_RECITATION'
         self.standing_confidence='RECOVERED_FROM_RECITATION'
-        if not next_count and not tilawah:self.rakah_confidence='UNCERTAIN'
+        if not next_count and not tilawah:
+            self.rakah_confidence='UNCERTAIN'
+            if self.context.open_ended:self.observed_rakah_total=None
         self.recitation_phase='FATIHA' if fatiha else 'SUBSEQUENT_RECITATION'
         self.recitation_boundary=None if tilawah else p['start'];self.quran_audio_floor=p['start']
         self.next_occurrence_pending=not tilawah
@@ -463,8 +487,11 @@ class PrayerRuntime:
                     and before not in ('OFFLINE','ALIGNING_ROWS','GROUP_COMPLETE','PRAYER_COMPLETE')):
                 # A trusted ending establishes completion of the CURRENT group,
                 # never the missing postures or the number actually performed.
-                normal=(before=='FINAL_TASHAHHUD' and self.rakah_confidence=='SUPPORTED')
-                self.machine.state=('PRAYER_COMPLETE' if self.machine.group_index+1==len(self.context.groups)
+                normal=(self.rakah_confidence=='SUPPORTED' and
+                    ((not self.context.open_ended and before=='FINAL_TASHAHHUD') or
+                     (self.context.open_ended and before in ('SUJUD_SECOND','POST_SUJUD_UNCERTAIN')
+                      and self.machine.completed_rakahs==self.machine.rakah and self.machine.rakah>=1)))
+                self.machine.state=('PRAYER_COMPLETE' if not self.context.open_ended and self.machine.group_index+1==len(self.context.groups)
                                     else 'GROUP_COMPLETE')
                 self.machine.marker=None
                 reason='TRANSITION' if normal else 'RECOVERED_FROM_TASLEEM'
@@ -491,6 +518,12 @@ class PrayerRuntime:
                     if reason=='RECOVERED_FROM_TASMI':
                         evidence['recovery']=dict(reason='RUKU_CUE_NOT_OBSERVED' if before in ('PRAYER_START','STANDING_RECITATION') else 'INTERMEDIATE_MOVEMENTS_NOT_OBSERVED',
                             previousState=before,establishedState='STANDING_UP',retroactiveEvents=[])
+            elif evidence['cue']=='DUA' and self.context.open_ended:
+                reason=(self.machine.apply('DUA') if before=='STANDING_UP'
+                    and self.standing_confidence=='SUPPORTED'
+                    and not getattr(self,'transport_gap_pending',False)
+                    and self.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'
+                    else 'CONTEXTUAL_DUA_REQUIRES_SUPPORTED_POST_RUKU')
             elif (evidence['cue']=='DUA' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
                     and before=='BOWING' and self.rakah_confidence=='SUPPORTED'
                     and self.machine.group.section=='witr' and self.machine.rakah==self.machine.group.count
@@ -531,6 +564,12 @@ class PrayerRuntime:
                 reason='AMBIGUOUS_POSTURE_CUE_OBSERVED' # no invented posture/count
             else:
                 reason = self.machine.apply(evidence['cue'])
+            if self.context.open_ended:
+                if reason=='RECOVERED_FROM_TASLEEM' or self.rakah_confidence!='SUPPORTED':
+                    self.observed_rakah_total=None
+                if (before=='SITTING_BETWEEN' and self.machine.state=='SUJUD_SECOND'
+                        and reason=='TRANSITION' and self.observed_rakah_total is not None):
+                    self.observed_rakah_total+=1
             if (reason == 'TRANSITION' and evidence['cue'] == 'TASMI'
                     and before in ('PRAYER_START', 'STANDING_RECITATION','SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN')):
                 reason = 'RECOVERED_FROM_TASMI'
@@ -583,7 +622,9 @@ class PrayerRuntime:
                     self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],1)
                 self.known_standing_boundary=(dict(state=self.machine.state,rakah=self.machine.rakah,
                     group=self.machine.group_index,generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
-                    if self.machine.state in ('SUJUD_SECOND','MIDDLE_TASHAHHUD') and self.rakah_confidence=='SUPPORTED' else None)
+                    if (self.machine.state in ('SUJUD_SECOND','MIDDLE_TASHAHHUD')
+                        or self.context.open_ended and self.machine.state=='POST_SUJUD_UNCERTAIN')
+                    and self.rakah_confidence=='SUPPORTED' else None)
                 if self.standing_probe is not None and self.standing_probe['start']<evidence['acousticIslandEnd']:
                     self.standing_probe=None # common path: Azure overrides commit_cue
                 events.append(self.event(session, before, evidence))
@@ -743,10 +784,12 @@ class PrayerRuntime:
     def event(self, session, before, evidence):
         state = self.machine.state
         text = evidence.get('spokenText', '') if evidence.get('source') in ('PRIMARY_ASR', 'FASTCONFORMER_UTTERANCE_ASR', 'AZURE_CONTINUOUS_ASR') else ''
+        if evidence.get('source') == 'AZURE_CONTINUOUS_ASR':
+            text = azure_caption_text(text)
         kind = ('DUA' if state == 'DUA' or before == 'DUA' else
                 'TILAWAH' if state.startswith('TILAWAH') or before.startswith('TILAWAH') else
                 'COMPLETION' if state in ('GROUP_COMPLETE', 'PRAYER_COMPLETE') else 'MOVEMENT')
-        return dict(action='SHOW_INFO', currentState=state, text=text,
+        packet = dict(action='SHOW_INFO', currentState=state, text=text,
                     safety='SAFE_TO_DISPLAY' if text else 'DO_NOT_DISPLAY',
                     visible=bool(text), presentationLayer='TEMPORARY_PHRASE',
                     durationMs=3500, clearPolicy='LOCAL_MESSAGE_TOKEN',
@@ -756,3 +799,49 @@ class PrayerRuntime:
                     prayerName=self.context.prayer_name, groupId=self.machine.group.identity,
                     groupIndex=self.machine.group_index + 1, rakah=self.machine.rakah,
                     evidence=evidence)
+        if self.context.open_ended:
+            packet.update(structureMode='OPEN_ENDED',groupType='UNCLASSIFIED',
+                observedRakahTotal=self.observed_rakah_total,rakahConfidence=self.rakah_confidence)
+        # Session-owned transcript survives authenticated transport replacement.
+        # Only an actually accepted DUA entry opens it; observations cannot.
+        if state == 'DUA' and before != 'DUA' and evidence.get('cue') == 'DUA':
+            segments=evidence.get('qunootOpeningSegments')
+            text = (' '.join(azure_caption_text(row['text']).strip() for row in segments)
+                    if segments else azure_caption_text(evidence.get('qunootOpeningText', text)))
+            text = text.strip() # Display whitespace only; raw speech stays in evidence.
+            packet['text'] = text
+            self.dua_transcript = dict(
+                identity=f'{session.session_id}:dua:{self.machine.group_index}:{self.recitation_generation}:{evidence["sourceSampleStart"]}',
+                index=0, text=text, group=self.machine.group_index, rakah=self.machine.rakah)
+            packet.update(duaTranscriptPhase='START')
+        elif before == 'DUA' and state != 'DUA' and getattr(self, 'dua_transcript', None):
+            packet.update(duaTranscriptId=self.dua_transcript['identity'],
+                          duaSegmentIndex=self.dua_transcript['index'], duaTranscriptPhase='END')
+            self.dua_transcript = None
+        if packet.get('duaTranscriptPhase') == 'START':
+            packet.update(duaTranscriptId=self.dua_transcript['identity'], duaSegmentIndex=0,
+                          presentationLayer='DUA_TRANSCRIPT', durationMs=0,
+                          clearPolicy='CONFIRMED_DUA_EXIT')
+        return packet
+
+    def dua_segment(self, session, evidence):
+        # Caller holds the existing state/publication locks, after source/dedup
+        # validation. Never infer words or advance the Quran/prayer machine.
+        transcript = getattr(self, 'dua_transcript', None)
+        if (not transcript or self.machine.state != 'DUA'
+                or transcript['group'] != self.machine.group_index
+                or transcript['rakah'] != self.machine.rakah):
+            return None
+        segment = azure_caption_text(evidence['spokenText']) if evidence.get('source') == 'AZURE_CONTINUOUS_ASR' else evidence['spokenText']
+        text = (transcript['text'] + ' ' + segment.strip()).strip()
+        # Same finite budget on both ends; retain confirmed text if exhausted.
+        if len(text) > 65536 or transcript['index'] >= 8191:
+            return None
+        transcript['text'] = text
+        transcript['index'] += 1
+        packet = self.event(session, 'DUA', evidence)
+        packet.update(text=text, duaTranscriptId=transcript['identity'],
+                      duaSegmentIndex=transcript['index'], duaTranscriptPhase='UPDATE',
+                      presentationLayer='DUA_TRANSCRIPT', durationMs=0,
+                      clearPolicy='CONFIRMED_DUA_EXIT')
+        return packet
