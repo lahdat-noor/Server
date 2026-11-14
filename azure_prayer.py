@@ -504,7 +504,26 @@ class AzureCueBridge:
                 evidence['qunootOpeningSegments']=opening_segments
                 evidence['qunootOpeningText']=' '.join(row['text'].strip() for row in opening_segments)
             gap_takbir=cue=='TAKBIR' and getattr(self.runtime,'transport_gap_pending',False)
-            events = [] if gap_takbir else self.runtime.defer_or_apply(self.session, evidence)
+            gaps=getattr(self.session,'transport_gaps',())
+            fresh_initial_opening=(gap_takbir and before_state in ('OFFLINE','ALIGNING_ROWS')
+                and self.runtime.machine.rakah==0 and self.runtime.machine.group_index==0
+                and self.runtime.recitation_generation==0 and bool(gaps)
+                and gaps[-1]['context_epoch']==self.identity[2]
+                and gaps[-1]['sourceStart']==self.origin
+                and start>self.origin and self.next_pcm_sequence>1)
+            # Source/session/final/standalone/order checks above and contiguous
+            # PCM admission remain mandatory. A cue touching the replacement
+            # boundary may be clipped; an in-prayer Takbir remains ambiguous.
+            # Let the existing validator decide the INITIAL opening, never force
+            # a posture or replay movements presumed lost inside the gap.
+            events = ([] if gap_takbir and not fresh_initial_opening
+                      else self.runtime.defer_or_apply(self.session, evidence))
+            if (fresh_initial_opening and events
+                    and self.runtime.machine.state=='PRAYER_START'):
+                self.runtime.transport_gap_pending=False
+                evidence['openingAfterRecovery']=dict(sourceOrigin=self.origin,
+                    contextEpoch=self.identity[2],sourceSampleStart=start,
+                    sourceSampleEnd=end,retroactiveEvents=[])
             if cue=='TAKBIR' and not events:
                 # Observed speech is independent of an inferred movement. Do not
                 # commit a generic cue as posture/count evidence after an outage.
