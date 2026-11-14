@@ -365,6 +365,42 @@ class AzureCueBridge:
             self.qunoot_opening_pending=None # Only the immediately following final may complete it.
             opening_segments=None
             cue = dict(PHRASES).get(fingerprint[0])
+            # Finals have already passed authenticated source/order/dedup guards.
+            # Mixed prayer commands and recognizable Quran fail closed even if
+            # the opening Takbir was missed; unmatched active-prayer speech is
+            # never a substitute for Quran or movement recovery.
+            p = self.runtime
+            if p.machine.state in ('OFFLINE','ALIGNING_ROWS','PRAYER_COMPLETE','GROUP_COMPLETE'):
+                _, speech_hits = commands(r.text)
+                words = fingerprint[0].split()
+                quran_like = False
+                if cue is None and not speech_hits:
+                    if not hasattr(p, 'speech_quran_grams'):
+                        p.speech_quran_grams = set()
+                        for canonical, *_ in self.session.environment['AYAH_WORDS'].values():
+                            tokens = normalize(' '.join(canonical)).split()
+                            p.speech_quran_grams.update(tuple(tokens[i:i+4]) for i in range(len(tokens)-3))
+                    quran_like = any(tuple(words[i:i+4]) in p.speech_quran_grams for i in range(len(words)-3))
+                contradictory = bool(speech_hits) or quran_like or p._opening_kind(r.text) is not None
+                if contradictory:
+                    if p.machine.state in ('OFFLINE','ALIGNING_ROWS'): p.speech_pre_blocked = True
+                    if (quran_like or speech_hits and cue != 'TASLEEM') and p.machine.state in ('PRAYER_COMPLETE','GROUP_COMPLETE'):
+                        p.speech_post_blocked = True
+                elif cue is None and any('\u0600' <= c <= '\u06ff' and c.isalpha() for c in r.text):
+                    evidence = dict(spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
+                        sourceSampleStart=start, sourceSampleEnd=end, session_id=r.session_id,
+                        broadcastSessionId=r.broadcast_id, audio_context_epoch=r.epoch,
+                        resultId=r.result_id, callbackIndex=r.callback_index,
+                        offsetTicks=r.offset_ticks, durationTicks=r.duration_ticks,
+                        azureRecognizerEpoch=r.epoch,
+                        sequence_number=self.session.continuous_audio_context.next_sequence-1,
+                        sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND')
+                    packet = p.general_speech_segment(self.session, evidence)
+                    if packet is not None:
+                        p.pending_events.append(packet)
+                        notify = getattr(self, 'notify', None)
+                        if notify is not None: notify()
+                        return decision('GENERAL_SPEECH_FINAL_SEGMENT')
             if cue=='TASLEEM' and fingerprint[0] not in ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'):
                 return decision('TASLEEM_REQUIRES_COMPLETE_PHRASE')
             # Explicit scheduled post-ruku Witr opening may continue into the

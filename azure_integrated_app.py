@@ -132,6 +132,26 @@ class AzureIntegratedApp:
         if scope['method']=='POST':
             try:
                 parsed=await req.form();form=dict(parsed);sid=form.get('session_id')
+                if path in ('/confirm-post-prayer-speech','/general-speech-context'):
+                    service=await asyncio.to_thread(self.services.get,sid,auth,cap)
+                    def confirm():
+                        with service.owner.lock, service.session.prayer.state_lock:
+                            if (str(form.get('broadcast_session_id')) != service.owner.broadcast_id
+                                    or service.owner.state != 'active' or service.owner.uncertain
+                                    or time.monotonic() >= service.owner.lease_until
+                                    or time.time() >= service.owner.expires_at):
+                                raise ValueError('SPEECH_COMPLETION_OWNER_CONFLICT')
+                            if path=='/general-speech-context':
+                                p=service.session.prayer
+                                return dict(success=True,groupId=p.machine.group.identity,
+                                    revision=p.revision,transportGeneration=service.generation,
+                                    currentState=p.machine.state,structureMode=p.context.structure_mode,
+                                    completionAlreadyConfirmed=getattr(p,'speech_confirmation',None) is not None)
+                            return service.session.prayer.confirm_general_speech_completion(
+                                service.session, form.get('group_id'), int(form['expected_revision']),
+                                int(form['expected_generation']), service)
+                    reply=await asyncio.to_thread(confirm)
+                    return await JSONResponse(reply)(scope,receive,send)
                 if path=='/recover-prayer-audio':
                     cancelled=Event()
                     async def watch_recovery_disconnect():

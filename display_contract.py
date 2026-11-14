@@ -9,6 +9,7 @@ PAYLOAD_FIELDS = (
     'action', 'currentState', 'eventType', 'previousState', 'prayerName',
     'groupId', 'groupIndex', 'rakah', 'evidence',
     'duaTranscriptId', 'duaSegmentIndex', 'duaTranscriptPhase',
+    'speechPhase', 'speechTranscriptId', 'speechSegmentIndex', 'speechTranscriptPhase',
     'structureMode', 'groupType', 'observedRakahTotal', 'rakahConfidence',
     'syncStatus', 'dimensions', 'reason',
     'visible', 'presentationLayer', 'durationMs', 'clearPolicy', 'clearTargetMessageId',

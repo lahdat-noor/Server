@@ -822,7 +822,66 @@ class PrayerRuntime:
             packet.update(duaTranscriptId=self.dua_transcript['identity'], duaSegmentIndex=0,
                           presentationLayer='DUA_TRANSCRIPT', durationMs=0,
                           clearPolicy='CONFIRMED_DUA_EXIT')
+        speech = getattr(self, 'speech_transcript', None)
+        if speech:
+            packet.update(speechTranscriptId=speech['identity'],
+                          speechSegmentIndex=speech['index'], speechTranscriptPhase='END')
+            self.speech_transcript = None
+        if state == 'PRAYER_COMPLETE' and before != state and not self.context.open_ended:
+            self.speech_post_floor = evidence['sourceSampleEnd']
+            self.speech_post_blocked = False
         return packet
+
+    def confirm_general_speech_completion(self, session, group_id, revision, generation, service):
+        # Authenticated caller holds owner/state locks. This is presentation
+        # intent only: never manufacture prayer completion or alter counts.
+        if (not self.context.open_ended or self.machine.state != 'GROUP_COMPLETE'
+                or group_id != self.machine.group.identity or type(revision) is not int
+                or revision != self.revision or generation != service.generation
+                or getattr(self, 'speech_confirmation', None) is not None
+                or service.closed or service.error or service.bridge.closed
+                or service.bridge.error or not service.source_bound
+                or getattr(self, 'transport_gap_pending', False)):
+            raise ValueError('SPEECH_COMPLETION_CONTEXT_CONFLICT')
+        self.speech_confirmation = (group_id, revision)
+        # Exclude all PCM already admitted at confirmation, not just the last
+        # SDK callback. This is a server source floor, not a microphone timestamp.
+        # Recovery retains it; no cross-machine clock comparison is made.
+        self.speech_post_floor = service.bridge.fed
+        self.speech_post_blocked = False
+        return dict(success=True, speechPhase='POST_PRAYER', groupId=group_id,
+                    revision=revision, transportGeneration=generation,
+                    sourceSampleFloor=self.speech_post_floor)
+
+    def general_speech_segment(self, session, evidence):
+        state = self.machine.state
+        if state in ('OFFLINE', 'ALIGNING_ROWS') and not getattr(self, 'speech_pre_blocked', False):
+            phase, floor = 'PRE_PRAYER', -1
+        elif (state == 'PRAYER_COMPLETE' and not self.context.open_ended
+              or state == 'GROUP_COMPLETE' and self.context.open_ended
+              and getattr(self, 'speech_confirmation', (None,))[0] == self.machine.group.identity):
+            phase, floor = 'POST_PRAYER', getattr(self, 'speech_post_floor', None)
+            if floor is None or getattr(self, 'speech_post_blocked', False): return None
+        else: return None
+        if evidence['sourceSampleStart'] < floor: return None
+        text = azure_caption_text(evidence['spokenText']).strip()
+        if not text or len(text) > 65536: return None
+        old = getattr(self, 'speech_transcript', None)
+        rollover = (not old or old['phase'] != phase or old['index'] >= 8191
+                    or len(old['text']) + 1 + len(text) > 65536)
+        if rollover:
+            old = dict(identity=f'{session.session_id}:speech:{phase}:{evidence["audio_context_epoch"]}:{evidence["sourceSampleStart"]}',
+                       index=0, text=text, phase=phase)
+            self.speech_transcript = old
+        else:
+            old['index'] += 1
+            old['text'] += ' ' + text
+        return dict(action='SHOW_INFO', eventType='SHOW_INFO', displayType='GENERAL_SPEECH',
+                    contractVersion=2, presentationLayer='GENERAL_SPEECH_TRANSCRIPT',
+                    speechPhase=phase, speechTranscriptId=old['identity'],
+                    speechSegmentIndex=old['index'], speechTranscriptPhase='START' if rollover else 'UPDATE',
+                    text=old['text'], durationMs=0, clearPolicy='CONFIRMED_SPEECH_EXIT',
+                    safety='SAFE_TO_DISPLAY', visible=True, evidence=evidence)
 
     def dua_segment(self, session, evidence):
         # Caller holds the existing state/publication locks, after source/dedup
