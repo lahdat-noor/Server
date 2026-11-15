@@ -310,7 +310,30 @@ class AzureCueBridge:
         # Waiting for Quran/publication state must not hold PCM admission's lock.
         with self.owner.lock, self.runtime.state_lock, self.lock:
             before_state=self.runtime.machine.state
+            transcript_eligible = False
             def decision(code):
+                # Publication eligibility is independent of cue rejection. Only
+                # source-validated finals reach this path; existing caption events
+                # own their result and must not get a second transcript append.
+                p = self.runtime
+                already_queued = any(e.get('text') and
+                    e.get('evidence', {}).get('resultId') == r.result_id
+                    for e in p.pending_events) if transcript_eligible else False
+                if transcript_eligible and not already_queued:
+                    evidence = dict(spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
+                        resultId=r.result_id, callbackIndex=r.callback_index,
+                        session_id=r.session_id, broadcastSessionId=r.broadcast_id,
+                        audio_context_epoch=r.epoch, azureRecognizerEpoch=r.epoch,
+                        sourceSampleStart=start, sourceSampleEnd=end,
+                        offsetTicks=r.offset_ticks, durationTicks=r.duration_ticks,
+                        sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND')
+                    # The existing builder alone determines PRE/POST eligibility.
+                    # Active prayer has no general transcript phase in this contract.
+                    packet = p.general_speech_segment(self.session, evidence)
+                    if packet is not None:
+                        p.pending_events.append(packet)
+                        notify = getattr(self, 'notify', None)
+                        if notify is not None: notify()
                 if code!='PARTIAL_ONLY':
                     offset=getattr(r,'offset_ticks',None);duration=getattr(r,'duration_ticks',None)
                     source_start=self.origin+offset*16000//10000000 if type(offset) is int else None
@@ -361,14 +384,15 @@ class AzureCueBridge:
             # save an old invalid Takbir to apply after a later state change.
             previous_final_end=self.last_final_end
             self.last_final_end = end
+            transcript_eligible = bool(r.text.strip())
             pending=self.qunoot_opening_pending
             self.qunoot_opening_pending=None # Only the immediately following final may complete it.
             opening_segments=None
             cue = dict(PHRASES).get(fingerprint[0])
             # Finals have already passed authenticated source/order/dedup guards.
-            # Mixed prayer commands and recognizable Quran fail closed even if
-            # the opening Takbir was missed; unmatched active-prayer speech is
-            # never a substitute for Quran or movement recovery.
+            # Prayer/Quran classification remains conservative. A suspected cue
+            # cannot establish prayer membership or block the independent
+            # pre/post-prayer transcript below; captions never validate Quran.
             p = self.runtime
             if p.machine.state in ('OFFLINE','ALIGNING_ROWS','PRAYER_COMPLETE','GROUP_COMPLETE'):
                 _, speech_hits = commands(r.text)
@@ -383,9 +407,9 @@ class AzureCueBridge:
                     quran_like = any(tuple(words[i:i+4]) in p.speech_quran_grams for i in range(len(words)-3))
                 contradictory = bool(speech_hits) or quran_like or p._opening_kind(r.text) is not None
                 if contradictory:
-                    if p.machine.state in ('OFFLINE','ALIGNING_ROWS'): p.speech_pre_blocked = True
-                    if (quran_like or speech_hits and cue != 'TASLEEM') and p.machine.state in ('PRAYER_COMPLETE','GROUP_COMPLETE'):
-                        p.speech_post_blocked = True
+                    # A possible cue/Quran quotation is not confirmed prayer
+                    # context and must not poison subsequent speech eligibility.
+                    pass
                 elif cue is None and any('\u0600' <= c <= '\u06ff' and c.isalpha() for c in r.text):
                     evidence = dict(spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
                         sourceSampleStart=start, sourceSampleEnd=end, session_id=r.session_id,
