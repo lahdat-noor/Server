@@ -1,7 +1,9 @@
 """Unified bounded canonical recovery decisions; never recognition or location votes.
 
-Shared by native contiguous emission and bounded forward resynchronization. Proof
-coordinates are transcript tokens/window samples, never aligned word times.
+Shared by contiguous emission, established-cursor forward compensation and the
+separately authorized recovered-occurrence prefix policy. Location must already
+be admitted; contextual display never proves the omitted words were spoken.
+Proof coordinates are transcript tokens/window samples, never aligned word times.
 """
 import os
 from collections import defaultdict
@@ -49,14 +51,79 @@ class AdaptiveSingleWordRecovery:
                 current['inference_window_end_sample']<=previous['inference_window_end_sample']):return False
         return True
 
+    def authorize_recovered_prefix(self, tracker, target, start, stop):
+        """Authorize display context before a recovered occurrence's first suffix.
+
+        Unlike ordinary gap recovery this has no left acoustic anchor. The
+        caller has admitted a fresh globally unique exact suffix; current prayer
+        recovery, occurrence, revision and source identities bind its authority.
+        Only 1-4 initial words of that same ayah may be displayed, including in
+        Al-Fatiha. Five or more, an entirely unheard ayah and standalone Basmala
+        are excluded. No prior-occurrence anchor is reused.
+
+        Return ordinary contextual rule records before the first publication.
+        The caller keeps inferred offsets out of acoustic and confirmed-word
+        evidence. This is canonical display context even if the Imam actually
+        skipped the prefix, not proof of recitation, movements or rakah history.
+        """
+        source=tracker._source
+        authority=source.get('prayer_occurrence_authorization') or {}
+        recovery=authority.get('standing_recovery') or {}
+        session=self.env.get('recognition_session');runtime=getattr(session,'prayer',None)
+        if (not recovery or runtime is None or target not in self.db or target==(1,1)
+                or not 1<=start<=self.compensation_ceiling or not start<stop<=len(self.db[target][0])
+                or not self.fresh_update(tracker) or tracker._recovery_previous_source is not None
+                or source.get('source_kind')!='PRIMARY_ASR'
+                or authority.get('canonical_span')!=(*target,start)
+                or authority.get('occurrence_id')!=tracker.occurrence_id
+                or recovery.get('session_id')!=source.get('session_id')
+                or source.get('session_id')!=getattr(session,'session_id',None)
+                or recovery.get('buffer_epoch')!=source.get('audio_context_epoch')
+                or recovery.get('generation')!=runtime.recitation_generation
+                or recovery.get('revision')!=runtime.revision
+                or recovery.get('stream_identity')!=getattr(getattr(runtime,'bridge',None),'identity',None)
+                or runtime.machine.state!='STANDING_RECITATION'
+                or runtime.standing_confidence!='RECOVERED_FROM_RECITATION'
+                or recovery.get('boundary')!=runtime.recitation_boundary
+                or authority.get('boundary_sample')!=runtime.recitation_boundary
+                or runtime.quran_origin is None):
+            return []
+        begin=runtime.quran_origin+max(0,runtime.evidence.total-source['retained_source_length_samples']+source['inference_window_start_sample'])
+        end=runtime.quran_origin+runtime.evidence.total
+        if (recovery.get('capture_start')!=begin or recovery.get('capture_end')!=end
+                or not runtime.recitation_boundary<=begin<end):
+            return []
+        identity=(tracker.occurrence_id,*target)
+        if (getattr(tracker,'_last_publication_order',{}).get(tracker.occurrence_id) is not None
+                or any(p[:3]==identity for p in getattr(tracker,'_published',()))
+                or any((*target,j) in tracker.ledger.positions for j in range(start))):
+            return []
+        # Only current exact suffix positions support this decision. No previous
+        # occurrence anchors or synthetic prefix observations are manufactured.
+        for j in range(start,stop):
+            proof=tracker.ledger.positions.get((*target,j),{}).get('latest',{})
+            if not self.exact(proof,target,j) or not self.same(proof,source):
+                return []
+        rule=dict(surah=target[0],ayah=target[1],missing_word_index=0,
+            missing_word_indices=list(range(start)),gap_kind='RECOVERED_OCCURRENCE_AYAH_PREFIX',
+            action='CANONICAL_BACKFILL',observed_in_asr=False,can_prove_spoken=False,
+            label='CONTEXT_INFERRED',right_source=deepcopy(source),
+            recovery_authorization=deepcopy(recovery),continuity='CONFIRMED_STANDING_RECOVERY_AND_UNIQUE_SUFFIX',
+            maximum_gap_words=self.compensation_ceiling,competing_locations=[list((*target,start))])
+        tracker._log('UNIFIED_CONTEXT_RECOVERY',rules=[rule],acoustic_votes_added=0)
+        return [rule]
+
     def authorize(self, tracker, left_key, floor, target, start, pending, forward_confirmed=False):
         """One bounded decision for a contiguous omission, never a location vote.
 
-        Configurable provisional ceiling (initially four), no whole ayah, no inferred left anchor, no unknown
-        tokens between anchors and no competing literal Quran interpretation.
-        Both anchors must occur adjacently in ONE original ASR query. This is
-        contextual display recovery, not proof the missing words were spoken.
-        Detached later verses, silence and elapsed time cannot authorize it.
+        The ceiling is four unconfirmed positions, not a relocation threshold.
+        With forward_confirmed, an existing left position and admitted exact
+        target bound the gap; a short whole intervening ayah can fit that budget.
+        Otherwise require observed left/right anchors adjacent in one original
+        query, reject whole-ayah filling and competing literal interpretations.
+        Neither policy proves the missing words were spoken. Silence and elapsed
+        time are not authority. Fresh-occurrence prefixes use the separate method
+        above and do not relax these established-cursor conditions.
         """
         from hashlib import sha256
         db=self.db;source=tracker._source

@@ -407,6 +407,14 @@ class AzureCueBridge:
             self.qunoot_opening_pending=None # Only the immediately following final may complete it.
             opening_segments=None
             cue = dict(PHRASES).get(fingerprint[0])
+            # One exact standalone Latin Takbir alias, after final/source/order
+            # admission. This is not general translation or mixed-script repair.
+            # Keep native result/fingerprint unchanged, retain recognizedText in
+            # evidence, and pass Arabic spokenText through ordinary movement guards.
+            canonical_cue_text = None
+            if cue is None and ' '.join(r.text.strip().rstrip('.!?؟').split()).casefold() == 'allahu akbar':
+                cue = 'TAKBIR'
+                canonical_cue_text = 'الله أكبر'
             # Finals have already passed authenticated source/order/dedup guards.
             # Prayer/Quran classification remains conservative. A suspected cue
             # cannot establish prayer membership or block the independent
@@ -532,7 +540,7 @@ class AzureCueBridge:
                     return decision('FATIHA_BASMALA_RETAINED_FOR_QURAN_VALIDATION')
                 self.runtime.offer_standing_probe(r.text,start,end,session=self.session,final=True)
                 return decision('NO_COMPLETE_STANDALONE_CUE')
-            evidence = dict(cue=cue, spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
+            evidence = dict(cue=cue, spokenText=canonical_cue_text or r.text, source='AZURE_CONTINUOUS_ASR',
                 utteranceId='azure:'+r.result_id, sourceSampleStart=start, sourceSampleEnd=end,
                 acousticIslandStart=start, acousticIslandEnd=end,
                 sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND',
@@ -542,6 +550,8 @@ class AzureCueBridge:
                 offsetTicks=r.offset_ticks, durationTicks=r.duration_ticks,
                 sequence_number=self.session.continuous_audio_context.next_sequence-1,
                 callbackIndex=r.callback_index)
+            if canonical_cue_text is not None:
+                evidence['recognizedText'] = r.text
             self.runtime.last_evidence = []
             if opening_segments:
                 # Original final text/timestamps above remain unmodified. Earlier

@@ -9,6 +9,18 @@ import logging
 from azure_types import Result, RATE
 
 
+# Approved replacement vocabulary, not a recovered historical GP1 Phrase List.
+# Biasing recognition never establishes a movement or canonical Quran position.
+ARABIC_PRAYER_PHRASES = (
+    'الله أكبر', 'سمع الله لمن حمده', 'سمع الله لمن حمده ربنا ولك الحمد',
+    'ربنا ولك الحمد', 'ربنا لك الحمد', 'السلام عليكم',
+    'السلام عليكم ورحمة الله', 'السلام عليكم ورحمة الله وبركاته',
+    'سبحان ربي الأعلى', 'اللهم اهدنا فيمن هديت', 'اللهم اهدني فيمن هديت',
+    'اللهم إنا نستعينك', 'اللهم إني أستعينك', 'استووا', 'استقيموا', 'اعتدلوا',
+    'بسم الله الرحمن الرحيم', 'الحمد لله رب العالمين',
+)
+
+
 class AdapterError(RuntimeError):
     """Stable, secret-free error code; native exception text is never forwarded."""
 
@@ -50,6 +62,7 @@ class RealAzureAdapter:
         self.late_callbacks = 0
         self.session_id = ''
         self.stream = self.audio = self.recognizer = self.config = None
+        self.phrase_list = None
         self.handlers = []
         self.pending_operations = []
         self._secret = ''
@@ -212,6 +225,13 @@ class RealAzureAdapter:
                 self.stream = self.sdk.audio.PushAudioInputStream(stream_format=fmt)
                 self.audio = self.sdk.audio.AudioConfig(stream=self.stream)
                 self.recognizer = self.sdk.SpeechRecognizer(speech_config=self.config, audio_config=self.audio)
+                # Apply to every recognizer instance before its first start,
+                # including replacement transport generations. SDK default weight
+                # 1.0 supplies the approved initial bias; it cannot guarantee a
+                # phrase or Arabic-script output. Keep native results untouched.
+                self.phrase_list = self.sdk.PhraseListGrammar.from_recognizer(self.recognizer)
+                for phrase in ARABIC_PRAYER_PHRASES:
+                    self.phrase_list.addPhrase(phrase)
                 for name, handler in [('recognizing', lambda e: self._recognized(e, False)),
                         ('recognized', lambda e: self._recognized(e, True)),
                         ('session_started', self._session_started),
@@ -221,7 +241,8 @@ class RealAzureAdapter:
                     signal.connect(wrapped)
                     self.handlers.append((signal, wrapped))
                 self._record('start_requested', language='ar-SA', pcm='s16le/mono/16000',
-                             phrase_list=False, custom_segmentation=False)
+                             phrase_list=True, phrase_count=len(ARABIC_PRAYER_PHRASES),
+                             phrase_weight=1.0, custom_segmentation=False)
                 self._run_bounded(self.recognizer.start_continuous_recognition_async,
                                   self.timeouts['start'], 'start')
                 if self.error or self.stopped.is_set():
@@ -288,6 +309,7 @@ class RealAzureAdapter:
                      active_callbacks=self.active_callbacks, error=self.error)
         if not pending and not self.active_callbacks:
             self.handlers.clear()
+            self.phrase_list = None
             self.recognizer = self.audio = self.stream = self.config = None
         if self._journal_file is not None and not self.active_callbacks:
             self._journal_file.close()

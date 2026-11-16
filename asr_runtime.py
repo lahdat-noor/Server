@@ -20,8 +20,9 @@ def load_full_context_model():
         )
 
         # IMPORTANT: do not convert the checkpoint to causal/cache-aware streaming.
-        # The old working architecture sends complete WAV clips to /upload-audio and
-        # lets the checkpoint run through its normal full-context transcribe() path.
+        # The active Quran route decodes complete WAV views through the normal
+        # full-context transcribe() path. The separate PCM WebSocket feeds Azure;
+        # it does not turn this checkpoint into a streaming recognizer.
         recognizer_model = nemo_asr.models.ASRModel.restore_from(model_path)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         recognizer_model = recognizer_model.to(device)

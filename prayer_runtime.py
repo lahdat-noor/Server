@@ -1,7 +1,9 @@
-"""Session-owned Prayer State adapter. No Quran matching or audio-window changes.
+"""Session-owned prayer tracking and source-qualified recitation recovery.
 
-GP1 transition order is extended from milestone 1; raw rolling evidence is
-conservatively held when a new utterance cannot be distinguished from old audio.
+Azure cues and bounded hints do not verify Quran. Fresh FastConformer evidence
+uses canonical references/shared exact-span matching for posture confirmation;
+Locator/Word Cursor publication remains independent. Raw rolling evidence is
+held when a new utterance cannot be distinguished from old audio.
 """
 from sync_status import SyncStatus
 from dataclasses import dataclass
@@ -9,6 +11,7 @@ import re
 import unicodedata
 import logging
 import numpy as np
+from integrated_tracking import exact_canonical_span
 from prayer_core import PrayerSession as GP1Session, State as GP1State, Cue as GP1Cue
 from prayer_utterance import UtteranceAudio
 
@@ -331,7 +334,9 @@ class PrayerRuntime:
                 strong final hint marks Quran uncertainty promptly; partial hints can
                 only open checking. The subsequent FastConformer/canonical check must
                 confirm recovery. Fresh progress, not repeated hypotheses, extends the
-                lease, and its overall lifetime remains bounded."""
+                lease, and its overall lifetime remains bounded. Silence, failed
+                recognition and transport recovery do not create extra probes;
+                a stale non-reciting posture can remain gated without a valid hint."""
         if not self.recitation_recovery_applicable():return False
         kind=self._opening_kind(text)
         words=normalize(text).split()
@@ -389,11 +394,18 @@ class PrayerRuntime:
     def try_recover_standing(self, session, raw, capture_start, capture_end):
         """Check fresh FastConformer evidence against canonical Quran references.
         
-                raw is an untrusted hypothesis; capture bounds establish freshness.
-                Return whether verified evidence repaired standing posture. Published
-                words still pass through canonical Locator/Word Cursor processing.
-                A known standing boundary may justify progression; arbitrary posture
-                recovery must not fabricate a rakah or missing Quran words."""
+                raw is an untrusted hypothesis; the existing probe, source bounds,
+                generation and expiry must permit verification. Basmalah is optional
+                for the canonical Fatiha proof. Outside DUA, established complete-ayah
+                proof or a globally unique exact partial-ayah span can confirm posture;
+                a whole non-Fatiha ayah is not universally required. DUA retains its
+                stricter Fatiha proof and enabled Tilawah keeps its existing policy.
+
+                Return the original raw query on recovery, otherwise None. This does
+                not publish Quran or merge fragments into a new ASR hypothesis.
+                Locator/Word Cursor independently admit the fresh occurrence. A known
+                standing boundary may justify count progression; generic recovery
+                preserves unknown history. Any later contextual prefix is display-only."""
         p=self.standing_probe
         if (not p or not self.quran_check_allowed() or not self.recitation_recovery_applicable()
                 or capture_start<p['start'] or capture_end<=p['end'] or capture_end>p['expires']):return None
@@ -412,10 +424,15 @@ class PrayerRuntime:
             p['expires']=min(p['hard_end'],max(p['expires'],capture_end+128000))
         fatiha=(len(words)>=len(opening) and words[:len(opening)]==opening) or p['progress']==opening
         alternative=False
-        if not fatiha and self.machine.state!='DUA' and (had_basmala or p.get('kind') in ('BASMALA','CONTINUATION')) and len(words)>=4:
+        if not fatiha and self.machine.state!='DUA' and len(words)>=4:
             index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
             hits=[key for key in index.get(words[0],()) if key in db and db[key][0]==words]
-            alternative=len(hits)==1
+            alternative=(had_basmala or p.get('kind') in ('BASMALA','CONTINUATION')) and len(hits)==1
+            # The existing probe only permits checking. Fresh primary ASR may
+            # prove a unique middle-of-ayah location without hearing its opening.
+            # Keep the established complete-ayah route and DUA exclusion intact.
+            if not alternative:
+                alternative=exact_canonical_span(words,db,index) is not None
         tilawah=self.machine.state in ('TILAWAH_PENDING','TILAWAH_SUJUD') and self.context.tilawah_policy!='DISABLED'
         if tilawah and not fatiha and len(words)>=4:
             index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
@@ -853,6 +870,13 @@ class PrayerRuntime:
             tracker=getattr(session,'word_progress',None)
             db=getattr(session,'environment',{}).get('AYAH_WORDS',{})
             fatiha_done=bool(tracker and (1,7) in db and tracker.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1)
+            # Recovery-scoped display prefixes deliberately stay unconfirmed.
+            # Reaching the last suffix word cannot turn that display context
+            # into proof of completed recitation. Ordinary compensation retains
+            # its existing confirmed-position bookkeeping and behavior.
+            if fatiha_done and (tracker.contextual_gap_recovered.get((1,7),set())
+                               - tracker.confirmed.get((1,7),set())):
+                fatiha_done=False
             if any(m.get('surah')==1 for m in observed):
                 self.recitation_phase=('AFTER_FATIHA' if any(m.get('surah')==1 and m.get('ayah')==7 and
                     (m.get('ayahComplete') or fatiha_done) for m in observed) else 'FATIHA')

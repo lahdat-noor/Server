@@ -125,6 +125,9 @@ class ContinuousAudioContext:
         self.identical_hypothesis_count = 0
         self.last_sequence_response = None
         self.context_epoch = 0
+        # Only verified buffer releases may bridge local sample coordinates.
+        # Transport recovery increments the epoch without adding such an edge.
+        self.verified_pause_boundaries = []
         self.truncated_inference = False
         self.no_new_word_updates = 0
         self.inference_window_start_sample = 0
@@ -194,7 +197,11 @@ class ContinuousAudioContext:
         """Release completed-ayah audio only when the trailing PCM verifies a pause.
         
         The caller must already have confirmed ayah completion. Return False without
-        mutation when silence is insufficient; textual similarity is not alignment."""
+        mutation when silence is insufficient; textual similarity is not alignment.
+        Record the discarded buffer length before resetting local coordinates.
+        Trackers may compose these verified edges to retain canonical context
+        across epochs; an unrecorded/transport reset cannot use that authority.
+        This releases buffered audio, not prayer history or the Quran cursor."""
         n = int(AYAH_BOUNDARY_SILENCE_SECONDS * AUDIO_CONTEXT_SAMPLE_RATE)
         if len(self.samples) < n:
             return False
@@ -202,6 +209,10 @@ class ContinuousAudioContext:
         rms = float(np.sqrt(np.mean(end * end)))
         if rms >= AYAH_BOUNDARY_SILENCE_RMS:
             return False
+        self.verified_pause_boundaries.append(dict(
+            from_epoch=self.context_epoch, to_epoch=self.context_epoch+1,
+            discarded_samples=len(self.samples)))
+        self.verified_pause_boundaries = self.verified_pause_boundaries[-64:]
         self.samples = np.empty(0, dtype=np.float32)
         self.last_normalized_hypothesis = ""
         self.last_transcription = ""

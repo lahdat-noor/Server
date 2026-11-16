@@ -1,9 +1,11 @@
-"""Version E: shared location/cursor evidence around the protected A engine.
+"""Session-bound Quran location, cursor provenance and contextual display.
 
-No audio/model imports. Location authority remains A's exact current-query
-decision. The journal NEVER votes, concatenates hypotheses, or timestamps words.
-It can seed an already confirmed location's earlier exact prefix, and supplies
-original recognition provenance to the sequential cursor's emissions.
+No audio/model imports. Accepted tracking and exact canonical-span mechanisms
+own location admission. The journal never votes, concatenates hypotheses or
+timestamps words; earlier observed prefixes need later location confirmation.
+Verified pause edges preserve comparable source coordinates across buffer epochs.
+Contextual prefix display after standing recovery is separately authorized and
+must not enter the journal as acoustic evidence.
 """
 from collections import OrderedDict
 from copy import deepcopy
@@ -11,6 +13,63 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from hashlib import sha256
 from adaptive_recovery import AdaptiveSingleWordRecovery
+
+
+def exact_canonical_span(words, db, index):
+    """Return one exact distinctive span; never select among competing locations.
+
+    Shared by relocation and posture confirmation: 4-64 contiguous normalized
+    tokens must identify one position globally, including mid-ayah competitors.
+    This read-only query establishes neither source freshness nor permission to
+    publish, infer missing words or advance a prayer count; callers enforce those.
+    """
+    if not 4 <= len(words) <= 64 or len(index.get(words[0], ())) > 4096:
+        return None
+    hits = []
+    for key in index.get(words[0], ()):
+        if key not in db:
+            return None
+        canonical = db[key][0]
+        for offset in range(len(canonical)-len(words)+1):
+            if canonical[offset:offset+len(words)] == words:
+                hits.append((*key, offset))
+                if len(hits) > 1:
+                    return None
+    return hits[0] if len(hits) == 1 else None
+
+
+def source_window_from(anchor, source):
+    """Express a source window in the anchor's buffer clock, or fail closed.
+
+    Sum discarded buffer lengths only along a complete verified-pause chain.
+    The result is comparable window provenance, not acoustic word alignment.
+    A transport reset has no such edge: session identity and increasing epochs
+    alone cannot bridge it. Transport-gap reacquisition remains a separate path.
+    """
+    if not anchor or not source or anchor.get('session_id') != source.get('session_id'):
+        return None
+    fields = ('audio_context_epoch', 'inference_window_start_sample',
+              'inference_window_end_sample', 'retained_source_length_samples')
+    if any(type(row.get(k)) is not int for row in (anchor, source) for k in fields):
+        return None
+    if any(not 0 <= row['inference_window_start_sample'] < row['inference_window_end_sample'] <= row['retained_source_length_samples']
+           for row in (anchor, source)):
+        return None
+    epoch = anchor['audio_context_epoch']; target = source['audio_context_epoch']
+    if target < epoch:
+        return None
+    shift = 0
+    edges = {e['from_epoch']: e for e in source.get('verified_pause_boundaries', ())}
+    while epoch < target:
+        edge = edges.get(epoch)
+        if (not edge or type(edge.get('discarded_samples')) is not int
+                or edge['discarded_samples'] <= 0 or edge.get('to_epoch') != epoch+1
+                or (epoch == anchor['audio_context_epoch']
+                    and edge['discarded_samples'] < anchor['retained_source_length_samples'])):
+            return None
+        shift += edge['discarded_samples']; epoch += 1
+    return (shift+source['inference_window_start_sample'],
+            shift+source['inference_window_end_sample'])
 
 
 @dataclass
@@ -154,11 +213,14 @@ def install(env, Accepted):
             self._forward_candidate = None
             self._two_word_observed_scope = {}
 
-        def begin_prayer_occurrence(self, hypothesis, primary, boundary):
-            """Verified rak'ah authority, with unchanged exact initial-lock rules.
+        def begin_prayer_occurrence(self, hypothesis, primary, boundary, recovery_authorization=None):
+            """Initialize an admitted recitation occurrence with exact location guards.
 
             Only occurrence-local cursor/evidence is retired. Audio, locator,
             session ownership, publication ordinals and prior publication IDs stay.
+            A recovered posture does not establish a new rakah count. The optional
+            internal recovery authorization permits checking a same-ayah display
+            prefix later; it neither selects location nor opens ASR admission.
             """
             words = norm(hypothesis).split()
             opening = words
@@ -175,7 +237,9 @@ def install(env, Accepted):
                 expected=self._expected_fatiha_reference(words)
             elif expected is not None and words[:4]==db[1,1][0] and self._credible_first(env['ayah_evidence'](words,(1,1))):
                 expected=((1,1),True)
-            key = expected[0] if expected is not None else (self._exact_adjacent_path(opening) or Core._find_first(self, opening))
+            exact_span = exact_canonical_span(opening, db, index)
+            key = expected[0] if expected is not None else (self._exact_adjacent_path(opening)
+                or (exact_span[:2] if exact_span is not None else None) or Core._find_first(self, opening))
             if key is None and not basmala_only:
                 return False
             self.occurrence_id += 1
@@ -203,7 +267,9 @@ def install(env, Accepted):
             original = norm(primary).split()
             self._prayer_primary_source = dict(primary=primary,
                 fresh_token_start=len(original)-len(words),
-                boundary_sample=boundary, occurrence_id=self.occurrence_id)
+                boundary_sample=boundary, occurrence_id=self.occurrence_id,
+                canonical_span=exact_span,
+                standing_recovery=deepcopy(recovery_authorization))
             self._log('PRAYER_RAKAH_OCCURRENCE', occurrence=self.occurrence_id,
                       authority='VERIFIED_NEXT_RAKAH_AND_FRESH_PRIMARY_ASR')
             return True
@@ -229,6 +295,7 @@ def install(env, Accepted):
             return dict(hypothesis=str(hypothesis), original_normalized_tokens=norm(hypothesis).split(),
                 session_id=getattr(state, 'session_id', None), sequence_number=state.next_sequence-1,
                 audio_context_epoch=state.context_epoch, **support,
+                verified_pause_boundaries=deepcopy(getattr(state, 'verified_pause_boundaries', ())),
                 inference_window_end_sample=support['inference_window_start_sample']+support['inference_window_length_samples'],
                 retained_source_length_samples=len(state.samples),
                 available_source_fingerprint=deepcopy(getattr(state, 'diagnostic_source_fingerprint', None)),
@@ -693,9 +760,12 @@ def install(env, Accepted):
         def _resume_forward_evidence(self, hypothesis):
             """Bounded exact-position resync using the existing source ledger.
 
-            A distinctive partial query (even one word) can locate a forward
-            span. Ambiguous consecutive observations may constrain an adjacent
-            span, but repeats never vote. Missing positions stay unconfirmed.
+            Existing contextual gates can admit a distinctive partial query,
+            including a qualifying single token. Ambiguous consecutive evidence
+            may constrain an adjacent span, but repeats never vote. A complete
+            verified-pause chain can bridge local buffer epochs without forgetting
+            the last canonical position. Relocation does not claim missing words
+            were heard; optional ordinary compensation has its own bounded gate.
             """
             if self.surah is None or not adaptive.fresh_update(self):
                 return []
@@ -712,11 +782,12 @@ def install(env, Accepted):
             if not left or not adaptive.exact(left['latest'], current, floor):
                 return []
             prior = left['latest']
+            window = source_window_from(prior, source)
             if (prior['session_id'] != source['session_id']
-                    or prior['audio_context_epoch'] != source['audio_context_epoch']
+                    or window is None
                     or prior['sequence_number'] >= source['sequence_number']
-                    or prior['inference_window_end_sample'] >= source['inference_window_end_sample']
-                    or source['inference_window_start_sample'] < prior['inference_window_start_sample']):
+                    or prior['inference_window_end_sample'] >= window[1]
+                    or window[0] < prior['inference_window_start_sample']):
                 return []
             if any(obs.tokens == tuple(words)
                     and obs.source['session_id'] == source['session_id']
@@ -1066,10 +1137,14 @@ def install(env, Accepted):
             One original query may cover up to three adjacent complete ayahs.
             No partial completion, inferred words, merged ASR strings or earlier
             occurrence proofs are used. Recovered messages precede current ones.
+            A one-word opening such as Ad-Duha may be retained as an observation,
+            not an independent location vote. Cross-buffer ordering must be proven
+            through verified pause edges before history can precede the new lock.
             """
             current = self._source
+            anchor_window = source_window_from(anchor, current)
             if (anchor is None or anchor['session_id'] != current['session_id']
-                    or anchor['audio_context_epoch'] != current['audio_context_epoch']):
+                    or anchor_window is None):
                 return messages
             first = max(1, locked[1]-3)
             keys = [(locked[0], a) for a in range(first, locked[1])]
@@ -1082,10 +1157,12 @@ def install(env, Accepted):
             last_ayah = first-1
             for obs in self.ledger.journal.values():
                 src = obs.source
+                window = source_window_from(anchor, src)
                 if (src['session_id'] != current['session_id']
                         or src['audio_context_epoch'] != current['audio_context_epoch']
                         or not anchor['sequence_number'] < src['sequence_number'] < current['sequence_number']
-                        or not anchor['inference_window_end_sample'] < src['inference_window_end_sample'] < current['inference_window_end_sample']
+                        or window is None
+                        or not anchor['inference_window_end_sample'] < window[1] < anchor_window[1]
                         or src['inference_window_start_sample'] < 0
                         or src['inference_window_start_sample'] >= src['inference_window_end_sample']
                         or any(i is None for i in obs.original_indices)):
@@ -1115,11 +1192,11 @@ def install(env, Accepted):
                 # a backward ayah endpoint or non-fresh source invalidates this
                 # transition's recovery transaction before anything is committed.
                 if (path[-1][1] < last_ayah or src['sequence_number'] <= last_sequence
-                        or src['inference_window_end_sample'] <= last_end):
+                        or window[1] <= last_end):
                     return messages
                 last_ayah = path[-1][1]
                 last_sequence = src['sequence_number']
-                last_end = src['inference_window_end_sample']
+                last_end = window[1]
                 offset = 0
                 for key in path:
                     for j, token in enumerate(db[key][0]):
@@ -1171,6 +1248,9 @@ def install(env, Accepted):
             Optional independent authority after the native policy holds. Require
             a completed prior surah and disjoint, monotonic source provenance.
             No inferred positions or spelling/gap recovery authorize this path.
+            One-word first ayahs can qualify only as part of this stronger whole
+            opening path. Verified pause edges connect buffer clocks; Basmalah
+            is optional and cannot substitute for canonical path uniqueness.
             """
             if not env.get('ENABLE_EXACT_OPENING_TRANSITION', True) or anchor is None:
                 return []
@@ -1187,12 +1267,13 @@ def install(env, Accepted):
                 return []
             if any(type(record[k]) is not int for record in (source,anchor) for k in required[1:]):
                 return []
+            window = source_window_from(anchor, source)
             if (source.get('source_kind') not in ('PRIMARY_ASR','SYNTHETIC_TRANSCRIPT','OFFLINE_TEST')
-                    or any(source[k] != anchor[k] for k in ('session_id','audio_context_epoch'))
+                    or window is None
                     or source['sequence_number'] <= anchor['sequence_number']
                     or not 0 <= source['inference_window_start_sample'] < source['inference_window_end_sample'] <= source['retained_source_length_samples']
                     or source['inference_window_end_sample']-source['inference_window_start_sample'] != source['inference_window_length_samples']
-                    or source['inference_window_start_sample'] < anchor['inference_window_end_sample']
+                    or window[0] < anchor['inference_window_end_sample']
                     or source.get('hypothesis_sha256') != sha256(source['hypothesis'].encode('utf-8')).hexdigest()
                     or source.get('original_normalized_tokens') != norm(source['hypothesis']).split()
                     or any(type(i) is not int or i<0 or i>=len(source['original_normalized_tokens']) or source['original_normalized_tokens'][i]!='امين'
@@ -1200,10 +1281,11 @@ def install(env, Accepted):
                     or [w for i,w in enumerate(source['original_normalized_tokens']) if i not in source.get('excluded_non_quran_token_indices',())] != norm(hypothesis).split()):
                 return []
             previous = self._recovery_previous_source
-            if (previous and (any(previous.get(k) != source[k] for k in ('session_id','audio_context_epoch'))
+            previous_window = source_window_from(previous, source) if previous else None
+            if (previous and (previous_window is None
                     or previous['sequence_number'] >= source['sequence_number']
-                    or previous['inference_window_end_sample'] >= source['inference_window_end_sample']
-                    or previous['inference_window_start_sample'] > source['inference_window_start_sample'])):
+                    or previous['inference_window_end_sample'] >= previous_window[1]
+                    or previous['inference_window_start_sample'] > previous_window[0])):
                 return []
             original = source['original_normalized_tokens']; words = original[:]; prefix = 0
             for spelling in ('بسم الله الرحمن الرحيم','بسم الله الرحمان الرحيم'):
@@ -1410,21 +1492,35 @@ def install(env, Accepted):
                     return recovered
                 hits=[planned]
             else:
-                hits=[(s,a,j) for s,a in index.get(words[0],()) if (s,a) in db
-                    for j in range(len(db[s,a][0])-len(words)+1) if db[s,a][0][j:j+len(words)]==words]
+                exact = exact_canonical_span(words, db, index)
+                hits = [exact] if exact is not None else []
             if len(hits)!=1:return []
             same_surah=hits[0][0]==self.surah
-            if same_surah:
+            authority=source.get('prayer_occurrence_authorization') or {}
+            # An admitted fresh occurrence can begin mid-ayah. Reuse the exact
+            # relocation commit rather than making its cursor hear an absent
+            # prefix. Only the same primary query's unique span earns this entry.
+            occurrence_start=bool(not scheduled_only and authority
+                and authority.get('occurrence_id')==self.occurrence_id
+                and authority.get('canonical_span')==hits[0]
+                and self._recovery_previous_source is None
+                and self.last_emitted_offset.get(hits[0][:2],-1)<0
+                and not self.confirmed.get(hits[0][:2]))
+            if same_surah and not occurrence_start:
                 # Wide forward fallback only after failed bounded searches.
                 # Require a disjoint fresh query, not elapsed-time advancement.
                 prior=getattr(self,'_recovery_previous_source',None)
                 anchor=self.phrase_acoustic_anchor.get(self._phrase_identity((self.surah,self.ayah)))
+                proof=self.ledger.positions.get((self.surah,self.ayah,self.last_emitted_offset.get((self.surah,self.ayah),-1)),{}).get('latest')
+                window=source_window_from(proof,source) if proof else None
+                cross_pause=bool(anchor and anchor[1]!=source['audio_context_epoch'] and window is not None
+                    and window[0]>=anchor[2])
                 if (env['continuous_audio_context'].no_new_word_updates<4 or
                         hits[0][:2]<(self.surah,self.ayah) or
                         (hits[0][:2]==(self.surah,self.ayah) and hits[0][2]<=self.last_emitted_offset.get(hits[0][:2],-1)) or
                         not prior or prior['audio_context_epoch']!=source['audio_context_epoch'] or
-                        not anchor or anchor[1]!=source['audio_context_epoch'] or
-                        source['inference_window_start_sample']<anchor[2]):return []
+                        not anchor or (anchor[1]!=source['audio_context_epoch'] and not cross_pause) or
+                        (not cross_pause and source['inference_window_start_sample']<anchor[2])):return []
             if any(obs.source['session_id']==source['session_id'] and obs.source['audio_context_epoch']==source['audio_context_epoch']
                 and obs.source['sequence_number']<source['sequence_number'] and list(obs.tokens)==words for obs in self.ledger.journal.values()):return []
             if scheduled_only:self._log('SCHEDULED_CONFIRMED',path='REACQUISITION',location=list(hits[0]))
@@ -1433,8 +1529,9 @@ def install(env, Accepted):
             for field in ('confirmed','pending_observed','last_emitted_offset','contextual_gap_recovered','contextual_waw_recovered'):
                 getattr(self,field).pop(key,None)
             self._overlay_issued={p for p in self._overlay_issued if p[:2]!=key}
-            # Middle-of-ayah reacquisition records its missing prefix; it does
-            # not publish that prefix or invent an entire earlier ayah.
+            # Commit only recognized offsets first. Ordinary relocation leaves
+            # the prefix unobserved; a recovered occurrence may separately earn
+            # 1-4 display-only prefix words below. No earlier ayah is generated.
             ev=env['ayah_evidence'](words,key)
             self.surah,self.ayah=key
             observation=self.ledger.observe(words,source);self.ledger.record(key,db[key][0],observation,allowed=ev['matched'])
@@ -1446,7 +1543,19 @@ def install(env, Accepted):
             legacy.last_surah,legacy.last_ayah=key
             legacy.last_word_end_index=stop;legacy.last_display_text=' '.join(db[key][1][start:stop])
             self.phrase_acoustic_anchor[self._phrase_identity(key)]=(key,source['audio_context_epoch'],source['inference_window_end_sample'])
-            message=self._message_for(key,start,stop,hypothesis,'DISTINCTIVE_WIDE_SAME_SURAH_REACQUISITION' if same_surah else 'DISTINCTIVE_CURRENT_SURAH_REACQUISITION')
+            display_start=start
+            if occurrence_start:
+                rules=adaptive.authorize_recovered_prefix(self,key,start,stop)
+                for rule in rules:
+                    self.contextual_gap_recovered.setdefault(key,set()).update(rule['missing_word_indices'])
+                    self.last_context_gap_candidates.append(rule)
+                    display_start=0
+                # Keep inferred prefix offsets out of confirmed as well as the
+                # acoustic ledger: they cannot certify complete recitation.
+            message=self._message_for(key,display_start,stop,hypothesis,'DISTINCTIVE_WIDE_SAME_SURAH_REACQUISITION' if same_surah else 'DISTINCTIVE_CURRENT_SURAH_REACQUISITION')
+            if display_start < start:
+                message.update(safety_reason='Canonical ayah prefix inferred after standing recovery; only the suffix was recognized',
+                               tracker_reason='Recovery-scoped contextual display; no acoustic or prayer-history credit')
             if same_surah and key[1]>old_key[1]+1:
                 self.gap_history.append(dict(missingAyahRange=[old_key[1]+1,key[1]-1],surah=key[0],source=deepcopy(source),reason='WIDE_REACQUISITION_NO_BACKLOG'))
                 self.gap_history=self.gap_history[-128:]

@@ -1956,16 +1956,16 @@ class QuranWordProgress:
     def reset(self):
         self.surah = None
         self.ayah = None
-        self.confirmed = {}  # (surah, ayah) => indices of observed tokens
+        self.confirmed = {}  # committed positions; ordinary inferred offsets are tagged separately
         self.last_full_ayah = None
         self.pending_cross_surah = None
-        # Only contiguous canonical positions can reach Unity. Future evidence
-        # stays pending until missing earlier words are recognized OR a narrowly
-        # flagged one-word contextual recovery is supported.
+        # Native emission is contiguous. Installed exact-resync paths can publish
+        # sparse located spans; authorized context is explicitly labelled inferred.
+        # Neither path silently treats an omitted prefix as recognized speech.
         self.last_emitted_offset = {}
         self.pending_observed = {}  # (surah, ayah) -> exact indices observed later
         self.contextual_waw_recovered = {}  # explanation, not acoustic certainty
-        self.contextual_gap_recovered = {}  # only used by an opt-in unsafe trial
+        self.contextual_gap_recovered = {}  # authorized display inference, never acoustic proof
         self.last_context_gap_candidates = []  # reset for each ASR hypothesis
         # Same canonical phrase may occur in different verses (Al-Rahman).
         # Do not recycle one acoustic window as fresh evidence for another.
@@ -3294,9 +3294,28 @@ async def upload_audio_context(
                     # Do not count an unlocated preview as already delivered.
                     current_recognition().word_progress._require_located_publication = prayer_runtime is not None
                     if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
+                        recovery_authorization = None
+                        with getattr(prayer_runtime,'state_lock',nullcontext()):
+                            if (getattr(prayer_runtime,'external_azure',False) and not recovery_used
+                                    and prayer_runtime.machine.state == 'STANDING_RECITATION'
+                                    and prayer_runtime.standing_confidence == 'RECOVERED_FROM_RECITATION'
+                                    and prayer_runtime.quran_origin is not None
+                                    and prayer_runtime.recitation_boundary is not None):
+                                # Bind display-only prefix authority to this already
+                                # recovered occurrence and current primary source.
+                                # Admission/matching are unchanged; no ASR permission,
+                                # movement, count or missing ayah is established here.
+                                recovery_authorization = dict(session_id=session_id,
+                                    generation=prayer_runtime.recitation_generation,
+                                    revision=prayer_runtime.revision,
+                                    stream_identity=prayer_runtime.bridge.identity,
+                                    buffer_epoch=state.context_epoch,
+                                    boundary=prayer_runtime.recitation_boundary,
+                                    capture_start=prayer_runtime.quran_origin+max(0,absolute_base+state.inference_window_start_sample),
+                                    capture_end=prayer_runtime.quran_origin+prayer_runtime.evidence.total)
                         if fresh_prayer_query and current_recognition().word_progress.begin_prayer_occurrence(
                                 fresh_prayer_query,transcription if recovery_used else primary_transcription,
-                                prayer_runtime.recitation_boundary):
+                                prayer_runtime.recitation_boundary,recovery_authorization=recovery_authorization):
                             matching_transcription = fresh_prayer_query
                             prayer_runtime.next_occurrence_pending = False
                         else:
