@@ -30,6 +30,10 @@ class RecognitionSessionError(Exception):
 
 @dataclass
 class RecognitionSession:
+    """Own mutable Quran, audio, prayer and presentation state for one recognition ID.
+    
+    Model weights and canonical reference data may be shared; cursor history,
+    capability proof and display ordering must remain session-local."""
     tracker: object
     continuous_audio_context: object
     word_progress: object = None
@@ -100,6 +104,10 @@ class RecognitionSessions:
 
     @contextmanager
     def use(self, session_id):
+        """Lock and bind the exact live session for a processing operation.
+        
+        Recheck retirement after waiting for the lock. The context-local binding
+        prevents legacy helpers from falling back to another request's tracker."""
         session = self.get(session_id)
         with session.lock:
             # Reset/cleanup may have retired the object while this caller waited.

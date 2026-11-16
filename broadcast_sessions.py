@@ -41,6 +41,10 @@ class StopAcknowledgement:
 
 @dataclass
 class SessionContext:
+    """Hold immutable publication identity with a per-owner send/stop lock.
+    
+    Token fingerprints and reset capabilities bind requests to the admitted owner;
+    an audio UUID alone is never sufficient authorization."""
     audio_id: str
     imam_id: str
     mosque_id: str
@@ -56,6 +60,10 @@ class SessionContext:
 
 
 class SessionRegistry:
+    """Manage process-local publication claims, leases and terminal ownership.
+    
+    Registry bookkeeping and per-context send serialization are separate so
+    unrelated owners need not wait on a remote send. This is not a shared store."""
     LEASE_SECONDS = 60
     MAX_CONTEXT_SECONDS = 3600
     TOMBSTONE_SECONDS = 900
@@ -120,6 +128,11 @@ class SessionRegistry:
                        for ctx in self._contexts.values())
 
     def register(self, audio_id, owner, mosque, broadcast_id, authorization, capability, expires_at):
+        """Bind a reset-issued audio claim to verified immutable publication identities.
+        
+        Upstream authentication and active-row checks precede this method. Repeated
+        registration is idempotent only for the same live owner and proof; it cannot
+        reassign a session or revive one cancelled while remote checks were running."""
         if not re.fullmatch(r"[0-9a-f]{64}", capability or ""):
             raise SessionError(400, "A fresh 256-bit-format publishing capability is required")
         if expires_at <= time.time():
@@ -165,6 +178,10 @@ class SessionRegistry:
             return existing
 
     def access(self, audio_id, authorization, capability, mosque=None, renew=True):
+        """Validate scoped proof and optionally renew the existing lease.
+        
+        Return None for an unknown context. Callers must still check terminal state
+        and expiry under the same context lock before authorizing publication."""
         ctx = self.find(audio_id)
         if ctx is None:
             return None
@@ -195,6 +212,10 @@ class SessionRegistry:
         return ctx
 
     def stop(self, audio_id, authorization, capability, broadcast_id=None):
+        """Serialize terminal Stop with sends, including registration still in flight.
+        
+        Pending cancellation authenticates only this reset claim. It grants neither
+        publication nor a substitute Imam identity; no send starts after Stop ACK."""
         with self._lock:
             ctx = self._contexts.get(audio_id)
             if ctx is None:

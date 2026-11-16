@@ -4,6 +4,11 @@ from threading import RLock
 
 
 class SyncStatus:
+    """Store independent Quran, prayer and pipeline evidence dimensions.
+    
+        Aggregate status summarizes uncertainty but is not a movement or network
+        detector. The service decides which explicit dimensions to publish. The
+        callback wakes that publisher; it does not prove downstream delivery."""
     def __init__(self, on_sync_status_changed=None):
         self.lock = RLock()
         self.values = dict(quran='UNKNOWN', prayer='UNKNOWN', pipeline='SUPPORTED')
@@ -12,6 +17,12 @@ class SyncStatus:
         self.on_sync_status_changed = on_sync_status_changed
 
     def set_sync_status(self, dimension, value, reason, source):
+        """Set one validated dimension and notify only on an actual value change.
+        
+                reason/source explain evidence provenance; they do not authorize a
+                transition. Return False for an unchanged value. Pipeline unavailability
+                dominates the aggregate, while UNKNOWN remains conservatively uncertain.
+                The reentrant lock permits a callback to inspect a consistent snapshot."""
         if dimension not in self.values or value not in ('UNKNOWN', 'SUPPORTED', 'UNCERTAIN', 'UNAVAILABLE', 'NOT_APPLICABLE'):
             raise ValueError('INVALID_SYNC_STATUS')
         with self.lock:

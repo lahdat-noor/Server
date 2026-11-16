@@ -114,6 +114,13 @@ class EvidenceLedger:
 
 
 def install(env, Accepted):
+    """Layer source-provenance and cursor safeguards onto the accepted tracker.
+
+    env supplies canonical references and session-bound helper functions; the
+    returned class retains those bindings. Ledger observations preserve evidence
+    provenance rather than contributing independent location votes. Recovery and
+    repetition decisions remain bounded to their current occurrence and source.
+    """
     db = env['AYAH_WORDS']
     norm = env['normalize_arabic']
     index = env['QURAN_TOKEN_POSITION_INDEX']

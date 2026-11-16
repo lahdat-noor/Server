@@ -9,6 +9,10 @@ import numpy as np
 
 
 class UtteranceAudio:
+    """Retain independent PCM regions for source-bounded prayer-cue recognition.
+    
+    Closed acoustic regions, rather than response arrival times or rolling text,
+    authorize events. Cue decoding must not consume or rewrite Quran input."""
     def __init__(self):
         self.samples = np.empty(0, dtype=np.float32)
         self.start = 0

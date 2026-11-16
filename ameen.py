@@ -48,6 +48,10 @@ def filter_quran_ameen(text, db, tracker, norm):
 
 
 class AmeenCoordinator:
+    """Track source-scoped informational Ameen without granting Quran authority.
+    
+    Publication depends on the supported recitation ending and fresh scope. An
+    Ameen observation must not manufacture Quran words or certify a movement."""
     def __init__(self, runtime):
         self.runtime=runtime;self.scope=None;self.context=None;self.emitted=False;self.closed=False;self.log=[]
         self.emitted_occurrences=[]

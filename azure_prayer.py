@@ -14,7 +14,7 @@ from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands
 
 
 # Conservative invocation syntax, not a memorized supplication script. This is
-# considered only after supported post-Ruku standing in the final Witr rakah.
+# considered only with supported standing and the explicit Qunoot context policy.
 _DUA_REQUESTS = frozenset(('اغفر','ارحم','ارحمنا','ارحمني','اهدنا','اهدني',
     'عافنا','عافني','تولنا','تولني','بارك','قنا','قني','اعنا','اعني',
     'اصلح','ارزقنا','ارزقني','احفظنا','احفظني'))
@@ -49,6 +49,11 @@ class AzureResult:
 
 
 class AzurePrayerRuntime(PrayerRuntime):
+    """Adapt prayer evidence to Azure source clocks and serialized Quran work.
+    
+        Source sample positions are absolute capture coordinates; Quran windows
+        use the current buffer origin. Conversion keeps old audio from satisfying
+        fresh recovery after a transport generation or recitation boundary."""
     external_azure = True
 
     def __init__(self, context):
@@ -77,6 +82,11 @@ class AzurePrayerRuntime(PrayerRuntime):
             for r in self.quran_observations)
 
     def defer_or_apply(self, session, evidence):
+        """Defer ambiguous Quran/cue overlaps until their context is resolvable.
+        
+                evidence is already source-qualified. Quran text containing a command
+                word must not become a physical movement solely because Azure heard
+                that word; final resolution retains the existing overlap safeguards."""
         if self.ambiguous_cues and evidence['cue'] in ('TASMI','TASLEEM'):
             # Distinctive later evidence recovers CURRENT posture; never replay
             # an ambiguous older Takbir as a fictitious observed Ruku.
@@ -178,11 +188,13 @@ class AzurePrayerRuntime(PrayerRuntime):
 
 
 class AzureCueBridge:
-    """One admitted audio/broadcast/epoch, one bounded worker, explicit closure.
-
-    No automatic reconnect or reset reuse. Admission/auth is the existing server
-    register/context handshake; construction is trusted server-side only.
-    """
+    """Queue trusted SDK observations and validate them before state mutation.
+    
+        Final standalone cues require the current session, epoch, source interval
+        and admitted PCM. Duplicate and stale observations cannot advance prayer.
+        Callback ingress avoids model/session locks; the worker serializes state
+        and publication ownership so concurrent Quran inference cannot overwrite
+        a newer movement or completed prayer."""
     def __init__(self, session, broadcast_id, epoch=None, *, capacity=256, origin=0):
         epoch = session.continuous_audio_context.context_epoch if epoch is None else epoch
         if not isinstance(session.prayer, AzurePrayerRuntime) or epoch < 0 or origin < 0:
@@ -308,6 +320,12 @@ class AzureCueBridge:
 
     def _process_locked(self, r, diagnostics):
         # Waiting for Quran/publication state must not hold PCM admission's lock.
+        """Validate an SDK result and apply only context-supported fresh evidence.
+        
+                r contains source metadata and text, not client-authoritative movement.
+                diagnostics collects observations outside critical publication work.
+                Qunoot and Tilawah retain explicit context policies; Tasmi uses the
+                shared posture-recovery mechanism rather than a Tilawah exception."""
         with self.owner.lock, self.runtime.state_lock, self.lock:
             before_state=self.runtime.machine.state
             transcript_eligible = False
@@ -394,6 +412,10 @@ class AzureCueBridge:
             # cannot establish prayer membership or block the independent
             # pre/post-prayer transcript below; captions never validate Quran.
             p = self.runtime
+            if p.machine.state=='DUA':
+                # A new Fatiha opening may contradict standing Qunoot. Ordinary
+                # invocations/Quran quotations still follow the Dua transcript.
+                p.offer_standing_probe(r.text,start,end,session=self.session,final=True)
             if p.machine.state in ('OFFLINE','ALIGNING_ROWS','PRAYER_COMPLETE','GROUP_COMPLETE'):
                 _, speech_hits = commands(r.text)
                 words = fingerprint[0].split()
@@ -508,7 +530,7 @@ class AzureCueBridge:
                             boundary=p.recitation_boundary,resultId=r.result_id,
                             rakah=p.machine.rakah,group=p.machine.group_index)
                     return decision('FATIHA_BASMALA_RETAINED_FOR_QURAN_VALIDATION')
-                self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
+                self.runtime.offer_standing_probe(r.text,start,end,session=self.session,final=True)
                 return decision('NO_COMPLETE_STANDALONE_CUE')
             evidence = dict(cue=cue, spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
                 utteranceId='azure:'+r.result_id, sourceSampleStart=start, sourceSampleEnd=end,

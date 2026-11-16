@@ -9,6 +9,12 @@ import unicodedata
 
 
 def install(env, WorkingE):
+    """Wrap verified tracker emissions without becoming a second location engine.
+
+    The accepted tracker owns evidence, cursor continuity and ASR accounting.
+    This layer selects presentation output; early text must not acquire invented
+    canonical coordinates or bypass the underlying recovery decision.
+    """
     db=env['AYAH_WORDS'];norm=env['normalize_arabic']
     positions=defaultdict(list)
     for key,(tokens,_) in db.items():

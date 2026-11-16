@@ -3,6 +3,10 @@ import sqlite3
 import pandas as pd
 
 def load_quran_database(db_path):
+    """Load ordered canonical Quran rows for index construction by the server.
+    
+    The database is the display reference, not a source of evidence that words
+    were spoken. Database and SQL failures propagate to the caller."""
     if not db_path.exists():
         raise FileNotFoundError(f"Quran database was not found: {db_path}")
 

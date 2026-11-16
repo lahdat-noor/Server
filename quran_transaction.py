@@ -4,6 +4,11 @@ from copy import deepcopy
 import types
 
 class QuranTransaction:
+    """Snapshot mutable Quran decisions across concurrent prayer callbacks.
+    
+        session and runtime remain canonical owners. Cache snapshots preserve the
+        shared adaptive-recovery instance captured by closures; replacing that
+        instance would leave stale decision caches alive in bound methods."""
     def __init__(self,session,runtime):
         self.session=session;self.runtime=runtime;self.revision=runtime.revision
         self.objects=[session.tracker,session.word_progress,session.continuous_audio_context]
@@ -33,6 +38,11 @@ class QuranTransaction:
     def finish(self):
         # Linearization point: a publication already holding the owner lock
         # completes before a new cue commits. Callback ingress remains queued.
+        """Yield validity at the publication linearization point under owner lock.
+        
+                If prayer revision or pipeline health changed during inference, restore
+                Quran state and caches before yielding False. Late Quran work must not
+                publish over a newer Tasleem or movement transition."""
         with self.runtime.bridge.owner.lock,self.runtime.state_lock:
             self.valid=(self.runtime.revision==self.revision and self.runtime.quran_healthy())
             if not self.valid:
@@ -49,6 +59,11 @@ class QuranRequestGuard(QuranTransaction):
         self.evidence=deepcopy(runtime.evidence.__dict__)
         self.publication_started=False
     def rollback(self):
+        """Restore pre-request decisions only while publication is still reversible.
+        
+                Once publication starts its outcome may be unknown, so fail closed
+                instead of replaying potentially delivered events. Preserve later cue
+                boundaries when restoring earlier acoustic evidence."""
         with self.runtime.state_lock:
             if self.publication_started:
                 self.runtime.bridge.error='QURAN_OUTCOME_UNKNOWN_RESET_REQUIRED'

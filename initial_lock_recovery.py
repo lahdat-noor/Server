@@ -1,4 +1,4 @@
-"""Experimental pre-lock evidence recovery; no production imports or edits.
+"""Pre-lock evidence recovery installed in each recognition session's tracker.
 
 Location hints are not word confirmation. The baseline still makes every lock
 and progression decision. Earlier exact observations are emitted only when a
@@ -9,6 +9,11 @@ from copy import deepcopy
 from hashlib import sha256
 
 def install(env):
+    """Return a tracker extension bound to this session's canonical environment.
+
+    Historical exact observations can support a prefix only after the underlying
+    tracker confirms location. A provisional hint cannot fill absent positions.
+    """
     Base=env['QuranWordProgress']
     words_by_verse=env['AYAH_WORDS']
     token_index=env['QURAN_TOKEN_POSITION_INDEX']

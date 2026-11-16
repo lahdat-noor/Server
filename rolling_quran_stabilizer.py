@@ -1,3 +1,7 @@
+"""Local overlapping-window stabilization against expected canonical ayahs.
+
+This helper evaluates a bounded expectation; it does not locate arbitrary
+Quran passages or independently authorize the broadcast Word Cursor."""
 from __future__ import annotations
 
 import re

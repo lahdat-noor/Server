@@ -1,3 +1,10 @@
+"""Quran recognition HTTP routes and session-bound canonical tracking pipeline.
+
+FastConformer hypotheses are untrusted input: Locator and Word Cursor guards
+select verified reference words before publication. Installed tracking layers
+share each recognition session's environment; weights and reference data are
+process-wide. Prayer callbacks and request publication cooperate through the
+existing locks and transaction guards, never by trusting client ASR text."""
 from pathlib import Path
 from contextlib import nullcontext
 import re
@@ -858,6 +865,10 @@ def find_additional_consecutive_ayahs_in_chunk(chunk_text, surah, selected_ayah,
 # =========================================================
 
 class SequentialTracker:
+    """Retain verse-location continuity and pending transitions for one session.
+    
+    A candidate match is not automatically a location change. Initial, backward
+    and cross-surah evidence have distinct guards to prevent common-word jumps."""
     def __init__(self, max_forward_jump=1, resync_score=98):
         self.last_surah = None
         self.last_ayah = None
@@ -2754,6 +2765,11 @@ def reset_session(authorization: str = Header(None),
 def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Form(...),
                        broadcast_session_id: str = Form(...), authorization: str = Header(None),
                        x_quran_session: str = Header(None)):
+    """Register the exact authenticated active broadcast for an existing audio ID.
+    
+    Database activation alone is insufficient. Publisher authorization verifies
+    the token, association, active row and reset-issued session proof; sanitized
+    failures retain their HTTP status without exposing upstream response bodies."""
     try:
         recognition_sessions.get(session_id)
         return publisher.register(session_id, session_id, authorization,
@@ -2798,6 +2814,11 @@ def prayer_state_capabilities():
 def initialize_prayer_context(session_id: str = Form(...), broadcast_session_id: str = Form(...),
                              context_json: str = Form(...), authorization: str = Header(None),
                              x_quran_session: str = Header(None)):
+    """Bind validated immutable prayer structure before admitting the first audio.
+    
+    The exact active publication owner is mandatory. Repeated identical context
+    is accepted; changing structure requires a new audio lifecycle. Scheduling
+    provenance is not a substitute for authentication or publication ownership."""
     try:
         if not ENABLE_PRAYER_STATE:
             raise ContextError('Prayer State feature disabled')
@@ -3306,7 +3327,10 @@ async def upload_audio_context(
                         (m.get("display_mode") == "INCREMENTAL_WORDS" or
                          m.get("decision") == "BASMALA_DISPLAY"))
                 )
-                state.record_recognition_outcome(new_confirmed_words)
+                # Only actual voiced decoding can stall recognition. Silence and
+                # prayer-gated requests must not expand the next inference view.
+                state.record_recognition_outcome(new_confirmed_words,
+                    attempted=not azure_nonrecitation and new_rms >= SILENCE_RMS_THRESHOLD)
     
                 with (azure_transaction.finish() if azure_transaction is not None else nullcontext(True)) as azure_valid:
                     if not azure_valid:

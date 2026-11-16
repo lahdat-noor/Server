@@ -14,6 +14,11 @@ def _set_quran_origin(service, origin):
         if service.session.prayer.quran_origin is None:service.session.prayer.quran_origin=origin
 
 class AzureIntegratedApp:
+    """Wrap the Quran HTTP application with authenticated prayer PCM lifecycle.
+    
+    Services own source admission, SDK feeding and publication. This ASGI layer
+    binds transport generations and bounds concurrent work; socket receipt alone
+    is not evidence of a prayer movement or successful Worshipper delivery."""
     def __init__(self,server,factory=None):
         self.server=server;self.services=PrayerServices(server,factory,streaming=True)
         self.slots=asyncio.Semaphore(8)
@@ -54,6 +59,10 @@ class AzureIntegratedApp:
     def broadcast_ready(self, mosque, broadcast_id):
         # Public discovery only: no credentials, recognizer creation, database
         # requests or lease renewal. Busy/ambiguous initialization fails closed.
+        """Return a nonblocking readiness snapshot for the exact active broadcast.
+        
+        Busy, ambiguous or incompletely initialized ownership fails closed. Discovery
+        does not renew authorization, start an SDK session or query the database."""
         if self.server.recognizer_model is None or not self.services.lock.acquire(False):return False
         try:
             if self.services.stopping:return False

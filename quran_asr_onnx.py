@@ -1,3 +1,8 @@
+"""Alternative lazy NeMo file recognizer retained under its historical filename.
+
+Despite the name, this implementation uses PyTorch, not ONNX. The broadcast
+server loads its full-context model through asr_runtime; neither helper makes
+raw recognition text authoritative Quran display content."""
 from __future__ import annotations
 
 import os
@@ -61,6 +66,10 @@ class QuranNeMoASR:
             self._model = model
 
     def transcribe_file(self, audio_path: str | Path) -> dict[str, Any]:
+        """Decode a mono 16 kHz file and return raw text plus acoustic timing metadata.
+        
+        Silence bypasses inference after loading. The inference lock serializes model
+        use; returned text still requires downstream canonical Quran verification."""
         self.load()
         assert self._model is not None
 

@@ -75,4 +75,8 @@ def _order_display(message, session):
 
 
 def publication_metadata(message):
+    """Project only approved display metadata into the outgoing transport payload.
+    
+    Preserving transcript identity and ordering is essential for content-free DUA
+    END. Recognition internals and credentials do not belong in this projection."""
     return {key: message[key] for key in PAYLOAD_FIELDS if key in message}

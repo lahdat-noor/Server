@@ -13,6 +13,10 @@ def bounded_drain(queue,timeout=5):
 
 
 class AzureSessionInput:
+    """Decouple admitted PCM ingestion from potentially blocking SDK writes.
+    
+    The bounded queue belongs to one bridge. Overflow is a source failure, not
+    permission to silently drop PCM and preserve a false continuous history."""
     def __init__(self, bridge, adapter, capacity=64):
         self.bridge=bridge
         self.adapter=adapter
@@ -28,6 +32,10 @@ class AzureSessionInput:
         self.worker.start()
 
     def submit(self, bridge, pcm):
+        """Enqueue PCM only for the current running bridge; fail on overflow.
+        
+        No recognition is performed here. The caller retains responsibility for
+        source order and authenticated admission before submitting bytes."""
         with self.lock:
             if bridge is not self.bridge or self.closed or self.error:
                 raise RuntimeError('AZURE_PCM_SESSION_NOT_RUNNING')

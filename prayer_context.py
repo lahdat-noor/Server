@@ -71,6 +71,12 @@ class Context:
 
 
 def parse_context(raw, ayah_lengths):
+    """Validate wrapper JSON and return an immutable prayer-structure context.
+    
+    Reference ayah lengths bound scheduled readings. Identity fields describe
+    provenance rather than authorization. Explicit Test structure and deliberately
+    unspecified named night-prayer structure have distinct contracts; absent or
+    malformed structure must not be replaced with an invented plan."""
     if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
         raise ContextError('Context exceeds 64 KiB')
     try:

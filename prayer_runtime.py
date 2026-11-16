@@ -7,6 +7,7 @@ from sync_status import SyncStatus
 from dataclasses import dataclass
 import re
 import unicodedata
+import logging
 import numpy as np
 from prayer_core import PrayerSession as GP1Session, State as GP1State, Cue as GP1Cue
 from prayer_utterance import UtteranceAudio
@@ -157,6 +158,10 @@ class RollingEvidence:
 
 @dataclass
 class PrayerMachine:
+    """Apply context-supported posture transitions without performing recognition.
+    
+    PrayerRuntime supplies source-qualified evidence and tracks independent
+    count confidence. A plausible posture must not certify unobserved rakahs."""
     context: object
     state: str = 'OFFLINE'
     group_index: int = 0
@@ -247,6 +252,12 @@ class PrayerMachine:
 
 
 class PrayerRuntime:
+    """Coordinate session-local prayer evidence, canonical Quran recovery and events.
+    
+        Posture, rakah confidence and Quran position are separate facts. Strong
+        evidence may repair posture without proving a missed movement sequence.
+        Callers serialize mutations with state_lock; publication remains owned by
+        the authenticated service rather than this state adapter."""
     def __init__(self, context):
         self.context = context
         self.machine = PrayerMachine(context)
@@ -298,14 +309,36 @@ class PrayerRuntime:
                 if sum(costs)<=1 and 0 in costs:return kind
         return None
 
-    def offer_standing_probe(self, text, start, end, session=None):
-        # Both ambiguous post-Sujud boundaries and suspected premature Ruku
-        # may be checked, never OFFLINE/Tilawah. Azure is never posture proof.
-        tilawah=self.machine.state in ('TILAWAH_PENDING','TILAWAH_SUJUD') and self.context.tilawah_policy!='DISABLED'
-        if self.machine.state not in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN','BOWING') and not tilawah:return False
+    def recitation_recovery_applicable(self):
+        # Active non-recitation postures only. Never open or resurrect a prayer
+        # from Quran-like speech before Takbir or after confirmed completion.
+        """Return whether an active, non-reciting posture may request Quran proof.
+        
+                This excludes unstarted and completed lifecycles: recitation alone must
+                never open a prayer or resurrect a completed group. DUA and Tilawah
+                retain their additional proof and context restrictions."""
+        return (self.machine.state in ('BOWING','STANDING_UP','SUJUD_FIRST','SITTING_BETWEEN',
+                    'SUJUD_SECOND','MIDDLE_TASHAHHUD','FINAL_TASHAHHUD',
+                    'POST_SUJUD_UNCERTAIN','TASLEEM_OBSERVED','DUA')
+                or self.machine.state in ('TILAWAH_PENDING','TILAWAH_SUJUD')
+                    and self.context.tilawah_policy!='DISABLED')
+
+    def offer_standing_probe(self, text, start, end, session=None, *, final=False):
+        # Azure opens a bounded CHECK, never Quran publication or posture proof.
+        """Offer Azure text as a bounded request to check, never as Quran proof.
+        
+                text and start/end describe the admitted source interval. A sufficiently
+                strong final hint marks Quran uncertainty promptly; partial hints can
+                only open checking. The subsequent FastConformer/canonical check must
+                confirm recovery. Fresh progress, not repeated hypotheses, extends the
+                lease, and its overall lifetime remains bounded."""
+        if not self.recitation_recovery_applicable():return False
         kind=self._opening_kind(text)
         words=normalize(text).split()
-        if kind is None and (self.machine.state=='BOWING' or tilawah) and session is not None and len(words)>=4:
+        # Quran quotations and invocations can be legitimate Qunoot. Require
+        # a new Fatiha opening there, not arbitrary Quran or Basmala alone.
+        if self.machine.state=='DUA' and kind!='FATIHA':return False
+        if kind is None and session is not None and len(words)>=4:
             db=session.environment['AYAH_WORDS'];index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
             hits=[(key,j) for key in index.get(words[0],()) if key in db
                 for j in range(len(db[key][0])-len(words)+1) if db[key][0][j:j+len(words)]==words]
@@ -314,21 +347,38 @@ class PrayerRuntime:
         expires=min(end+128000,start+480000)
         if (kind is None or end<=start or end<=self.evidence.last_cue_end or start<self.evidence.last_cue_end
                 or end>=start+480000 or now>expires):return False
-        if self.standing_probe is not None and start<=self.standing_probe['expires']:return False
-        bridge=getattr(self,'bridge',None)
-        self.standing_probe=dict(start=start,end=end,expires=expires,hard_end=start+480000,
-            epoch=bridge.identity[2] if bridge is not None else None,
-            generation=self.recitation_generation,kind=kind,progress=[],progress_end=start,progress_sources=[])
-        self.recovery_log.append(dict(reason='PARTIAL_OPENS_CHECK_ONLY',state=self.machine.state,start=start,end=end,kind=kind))
-        self.recovery_log=self.recovery_log[-128:]
-        return True
+        existing=self.standing_probe
+        reuse=bool(existing and self.quran_check_allowed() and start<=existing['expires'])
+        if not reuse:
+            bridge=getattr(self,'bridge',None)
+            self.standing_probe=dict(start=start,end=end,expires=expires,hard_end=start+480000,
+                epoch=bridge.identity[2] if bridge is not None else None,
+                state=self.machine.state,generation=self.recitation_generation,
+                kind=kind,progress=[],progress_end=start,progress_sources=[])
+            self.recovery_log.append(dict(reason='PARTIAL_OPENS_CHECK_ONLY',state=self.machine.state,start=start,end=end,kind=kind))
+            self.recovery_log=self.recovery_log[-128:]
+        # A validated complete final can warn immediately, including when a
+        # preceding partial already opened this check. It cannot renew a lease.
+        strong=kind=='CONTINUATION'
+        if session is not None and kind in ('BASMALA','FATIHA'):
+            expected=session.environment['AYAH_WORDS'][1,1 if kind=='BASMALA' else 2][0]
+            strong=len(words)>=4 and words[:4]==expected[:4]
+        if final and strong and start>=self.standing_probe['start']:
+            self.sync.set_sync_status('quran','UNCERTAIN',
+                'QURAN_RECITATION_CONTRADICTS_POSTURE','QURAN_RECOVERY')
+        return not reuse
 
     def quran_check_allowed(self):
+        """Permit ordinary recitation or a still-valid exceptional verification lease.
+        
+        An Azure hint opens a bounded check only. State, epoch, generation and source
+        freshness must still match; it cannot start a prayer or authorize Quran text."""
         if self.machine.quran_allowed():return True
         p=self.standing_probe
         now=(getattr(self,'quran_origin',0) or 0)+self.evidence.total
         bridge=getattr(self,'bridge',None)
-        return bool(p and p['generation']==self.recitation_generation and p['start']>=self.evidence.last_cue_end and now<=p['expires'] and
+        return bool(self.recitation_recovery_applicable() and p and p.get('state')==self.machine.state
+            and p['generation']==self.recitation_generation and p['start']>=self.evidence.last_cue_end and now<=p['expires'] and
             (p.get('epoch') is None or bridge is not None and p['epoch']==bridge.identity[2]))
 
     def quran_check_floor(self):
@@ -337,9 +387,15 @@ class PrayerRuntime:
         return self.quran_audio_floor
 
     def try_recover_standing(self, session, raw, capture_start, capture_end):
+        """Check fresh FastConformer evidence against canonical Quran references.
+        
+                raw is an untrusted hypothesis; capture bounds establish freshness.
+                Return whether verified evidence repaired standing posture. Published
+                words still pass through canonical Locator/Word Cursor processing.
+                A known standing boundary may justify progression; arbitrary posture
+                recovery must not fabricate a rakah or missing Quran words."""
         p=self.standing_probe
-        if (not p or not self.quran_check_allowed() or self.machine.state not in
-                ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN','BOWING','TILAWAH_PENDING','TILAWAH_SUJUD')
+        if (not p or not self.quran_check_allowed() or not self.recitation_recovery_applicable()
                 or capture_start<p['start'] or capture_end<=p['end'] or capture_end>p['expires']):return None
         words=normalize(raw).split();basmala=['بسم','الله','الرحمن','الرحيم']
         had_basmala=words[:4]==basmala
@@ -356,7 +412,7 @@ class PrayerRuntime:
             p['expires']=min(p['hard_end'],max(p['expires'],capture_end+128000))
         fatiha=(len(words)>=len(opening) and words[:len(opening)]==opening) or p['progress']==opening
         alternative=False
-        if not fatiha and (had_basmala or p.get('kind') in ('BASMALA','CONTINUATION')) and len(words)>=4:
+        if not fatiha and self.machine.state!='DUA' and (had_basmala or p.get('kind') in ('BASMALA','CONTINUATION')) and len(words)>=4:
             index=session.environment.get('QURAN_TOKEN_POSITION_INDEX',{})
             hits=[key for key in index.get(words[0],()) if key in db and db[key][0]==words]
             alternative=len(hits)==1
@@ -398,6 +454,22 @@ class PrayerRuntime:
             countAdvanced=next_count,tilawahPerformedConfirmed=before=='TILAWAH_SUJUD' if tilawah else None,
             confirmationSources=p['progress_sources'],retroactiveEvents=[]))
         self.recovery_log=self.recovery_log[-128:]
+        if before=='DUA' and getattr(self,'dua_transcript',None):
+            # Recovery proves posture, not publishable replacement text. Close
+            # the owned transcript even when Locator/Word Cursor holds Quran.
+            evidence=dict(source='FASTCONFORMER_UTTERANCE_ASR',cue='RECITATION',
+                session_id=session.session_id,audio_context_epoch=p['epoch'],
+                recitationGeneration=self.recitation_generation,
+                sourceSampleStart=capture_start,sourceSampleEnd=capture_end)
+            packet=self.event(session,before,evidence)
+            packet.update(presentationLayer='DUA_TRANSCRIPT',durationMs=0,
+                clearPolicy='CONFIRMED_DUA_EXIT')
+            self.pending_events.append(packet)
+            notify=getattr(getattr(self,'bridge',None),'notify',None)
+            if notify is not None:notify()
+        logging.getLogger('uvicorn.error').info(
+            '[PrayerRecitationRecovery] previous=%s current=%s rakah=%s confidence=%s countAdvanced=%s',
+            before,self.machine.state,self.machine.rakah,self.rakah_confidence,next_count)
         # Never concatenate fragments into a fictional current ASR query.
         return raw
 
@@ -458,6 +530,13 @@ class PrayerRuntime:
         return self.apply_cues(session, cues, upload_start)
 
     def apply_cues(self, session, cues, upload_start):
+        """Apply source-qualified cues while preserving independent count evidence.
+        
+                session owns the canonical trackers; cues carry utterance/source spans
+                and upload_start anchors their audio interval. Tasmi can repair standing
+                posture and clear a mistaken Tilawah interpretation. Generic Takbir,
+                dhikr and supplication are deliberately weaker evidence. Existing
+                predecessor/count checks prevent unsupported movement reconstruction."""
         self.last_evidence = []
         events = []
         for evidence in cues:
@@ -582,6 +661,12 @@ class PrayerRuntime:
             if reason=='SUPPLEMENTARY_SPOKEN_TASLEEM':
                 evidence['supplementarySpokenTasleem']=True
                 self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],2)
+                if self.machine.state=='GROUP_COMPLETE':
+                    # Two source-distinct endings close this prayer, not the
+                    # broadcast. Allow speech until the next group's Takbir.
+                    self.speech_completed_group=self.machine.group.identity
+                    self.speech_post_floor=evidence['sourceSampleEnd']
+                    self.speech_post_blocked=False
                 self.commit_cue(evidence)
                 event=self.event(session,before,evidence)
                 event['eventType']='MOVEMENT' # spoken cue only; completion remains one-time
@@ -639,6 +724,11 @@ class PrayerRuntime:
         self.utterance.commit(self.evidence, evidence)
 
     def note_quran_result(self, session, raw, messages):
+        """Update Quran support from current tracker evidence and fresh voiced input.
+        
+        Canonical output and exact new-audio repeats can resolve position doubt.
+        Silence or gated processing is not a failed Quran observation. Posture and
+        count confidence remain separate from the Quran-position dimension."""
         total=self.evidence.total;previous=self.quran_activity_total
         self.quran_activity_total=total
         # New admitted voiced samples, not an old rolling hypothesis or elapsed
@@ -782,6 +872,11 @@ class PrayerRuntime:
         return events + self.confirm_recitation(session,messages,markers)
 
     def event(self, session, before, evidence):
+        """Build a cue event and maintain session-owned DUA and speech transcript exits.
+        
+        Only admitted evidence can supply displayed spoken text. A DUA exit carries
+        the original transcript identity even when recovery has no replacement words;
+        publication ordering is assigned later under the existing session locks."""
         state = self.machine.state
         text = evidence.get('spokenText', '') if evidence.get('source') in ('PRIMARY_ASR', 'FASTCONFORMER_UTTERANCE_ASR', 'AZURE_CONTINUOUS_ASR') else ''
         if evidence.get('source') == 'AZURE_CONTINUOUS_ASR':
@@ -835,6 +930,12 @@ class PrayerRuntime:
     def confirm_general_speech_completion(self, session, group_id, revision, generation, service):
         # Authenticated caller holds owner/state locks. This is presentation
         # intent only: never manufacture prayer completion or alter counts.
+        """Commit post-group General Speech only for the same live completion.
+        
+                The group, revision, service and generation arguments bind delayed
+                recognition to its original completed group. A later opening or source
+                replacement must invalidate it rather than reopen stale captions or
+                erase the new prayer. First-valid-Tasleem completion is preserved."""
         if (not self.context.open_ended or self.machine.state != 'GROUP_COMPLETE'
                 or group_id != self.machine.group.identity or type(revision) is not int
                 or revision != self.revision or generation != service.generation
@@ -854,12 +955,19 @@ class PrayerRuntime:
                     sourceSampleFloor=self.speech_post_floor)
 
     def general_speech_segment(self, session, evidence):
+        """Return an authoritative cumulative snapshot only at supported speech boundaries.
+        
+        Active-prayer speech is not General Speech. Completion and source floors
+        prevent old recognition from crossing a group boundary. Unity owns the local
+        inactivity timeout; backend accumulation is not an audio-activity timer."""
         state = self.machine.state
         if state in ('OFFLINE', 'ALIGNING_ROWS') and not getattr(self, 'speech_pre_blocked', False):
             phase, floor = 'PRE_PRAYER', -1
         elif (state == 'PRAYER_COMPLETE' and not self.context.open_ended
-              or state == 'GROUP_COMPLETE' and self.context.open_ended
-              and getattr(self, 'speech_confirmation', (None,))[0] == self.machine.group.identity):
+              or state == 'GROUP_COMPLETE' and
+              (getattr(self, 'speech_completed_group', None) == self.machine.group.identity
+               or self.context.open_ended and
+               getattr(self, 'speech_confirmation', (None,))[0] == self.machine.group.identity)):
             phase, floor = 'POST_PRAYER', getattr(self, 'speech_post_floor', None)
             if floor is None or getattr(self, 'speech_post_blocked', False): return None
         else: return None
@@ -886,6 +994,11 @@ class PrayerRuntime:
     def dua_segment(self, session, evidence):
         # Caller holds the existing state/publication locks, after source/dedup
         # validation. Never infer words or advance the Quran/prayer machine.
+        """Extend the current group/rakah-owned DUA transcript from admitted evidence.
+        
+        The caller has already checked source freshness and duplicates under locks.
+        Budget exhaustion retains confirmed text; it neither advances prayer posture
+        nor grants Quran authority to a quotation inside Qunoot."""
         transcript = getattr(self, 'dua_transcript', None)
         if (not transcript or self.machine.state != 'DUA'
                 or transcript['group'] != self.machine.group_index

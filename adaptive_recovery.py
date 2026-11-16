@@ -9,6 +9,11 @@ from copy import deepcopy
 
 
 class AdaptiveSingleWordRecovery:
+    """Authorize bounded contiguous omission handling from existing canonical proof.
+    
+    Recovery is not an independent Locator vote. Callers must preserve source
+    freshness, position continuity and the distinction between observed/inferred
+    positions when recording and publishing the decision."""
     def __init__(self, env):
         self.env=env
         self.db=env['AYAH_WORDS']

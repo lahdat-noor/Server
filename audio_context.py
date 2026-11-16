@@ -104,10 +104,19 @@ def select_recent_speech_island(source, sample_rate=AUDIO_CONTEXT_SAMPLE_RATE):
 
 
 class ContinuousAudioContext:
+    """Own append-only PCM and inference-window bookkeeping for one audio session.
+    
+    The rolling model view may overlap; admitted transport samples must not.
+    Window expansion records failed recognition progress, not elapsed silence or
+    prayer posture. The route supplies whether inference was actually attempted."""
     def __init__(self):
         self.reset()
 
     def reset(self):
+        """Create a new audio identity and discard all prior inference bookkeeping.
+        
+        This resets audio state, not an authenticated prayer lifecycle; transport
+        recovery preserves prayer state through its separate existing owner."""
         self.session_id = uuid.uuid4().hex
         self.next_sequence = 1
         self.samples = np.empty(0, dtype=np.float32)
@@ -182,6 +191,10 @@ class ContinuousAudioContext:
         # A textual 100% similarity score does not tell us where the sound ends.
         # Only a VERIFIED completed ayah followed by actual trailing silence
         # authorizes a reset; never cut a word at an assumed timestamp.
+        """Release completed-ayah audio only when the trailing PCM verifies a pause.
+        
+        The caller must already have confirmed ayah completion. Return False without
+        mutation when silence is insufficient; textual similarity is not alignment."""
         n = int(AYAH_BOUNDARY_SILENCE_SECONDS * AUDIO_CONTEXT_SAMPLE_RATE)
         if len(self.samples) < n:
             return False

@@ -7,6 +7,10 @@ import nemo.collections.asr as nemo_asr
 from huggingface_hub import hf_hub_download
 
 def load_full_context_model():
+    """Load the native full-context checkpoint and return path, model and device.
+    
+    This explicit boot operation may download weights and allocate accelerator
+    memory. Failures propagate so callers cannot advertise an unavailable model."""
     print("Loading FastConformer Quran model in FULL-CONTEXT POST baseline mode...")
 
     try:
@@ -33,6 +37,10 @@ def load_full_context_model():
     return model_path, recognizer_model, device
 
 def warmup_full_context_model_once(recognizer_model, AUDIO_DIR):
+    """Run one silent boot inference and remove its temporary WAV.
+    
+    Warmup failure is reported but does not replace model initialization failure;
+    this operation does not establish recognition or Quran evidence."""
     warmup_path = AUDIO_DIR / "_warmup_full_context.wav"
     try:
         warmup_audio = np.zeros(int(1.2 * 16000), dtype=np.float32)

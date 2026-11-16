@@ -3,6 +3,10 @@ import re
 import unicodedata
 
 def normalize_arabic(text):
+    """Normalize comparison text without granting it canonical display authority.
+    
+    Matching uses this form; rendered Quran is selected separately from verified
+    reference words so normalization does not become invented spoken content."""
     text = str(text)
     text = "".join(c for c in text if unicodedata.category(c) != "Mn")
     text = text.replace("ـ", "")
@@ -57,6 +61,10 @@ def strip_post_basmala_overlap(text):
 
 
 def split_quran_display_words(text):
+    """Split reference display text for word indexing while respecting Quran marks.
+    
+    These tokens define display positions, not acoustic timestamps or evidence
+    that a missing word was recited."""
     display_words = []
     leading_marks = []
 
