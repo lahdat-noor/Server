@@ -1,7 +1,7 @@
 """Standalone, private listening API for Lahdat Noor.
 
 Attach this router to the existing FastAPI app WITHOUT changing server.py.
-Shares only the existing NeMo model, its model_lock and Quran matching helpers.
+Shares original NeMo model, its model_lock, canonical word-progress and rolling audio context.
 Does not use broadcast registry, Scheduling, Supabase or imam publication.
 
 Deployment is single-process: keep one uvicorn worker/one Space replica.
@@ -16,7 +16,6 @@ import time
 import uuid
 import wave
 from dataclasses import dataclass, field
-from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -35,8 +34,6 @@ MAX_CLIP_BYTES = 16000 * 2 * 3 + 256   # <= 3s raw PCM + WAV header
 MAX_SESSIONS = 6
 SESSION_TTL = 20 * 60
 MAX_TOTAL_SECONDS = 60 * 60
-ROLL_SECONDS = 6
-SPEECH_RMS_MIN = 0.002
 
 @dataclass
 class Listener:
@@ -47,11 +44,11 @@ class Listener:
     lock: object = field(default_factory=threading.RLock, repr=False)
     next_seq: int = 1
     last_response: dict = None
-    recent_audio: object = field(default_factory=lambda: deque(maxlen=ROLL_SECONDS * RATE), repr=False)
     created: float = field(default_factory=time.monotonic)
     touched: float = field(default_factory=time.monotonic)
     closed: bool = False
     in_prayer: bool = False
+    occurrence_id: int = 0
     event_ordinal: int = 0
 
 _sessions = {}
@@ -112,18 +109,26 @@ def _read_wav(payload):
 
 def _caption(listener, text, kind, *, cue=None):
     listener.event_ordinal += 1
-    # Compatible with the existing ListeningAzureSTT.cs display parser.
+    # Private caption/cue metadata; Quran itself uses the strict original RC1 contract.
     result = dict(
-        action='SHOW_PRAYER_CUE' if cue else 'SHOW_SPEECH',
-        displayType='PRAYER_CUE' if cue else 'GENERAL_SPEECH',
+        action='SHOW_INFO',
+        displayType='PRAYER_EVENT' if cue else 'GENERAL_SPEECH',
         safety='SAFE_TO_DISPLAY', visible=True,
         text=text, display_text=text, displaySequence=listener.event_ordinal,
         speechTranscriptId=str(listener.event_ordinal),
-        speechSegmentIndex=listener.event_ordinal,
+        speechSegmentIndex=0, speechTranscriptPhase='START',
+        speechPhase='PRE_PRAYER', contractVersion=2,
+        eventType='SHOW_INFO', presentationLayer='GENERAL_SPEECH_TRANSCRIPT',
+        clearPolicy='CONFIRMED_SPEECH_EXIT', durationMs=0,
+        sessionId=listener.session_id,
+        broadcastSessionId='listening:' + listener.session_id,
+        messageId=f'{listener.session_id}:display:{listener.event_ordinal}',
         source='AZURE_CONTINUOUS_ASR',
     )
     if cue:
-        result['cue'] = cue
+        result.update(cue=cue, eventType='SPOKEN_PHRASE', contractVersion=2,
+                      presentationLayer='TEMPORARY_PHRASE',
+                      clearPolicy='LOCAL_MESSAGE_TOKEN', durationMs=3500)
     return result
 
 
@@ -150,36 +155,99 @@ def _apply_azure(listener, cues, ordinary):
     return output, events
 
 
+def _quran_packet(listener, message):
+    """Adapt original canonical word-progress messages to original RC1 display contract.
+
+    The coordinates and words are supplied by the ORIGINAL progress tracker,
+    never constructed by fuzzy matching a free-form preview in Unity.
+    """
+    progress = listener.recognition.word_progress
+    source = dict(message)
+    if source.get('safety') != 'SAFE_TO_DISPLAY' or not source.get('text'):
+        return None
+    listener.event_ordinal += 1
+    common = dict(source, sessionId=listener.session_id,
+                  broadcastSessionId='listening:' + listener.session_id,
+                  messageId=f'{listener.session_id}:display:{listener.event_ordinal}',
+                  displaySequence=listener.event_ordinal, visible=True)
+    if source.get('decision') == 'BASMALA_DISPLAY' and source.get('surah') is None:
+        common.update(action='SHOW_QURAN', displayType='STANDALONE',
+                      standaloneType='BASMALA', text=source['text'],
+                      display_text=source['text'])
+        return common
+    surah, ayah = source.get('surah'), source.get('ayah')
+    start, end = source.get('matched_start_word'), source.get('matched_end_word')
+    if not (isinstance(surah, int) and isinstance(ayah, int) and
+            isinstance(start, int) and isinstance(end, int) and
+            end > start and (surah, ayah) in quran.AYAH_WORDS):
+        return None
+    canonical_words = quran.AYAH_WORDS[(surah, ayah)][0]
+    if end > len(canonical_words):
+        return None
+    observed_text = progress.publication_text(source)
+    # Receiver requires an unambiguous one-to-one canonical word span.
+    if len(observed_text.split()) != end - start:
+        logger.warning('Listening Quran span rejected: %s:%s %s:%s', surah, ayah, start, end)
+        return None
+    common.update(action='SHOW_QURAN', displayType='QURAN',
+                  text=observed_text, display_text=observed_text,
+                  wordStart=start, wordEnd=end,
+                  canonicalWordCount=len(canonical_words),
+                  recitationOccurrenceId=listener.occurrence_id,
+                  ayahComplete=bool(end == len(canonical_words) and
+                                    progress.last_full_ayah == (surah, ayah)))
+    return common
+
+
 def _recognize_quran(listener, samples):
-    # Reuse original full-context NeMo model and canonical tracking in the
-    # PRIVATE recognition context. No original HTTP route or publisher called.
-    if len(samples) < RATE or float(np.sqrt(np.mean(np.square(samples)))) < SPEECH_RMS_MIN:
-        return [], 'SILENCE_OR_SHORT_AUDIO'
-    temp = quran.AUDIO_DIR / ('listen_' + uuid.uuid4().hex + '.wav')
-    try:
-        sf.write(str(temp), samples, RATE, subtype='PCM_16')
-        with torch.inference_mode():
-            hypothesis = quran.recognizer_model.transcribe([str(temp)])
-        item = hypothesis[0] if hypothesis else ''
-        if isinstance(item, list):
-            item = item[0] if item else ''
-        transcription = str(item.text if hasattr(item, 'text') else item).strip()
-        if not transcription:
-            return [], 'EMPTY_QURAN_TRANSCRIPT'
-        with listener.recognition.activate():
-            messages = quran.process_chunk_text(transcription)
-        visible = []
-        for item in messages or []:
-            if (not isinstance(item, dict) or item.get('safety') != 'SAFE_TO_DISPLAY'
-                    or not item.get('text')):
-                continue
-            listener.event_ordinal += 1
-            visible.append(dict(item, action='SHOW_QURAN', displayType='QURAN',
-                                visible=True, displaySequence=listener.event_ordinal,
-                                display_text=item.get('display_text') or item['text']))
-        return visible, 'QURAN_PROCESSED'
-    finally:
-        temp.unlink(missing_ok=True)
+    """Use original per-session rolling audio and installed word cursor.
+
+    The model_lock and listener.lock are held by the calling request.
+    No imam HTTP endpoint, publication or broadcast session is involved.
+    """
+    state = listener.recognition.continuous_audio_context
+    with listener.recognition.activate():
+        state.append(samples)
+        rms = float(np.sqrt(np.mean(np.square(samples)))) if len(samples) else 0.0
+        if rms < quran.SILENCE_RMS_THRESHOLD:
+            state.record_recognition_outcome(0, attempted=False)
+            return [], 'AUDIO_CONTEXT_SILENCE'
+        inference_audio = state.inference_audio()
+        if len(inference_audio) < RATE // 4:
+            return [], 'AUDIO_TOO_SHORT'
+        temp = quran.AUDIO_DIR / ('listen_' + uuid.uuid4().hex + '.wav')
+        try:
+            sf.write(str(temp), inference_audio, RATE, subtype='PCM_16')
+            with torch.inference_mode():
+                hypothesis = quran.recognizer_model.transcribe([str(temp)])
+            item = hypothesis[0] if hypothesis else ''
+            if isinstance(item, list):
+                item = item[0] if item else ''
+            transcription = str(item.text if hasattr(item, 'text') else item).strip()
+            if not transcription:
+                state.record_recognition_outcome(0, attempted=True)
+                return [], 'EMPTY_QURAN_TRANSCRIPT'
+            progress = listener.recognition.word_progress
+            if quran.INITIAL_LOCK_EVIDENCE_RECOVERY:
+                progress.set_recognition_source('PRIMARY_ASR',
+                    state.inference_window_start_sample,
+                    state.inference_window_length_samples)
+            progress._require_located_publication = False
+            messages = progress.process(transcription)
+            confirmed = [m for m in messages or []
+                         if m.get('safety') == 'SAFE_TO_DISPLAY' and m.get('text')]
+            visible = []
+            for message in confirmed:
+                packet = _quran_packet(listener, message)
+                if packet is not None:
+                    visible.append(packet)
+            new_words = sum(max(0, int(m.get('matched_end_word', 0)) -
+                                int(m.get('matched_start_word', 0)))
+                            for m in confirmed if m.get('display_mode') == 'INCREMENTAL_WORDS')
+            state.record_recognition_outcome(new_words, attempted=True)
+            return visible, 'QURAN_WORD_PROGRESS' if visible else 'QURAN_WAITING_FOR_WORD_EVIDENCE'
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 @router.get('/listening/health')
@@ -234,14 +302,12 @@ def _process_audio(listener, seq, payload):
             listener.closed = True
             return _error('LISTENING_AZURE_STREAM_FAILED', 503)
         captions, cues = _apply_azure(listener, movements, speech)
-        # Keep audio source positions independent from the broadcast pipeline.
-        listener.recent_audio.extend(samples)
         quran_messages, quran_decision = [], 'NOT_RUN'
         # NeMo + shared Quran matching must hold original model lock.
         try:
             with quran.model_lock:
                 quran_messages, quran_decision = _recognize_quran(
-                    listener, np.asarray(listener.recent_audio, dtype=np.float32))
+                    listener, samples)
         except Exception:
             # Azure captions must survive Quran errors. Do not turn Takbir into 500.
             logger.exception('Private listening Quran processing failed')
