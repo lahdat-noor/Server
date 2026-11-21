@@ -27,7 +27,7 @@ from recognition_sessions import (RecognitionSession, RecognitionSessions,
     RecognitionSessionError, current_recognition as _bound_recognition)
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
-from prayer_context import parse_context, ContextError
+from prayer_context import parse_context, ContextError, Context
 from prayer_runtime import PrayerRuntime
 from azure_prayer import AzurePrayerRuntime
 from listening_azure import ListeningAzure, ListeningAzureError
@@ -2769,14 +2769,17 @@ def reset_session(authorization: str = Header(None),
 # Listening sessions intentionally have NO publishing claim in broadcast_sessions.
 # The same checkpoint, matching pipeline and prayer runtime are reused.
 @app.post("/listening/start")
-def listening_start(context_json: str = Form(...)):
+def listening_start():
+    # Private microphone listening is not an Imam broadcast and requires NO
+    # schedule, mosque, prayer name, or prayer structure. The OPEN_ENDED
+    # machine tracks *observed* prayer cues, never invented rakah totals.
     if not ENABLE_PRAYER_STATE or not ENABLE_LISTENING_AZURE:
         return JSONResponse(status_code=503, content={"success": False, "error": "Listening Azure not enabled"})
+    context = Context(mode='LISTENING', prayer_name='UNSPECIFIED', groups=(),
+                      digest='LISTENING_UNSCHEDULED_V1', dua_policy='DISABLED',
+                      tilawah_policy='DISABLED', fallback=False,
+                      broadcast_intent='LOCAL', structure_mode='OPEN_ENDED')
     try:
-        lengths = {int(s): int(rows.aya_no.max()) for s, rows in quran_df.groupby('sora')}
-        context = parse_context(context_json, lengths)
-        if context.mode != 'PRAYER' or context.broadcast_intent != 'LIVE':
-            raise ContextError('Listening requires a valid PRAYER/LIVE context')
         with model_lock:
             _cleanup_recognition_sessions()
             session = recognition_sessions.create()
@@ -3208,7 +3211,9 @@ async def upload_audio_context(
                 # Every incoming packet is already appended, including SILENCE and
                 # audio for which FastConformer previously returned EMPTY.
                 # We may skip a *silent-only inference*, but never drop that audio.
-                azure_nonrecitation = bool(listening_route and not session.prayer.machine.quran_allowed())
+                azure_nonrecitation = bool(listening_route and not (
+                    session.prayer.machine.quran_allowed() or
+                    session.prayer.machine.state in ('OFFLINE', 'ALIGNING_ROWS', 'GROUP_COMPLETE')))
                 inference_prayer = current_recognition().prayer if ENABLE_PRAYER_STATE else None
                 if getattr(inference_prayer, "external_azure", False):
                     with inference_prayer.state_lock:
@@ -3346,7 +3351,11 @@ async def upload_audio_context(
                 azure_selection_revision = getattr(prayer_runtime, "revision", None)
                 azure_transaction = (QuranTransaction(current_recognition(), prayer_runtime)
                     if getattr(prayer_runtime, "external_azure", False) else None)
-                quran_tracking_allowed = (prayer_runtime is None or (
+                # An unscheduled listener can recite outside prayer; inside prayer,
+                # retain the established post-Takbir evidence and floor checks.
+                standalone_listening_quran = (listening_route and prayer_runtime is not None
+                    and prayer_runtime.machine.state in ('OFFLINE', 'ALIGNING_ROWS', 'GROUP_COMPLETE'))
+                quran_tracking_allowed = (standalone_listening_quran or prayer_runtime is None or (
                     prayer_owner_active and prayer_runtime.machine.quran_allowed()
                     and (not getattr(prayer_runtime, "external_azure", False) or prayer_runtime.quran_healthy())
                     and prayer_runtime.quran_audio_floor is not None
@@ -3573,7 +3582,7 @@ async def upload_audio_context(
                                 if prayer_runtime.ameen.can_publish(current_recognition(),event,batch_sequence=sequence_number):
                                     ameen_presentation.append(event)
                             else:presentation.append(event)
-                        if (prayer_runtime.machine.quran_allowed()
+                        if ((standalone_listening_quran or prayer_runtime.machine.quran_allowed())
                                 and (not getattr(prayer_runtime, "external_azure", False)
                                      or (quran_tracking_allowed and prayer_runtime.quran_healthy()
                                          and prayer_runtime.revision == azure_selection_revision))):
