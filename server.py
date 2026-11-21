@@ -15,11 +15,10 @@ import os
 import io
 import json
 import uuid
-import secrets
 import numpy as np
 import torch
 import soundfile as sf
-from fastapi import FastAPI, File, Form, Header, UploadFile, WebSocket, WebSocketDisconnect, Request
+from fastapi import FastAPI, File, Form, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from phase1_broadcast import publisher, RequestTimingMiddleware, PublicationError
 from broadcast_sessions import registry, SessionError
@@ -27,13 +26,11 @@ from recognition_sessions import (RecognitionSession, RecognitionSessions,
     RecognitionSessionError, current_recognition as _bound_recognition)
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
-from prayer_context import parse_context, ContextError, Context
+from prayer_context import parse_context, ContextError
 from prayer_runtime import PrayerRuntime
 from azure_prayer import AzurePrayerRuntime
-from listening_azure import ListeningAzure, ListeningAzureError
 from quran_transaction import QuranTransaction, QuranRequestGuard
-AZURE_PRAYER_ENABLED = False  # Existing broadcast mode remains unchanged.
-ENABLE_LISTENING_AZURE = os.getenv('ENABLE_LISTENING_AZURE', 'false').lower() == 'true'
+AZURE_PRAYER_ENABLED = False  # Isolated opt-in; no public text-evidence endpoint.
 
 ENABLE_PRAYER_STATE = os.getenv('ENABLE_PRAYER_STATE', 'true').lower() == 'true'
 PRAYER_CONTEXT_POLICY = os.getenv('PRAYER_CONTEXT_POLICY', 'OPT_IN').upper()
@@ -2741,8 +2738,6 @@ def reset_session(authorization: str = Header(None),
                 # that finishes remote authorization while reset is in progress.
                 recognition_sessions.require_reset_proof(previous, x_quran_session)
             with (recognition_sessions.use(previous) if previous else nullcontext()):
-                if previous and getattr(recognition_sessions.get(previous), 'session_mode', None) == 'listening':
-                    raise SessionError(403, 'Use listening/stop for listening sessions')
                 registry.prepare_reset(previous, authorization, x_quran_session, previous or None)
                 registry.cleanup()
                 recognition_sessions.cleanup(
@@ -2766,66 +2761,6 @@ def reset_session(authorization: str = Header(None),
             return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
 
 
-# Listening sessions intentionally have NO publishing claim in broadcast_sessions.
-# The same checkpoint, matching pipeline and prayer runtime are reused.
-@app.post("/listening/start")
-def listening_start():
-    # Private microphone listening is not an Imam broadcast and requires NO
-    # schedule, mosque, prayer name, or prayer structure. The OPEN_ENDED
-    # machine tracks *observed* prayer cues, never invented rakah totals.
-    if not ENABLE_PRAYER_STATE or not ENABLE_LISTENING_AZURE:
-        return JSONResponse(status_code=503, content={"success": False, "error": "Listening Azure not enabled"})
-    context = Context(mode='LISTENING', prayer_name='UNSPECIFIED', groups=(),
-                      digest='LISTENING_UNSCHEDULED_V1', dua_policy='DISABLED',
-                      tilawah_policy='DISABLED', fallback=False,
-                      broadcast_intent='LOCAL', structure_mode='OPEN_ENDED')
-    try:
-        with model_lock:
-            _cleanup_recognition_sessions()
-            session = recognition_sessions.create()
-            session.capability = secrets.token_hex(32)
-            session.session_mode = 'listening'
-            session.prayer = PrayerRuntime(context)
-            try:
-                azure = ListeningAzure(session.session_id, session.capability,
-                                      session.continuous_audio_context.context_epoch)
-                azure.start()
-                session.listening_azure = azure
-            except Exception:
-                recognition_sessions.retire(session.session_id)
-                return JSONResponse(status_code=503, content={"success": False,
-                    "error": "Unable to start listening Azure; check cloud configuration"})
-            return dict(success=True, session_id=session.session_id,
-                        listening_token=session.capability,
-                        context_digest=context.digest,
-                        prayer_state=session.prayer.machine.state,
-                        delivery='LISTENING_LOCAL_ONLY')
-    except ContextError as exc:
-        return JSONResponse(status_code=422, content={"success": False, "error": str(exc)})
-    except RecognitionSessionError as exc:
-        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-
-
-@app.post("/listening/stop")
-def listening_stop(session_id: str = Form(...), x_quran_session: str = Header(None)):
-    try:
-        with model_lock:
-            with recognition_sessions.use(session_id) as session:
-                if getattr(session, 'session_mode', None) != 'listening':
-                    return JSONResponse(status_code=403, content={"success": False, "error": "Not a listening session"})
-                recognition_sessions.require_reset_proof(session_id, x_quran_session)
-                azure = getattr(session, 'listening_azure', None)
-                if azure is not None:
-                    try:
-                        azure.close()
-                    except Exception:
-                        pass  # Session will still be retired; never re-enable callbacks.
-            recognition_sessions.retire(session_id)
-        return dict(success=True, session_id=session_id, stopped=True)
-    except RecognitionSessionError as exc:
-        return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-
-
 @app.post("/register-broadcast")
 def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Form(...),
                        broadcast_session_id: str = Form(...), authorization: str = Header(None),
@@ -2836,9 +2771,7 @@ def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Fo
     the token, association, active row and reset-issued session proof; sanitized
     failures retain their HTTP status without exposing upstream response bodies."""
     try:
-        session = recognition_sessions.get(session_id)
-        if getattr(session, 'session_mode', None) == 'listening':
-            raise SessionError(403, 'Listening sessions cannot register a broadcast')
+        recognition_sessions.get(session_id)
         return publisher.register(session_id, session_id, authorization,
                                   selected_mosque_id, broadcast_session_id, x_quran_session,
                                   admission_guard=lambda: recognition_sessions.use(session_id))
@@ -3081,10 +3014,8 @@ def transcribe_quran_audio_offline(audio_path):
 
 
 
-@app.post("/listening/audio")
 @app.post("/upload-audio-context")
 async def upload_audio_context(
-    request: Request,
     audio: UploadFile = File(...),
     session_id: str = Form(...),
     sequence_number: int = Form(...),
@@ -3118,30 +3049,19 @@ async def upload_audio_context(
         return JSONResponse(status_code=400, content={"success": False, "error": "No audio samples"})
     # The Unity queue is sequential; holding model_lock serializes matching and
     # prevents reset-session from racing with a transcription.
-    listening_route = request.url.path == '/listening/audio'
     try:
         with model_lock, recognition_sessions.use(session_id):
-            session = current_recognition()
-            listening_session = getattr(session, 'session_mode', None) == 'listening'
-            if listening_route != listening_session:
-                return JSONResponse(status_code=403, content={"success": False, "error": "Wrong audio endpoint for session"})
-            if listening_route:
-                try:
-                    recognition_sessions.require_reset_proof(session_id, x_quran_session)
-                except RecognitionSessionError as exc:
-                    return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
-            state = session.continuous_audio_context
+            state = current_recognition().continuous_audio_context
             if session_id != state.session_id:
                 return JSONResponse(status_code=409, content={
                     "success": False,
                     "error": "Stale audio session_id: reset and start a new broadcast"
                 })
-            if not listening_route:
-                try:
-                    registry.guard_audio(session_id, authorization, x_quran_session,
-                                         mosque=selected_mosque_id or None)
-                except SessionError as exc:
-                    return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
+            try:
+                registry.guard_audio(session_id, authorization, x_quran_session,
+                                     mosque=selected_mosque_id or None)
+            except SessionError as exc:
+                return JSONResponse(status_code=exc.status, content={"success": False, "error": str(exc)})
             if ENABLE_PRAYER_STATE and current_recognition().prayer is None:
                 return JSONResponse(status_code=409, content={"success": False,
                     "error": "Initialize Prayer Context before admitted broadcast audio"})
@@ -3155,32 +3075,6 @@ async def upload_audio_context(
                     "success": False,
                     "error": f"Expected sequence {state.next_sequence}, received {sequence_number}"
                 })
-            # LISTENING ADMISSION: never advance the Quran sequence or append its
-            # PCM before the Azure ingress has accepted this exact packet. A failed
-            # Azure stream is terminal for this listening session: the user must
-            # start a fresh session rather than replaying potentially admitted PCM.
-            listening_azure_events = []
-            listening_azure_cues = []
-            listening_azure_speech = []
-            if listening_route:
-                azure = getattr(session, 'listening_azure', None)
-                if azure is None or azure.key.epoch != state.context_epoch:
-                    return JSONResponse(status_code=503, content={"success": False,
-                        "error": "Listening Azure unavailable; start a new listening session"})
-                pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype('<i2').tobytes()
-                try:
-                    azure.feed_pcm(pcm)
-                    listening_azure_cues, listening_azure_speech = azure.collect()
-                except Exception:
-                    # The SDK may have accepted partial PCM. Retire rather than
-                    # retrying the same sequence with an ambiguous source clock.
-                    try:
-                        azure.close()
-                    except Exception:
-                        pass
-                    recognition_sessions.retire(session_id)
-                    return JSONResponse(status_code=503, content={"success": False,
-                        "error": "Listening audio stream failed; start a new listening session"})
             azure_request_guard = (QuranRequestGuard(current_recognition(), current_recognition().prayer)
                 if getattr(current_recognition().prayer, "external_azure", False) else None)
             try:
@@ -3211,9 +3105,7 @@ async def upload_audio_context(
                 # Every incoming packet is already appended, including SILENCE and
                 # audio for which FastConformer previously returned EMPTY.
                 # We may skip a *silent-only inference*, but never drop that audio.
-                azure_nonrecitation = bool(listening_route and not (
-                    session.prayer.machine.quran_allowed() or
-                    session.prayer.machine.state in ('OFFLINE', 'ALIGNING_ROWS', 'GROUP_COMPLETE')))
+                azure_nonrecitation = False
                 inference_prayer = current_recognition().prayer if ENABLE_PRAYER_STATE else None
                 if getattr(inference_prayer, "external_azure", False):
                     with inference_prayer.state_lock:
@@ -3278,84 +3170,66 @@ async def upload_audio_context(
                 # Authoritative prayer evidence runs BEFORE any Quran search/cursor.
                 # Compute absolute window bounds BEFORE an original boundary commit.
                 prayer_runtime = current_recognition().prayer if ENABLE_PRAYER_STATE else None
-                prayer_events = list(listening_azure_events)
+                prayer_events = []
                 prayer_owner_active = False
                 fresh_prayer_query = None
                 if prayer_runtime is not None:
                     absolute_base = prayer_runtime.evidence.total + len(samples) - len(state.samples)
                     prayer_owner = registry.find(session_id)
-                    # Listening uses its own validated session capability, never
-                    # a forged imam publication registration.
-                    with prayer_owner.lock if prayer_owner is not None else nullcontext():
-                        if prayer_owner is not None:
+                    if prayer_owner is not None:
+                        with prayer_owner.lock:
                             registry._expire(prayer_owner)
-                        if listening_route or (prayer_owner is not None and prayer_owner.state == 'active'):
-                            prayer_owner_active = True
-                            fresh_prayer_query = prayer_runtime.fresh_rakah_query(primary_transcription,
-                                samples,max(0,absolute_base+state.inference_window_start_sample))
-                            if getattr(prayer_runtime,'external_azure',False):
-                                with prayer_runtime.state_lock:
-                                    recovered_query=prayer_runtime.try_recover_standing(current_recognition(),primary_transcription,
-                                        prayer_runtime.quran_origin+max(0,absolute_base+state.inference_window_start_sample),
-                                        prayer_runtime.quran_origin+prayer_runtime.evidence.total+len(samples)) if prayer_runtime.quran_origin is not None else None
-                                    if recovered_query:fresh_prayer_query=recovered_query
-                            isolated = None
-                            request = None if listening_route or getattr(prayer_runtime, 'external_azure', False) else prayer_runtime.utterance.request(prayer_runtime.evidence,
-                                primary_transcription, samples,
-                                max(0, absolute_base + state.inference_window_start_sample), proactive=True,
-                                state=prayer_runtime.machine.state)
-                            if request is not None:
-                                clip, provenance = request
-                                isolated_path = AUDIO_DIR / f"prayer_island_{uuid.uuid4().hex}.wav"
-                                isolated_started = time.perf_counter()
-                                try:
-                                    if provenance.get('primaryReuse'):
-                                        text = primary_transcription
-                                    else:
-                                        sf.write(str(isolated_path), clip, AUDIO_CONTEXT_SAMPLE_RATE,
-                                                 subtype='PCM_16')
-                                        with torch.inference_mode():
-                                            output = recognizer_model.transcribe([str(isolated_path)])
-                                        value = output[0] if output else ''
-                                        if isinstance(value, list):
-                                            value = value[0] if value else ''
-                                        text = str(value.text if hasattr(value, 'text') else value).strip()
-                                    isolated = dict(text=text, evidence=provenance)
-                                    prayer_runtime.utterance.last['text'] = text
-                                except Exception as exception:
-                                    prayer_runtime.utterance.last.update(decision='ISOLATED_ASR_ERROR',
-                                        error=type(exception).__name__)
-                                finally:
-                                    prayer_runtime.utterance.last['inferenceSeconds'] = time.perf_counter()-isolated_started
-                                    isolated_path.unlink(missing_ok=True)
-                            prayer_events += prayer_runtime.observe(current_recognition(), primary_transcription,
-                                samples, max(0, absolute_base + state.inference_window_start_sample),
-                                prayer_runtime.evidence.total + len(samples),
-                                isolated=isolated)
-                        else:
-                            prayer_runtime.last_diagnostic = 'BROADCAST_NOT_ACTIVE'
-                            prayer_runtime.last_evidence = []
+                            if prayer_owner.state == 'active':
+                                prayer_owner_active = True
+                                fresh_prayer_query = prayer_runtime.fresh_rakah_query(primary_transcription,
+                                    samples,max(0,absolute_base+state.inference_window_start_sample))
+                                if getattr(prayer_runtime,'external_azure',False):
+                                    with prayer_runtime.state_lock:
+                                        recovered_query=prayer_runtime.try_recover_standing(current_recognition(),primary_transcription,
+                                            prayer_runtime.quran_origin+max(0,absolute_base+state.inference_window_start_sample),
+                                            prayer_runtime.quran_origin+prayer_runtime.evidence.total+len(samples)) if prayer_runtime.quran_origin is not None else None
+                                        if recovered_query:fresh_prayer_query=recovered_query
+                                isolated = None
+                                request = None if getattr(prayer_runtime, 'external_azure', False) else prayer_runtime.utterance.request(prayer_runtime.evidence,
+                                    primary_transcription, samples,
+                                    max(0, absolute_base + state.inference_window_start_sample), proactive=True,
+                                    state=prayer_runtime.machine.state)
+                                if request is not None:
+                                    clip, provenance = request
+                                    isolated_path = AUDIO_DIR / f"prayer_island_{uuid.uuid4().hex}.wav"
+                                    isolated_started = time.perf_counter()
+                                    try:
+                                        if provenance.get('primaryReuse'):
+                                            text = primary_transcription
+                                        else:
+                                            sf.write(str(isolated_path), clip, AUDIO_CONTEXT_SAMPLE_RATE,
+                                                     subtype='PCM_16')
+                                            with torch.inference_mode():
+                                                output = recognizer_model.transcribe([str(isolated_path)])
+                                            value = output[0] if output else ''
+                                            if isinstance(value, list):
+                                                value = value[0] if value else ''
+                                            text = str(value.text if hasattr(value, 'text') else value).strip()
+                                        isolated = dict(text=text, evidence=provenance)
+                                        prayer_runtime.utterance.last['text'] = text
+                                    except Exception as exception:
+                                        prayer_runtime.utterance.last.update(decision='ISOLATED_ASR_ERROR',
+                                            error=type(exception).__name__)
+                                    finally:
+                                        prayer_runtime.utterance.last['inferenceSeconds'] = time.perf_counter()-isolated_started
+                                        isolated_path.unlink(missing_ok=True)
+                                prayer_events = prayer_runtime.observe(current_recognition(), primary_transcription,
+                                    samples, max(0, absolute_base + state.inference_window_start_sample),
+                                    prayer_runtime.evidence.total + len(samples),
+                                    isolated=isolated)
+                            else:
+                                prayer_runtime.last_diagnostic = 'BROADCAST_NOT_ACTIVE'
+                                prayer_runtime.last_evidence = []
     
-                if listening_route and prayer_runtime is not None:
-                    # PrayerRuntime.observe() has now admitted the PCM source.
-                    # Apply trusted, source-bounded Azure finals once, after that.
-                    if listening_azure_cues:
-                        prayer_events.extend(prayer_runtime.apply_cues(
-                            session, listening_azure_cues,
-                            max(0, prayer_runtime.evidence.total - len(samples))))
-                    for evidence in listening_azure_speech:
-                        packet = prayer_runtime.general_speech_segment(session, evidence)
-                        if packet is not None:
-                            prayer_events.append(packet)
-
                 azure_selection_revision = getattr(prayer_runtime, "revision", None)
                 azure_transaction = (QuranTransaction(current_recognition(), prayer_runtime)
                     if getattr(prayer_runtime, "external_azure", False) else None)
-                # An unscheduled listener can recite outside prayer; inside prayer,
-                # retain the established post-Takbir evidence and floor checks.
-                standalone_listening_quran = (listening_route and prayer_runtime is not None
-                    and prayer_runtime.machine.state in ('OFFLINE', 'ALIGNING_ROWS', 'GROUP_COMPLETE'))
-                quran_tracking_allowed = (standalone_listening_quran or prayer_runtime is None or (
+                quran_tracking_allowed = (prayer_runtime is None or (
                     prayer_owner_active and prayer_runtime.machine.quran_allowed()
                     and (not getattr(prayer_runtime, "external_azure", False) or prayer_runtime.quran_healthy())
                     and prayer_runtime.quran_audio_floor is not None
@@ -3582,7 +3456,7 @@ async def upload_audio_context(
                                 if prayer_runtime.ameen.can_publish(current_recognition(),event,batch_sequence=sequence_number):
                                     ameen_presentation.append(event)
                             else:presentation.append(event)
-                        if ((standalone_listening_quran or prayer_runtime.machine.quran_allowed())
+                        if (prayer_runtime.machine.quran_allowed()
                                 and (not getattr(prayer_runtime, "external_azure", False)
                                      or (quran_tracking_allowed and prayer_runtime.quran_healthy()
                                          and prayer_runtime.revision == azure_selection_revision))):
@@ -3614,14 +3488,10 @@ async def upload_audio_context(
                             prayer_utterance_diagnostic=prayer_runtime.utterance.last,
                             prayer_diagnostic=prayer_runtime.last_diagnostic)
                         publication_response = dict(response_payload, messages=presentation)
-                    # A listening session must never enter the publishing adapter.
-                    if listening_route:
-                        response_payload['delivery'] = 'LISTENING_LOCAL_ONLY'
-                        response_payload['publication'] = {'status': 'not_requested'}
-                    else:
-                        if azure_request_guard is not None: azure_request_guard.publication_started = True
-                        publisher.finish(publication_response, session_id, sequence_number, authorization,
-                                         selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
+                    # Transport-only handoff after the ORIGINAL processing, under its ORIGINAL lock.
+                    if azure_request_guard is not None: azure_request_guard.publication_started = True
+                    publisher.finish(publication_response, session_id, sequence_number, authorization,
+                                     selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
                     if publication_response is not response_payload and 'publication' in publication_response:
                         response_payload['publication'] = publication_response['publication']
                         published = {m.get('messageId'):m for m in publication_response['messages']}
