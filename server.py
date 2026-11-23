@@ -1957,16 +1957,16 @@ class QuranWordProgress:
     def reset(self):
         self.surah = None
         self.ayah = None
-        self.confirmed = {}  # committed positions; ordinary inferred offsets are tagged separately
+        self.confirmed = {}  # (surah, ayah) => indices of observed tokens
         self.last_full_ayah = None
         self.pending_cross_surah = None
-        # Native emission is contiguous. Installed exact-resync paths can publish
-        # sparse located spans; authorized context is explicitly labelled inferred.
-        # Neither path silently treats an omitted prefix as recognized speech.
+        # Only contiguous canonical positions can reach Unity. Future evidence
+        # stays pending until missing earlier words are recognized OR a narrowly
+        # flagged one-word contextual recovery is supported.
         self.last_emitted_offset = {}
         self.pending_observed = {}  # (surah, ayah) -> exact indices observed later
         self.contextual_waw_recovered = {}  # explanation, not acoustic certainty
-        self.contextual_gap_recovered = {}  # authorized display inference, never acoustic proof
+        self.contextual_gap_recovered = {}  # only used by an opt-in unsafe trial
         self.last_context_gap_candidates = []  # reset for each ASR hypothesis
         # Same canonical phrase may occur in different verses (Al-Rahman).
         # Do not recycle one acoustic window as fresh evidence for another.
@@ -3302,28 +3302,9 @@ async def upload_audio_context(
                     # Do not count an unlocated preview as already delivered.
                     current_recognition().word_progress._require_located_publication = prayer_runtime is not None
                     if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
-                        recovery_authorization = None
-                        with getattr(prayer_runtime,'state_lock',nullcontext()):
-                            if (getattr(prayer_runtime,'external_azure',False) and not recovery_used
-                                    and prayer_runtime.machine.state == 'STANDING_RECITATION'
-                                    and prayer_runtime.standing_confidence == 'RECOVERED_FROM_RECITATION'
-                                    and prayer_runtime.quran_origin is not None
-                                    and prayer_runtime.recitation_boundary is not None):
-                                # Bind display-only prefix authority to this already
-                                # recovered occurrence and current primary source.
-                                # Admission/matching are unchanged; no ASR permission,
-                                # movement, count or missing ayah is established here.
-                                recovery_authorization = dict(session_id=session_id,
-                                    generation=prayer_runtime.recitation_generation,
-                                    revision=prayer_runtime.revision,
-                                    stream_identity=prayer_runtime.bridge.identity,
-                                    buffer_epoch=state.context_epoch,
-                                    boundary=prayer_runtime.recitation_boundary,
-                                    capture_start=prayer_runtime.quran_origin+max(0,absolute_base+state.inference_window_start_sample),
-                                    capture_end=prayer_runtime.quran_origin+prayer_runtime.evidence.total)
                         if fresh_prayer_query and current_recognition().word_progress.begin_prayer_occurrence(
                                 fresh_prayer_query,transcription if recovery_used else primary_transcription,
-                                prayer_runtime.recitation_boundary,recovery_authorization=recovery_authorization):
+                                prayer_runtime.recitation_boundary):
                             matching_transcription = fresh_prayer_query
                             prayer_runtime.next_occurrence_pending = False
                         else:
@@ -3354,12 +3335,11 @@ async def upload_audio_context(
                         (m.get("display_mode") == "INCREMENTAL_WORDS" or
                          m.get("decision") == "BASMALA_DISPLAY"))
                 )
-                # Preserve baseline stall accounting: skipped/silent requests
-                # cannot expand the next inference view.
-                state.record_recognition_outcome(new_confirmed_words,
-                    attempted=not azure_nonrecitation and new_rms >= SILENCE_RMS_THRESHOLD)
+                state.record_recognition_outcome(new_confirmed_words)
     
                 with (azure_transaction.finish() if azure_transaction is not None else nullcontext(True)) as azure_valid:
+                    basmala_source_end = ((prayer_runtime.quran_origin + prayer_runtime.evidence.total)
+                        if prayer_runtime is not None and getattr(prayer_runtime, 'quran_origin', None) is not None else None)
                     if not azure_valid:
                         quran_tracking_allowed = False
                         messages = audio_context_hold("AZURE_MOVEMENT_SUPERSEDED", "Quran transaction rolled back after newer movement", primary_transcription)
@@ -3441,6 +3421,12 @@ async def upload_audio_context(
                     # Presentation metadata after ORIGINAL recognition; no tracking mutations.
                     from display_contract import annotate_messages
                     publication_context = registry.find(session_id)
+                    if (getattr(prayer_runtime, 'external_azure', False) and
+                            any(m.get('decision') == 'BASMALA_DISPLAY' for m in prayer_runtime.pending_events)):
+                        # Flush before allocating HTTP display ordinals: an admitted
+                        # Azure opening must precede both state captions and verses.
+                        flush = getattr(prayer_runtime.bridge, 'flush_publication', None)
+                        if flush is not None: flush()
                     annotate_messages(messages, current_recognition(), sequence_number, AYAH_WORDS,
                                       publication_context.broadcast_id if publication_context else None)
                     # Keep response messages/result and matching diagnostics intact. Only
@@ -3472,6 +3458,9 @@ async def upload_audio_context(
                             # order is monotonic. Original matching messages stay intact.
                             for message in messages:
                                 if message.get('safety') == 'SAFE_TO_DISPLAY' and message.get('text'):
+                                    if (getattr(prayer_runtime, 'external_azure', False) and
+                                            not prayer_runtime.admit_quran_display(current_recognition(), message, basmala_source_end)):
+                                        continue
                                     if message.get('surah') not in (None,1) and ameen_presentation:
                                         for phrase in ameen_presentation:
                                             current_recognition().display_sequence+=1;phrase['displaySequence']=current_recognition().display_sequence
@@ -3500,6 +3489,16 @@ async def upload_audio_context(
                     if azure_request_guard is not None: azure_request_guard.publication_started = True
                     publisher.finish(publication_response, session_id, sequence_number, authorization,
                                      selected_mosque_id, request_server_publication, publish_quran, x_quran_session)
+                    if (getattr(prayer_runtime, 'external_azure', False) and
+                            any((m.get('surah'), m.get('ayah')) == (1, 7) and m.get('ayahComplete')
+                                and m.get('publication_owner') == 'server'
+                                for m in publication_response.get('messages', []))):
+                        # The ending must be sent first. Reconsider the ORIGINAL
+                        # Azure interval, not another SDK callback or locator query.
+                        opening = prayer_runtime.resolve_post_fatiha_basmala(current_recognition())
+                        if opening is not None:
+                            prayer_runtime.pending_events.append(opening)
+                            prayer_runtime.bridge.flush_publication()
                     if publication_response is not response_payload and 'publication' in publication_response:
                         response_payload['publication'] = publication_response['publication']
                         published = {m.get('messageId'):m for m in publication_response['messages']}

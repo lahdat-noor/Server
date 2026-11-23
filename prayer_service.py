@@ -11,11 +11,6 @@ class PCMSourceClosed(ValueError):
     """Terminal source closure, not a byte mismatch or a retryable delay."""
 
 class SourceLedger:
-    """Admit ordered PCM and verify that Quran requests use identical bytes.
-    
-        Source admission is not speech recognition or prayer evidence. Absolute
-        sample intervals and sequence identity prevent mismatched providers from
-        describing different audio as one authenticated source."""
     def __init__(self,limit=16000*600,origin=0):
         self.origin=origin
         self.pcm=bytearray();self.frames={};self.next=1;self.condition=Condition();self.limit=limit
@@ -63,11 +58,6 @@ class SourceLedger:
             return not self.failed and (not self.pcm or self.quran_end==target)
 
 class SessionService:
-    """Own one authenticated transport generation and its publication worker.
-    
-        Recognition and synchronization changes wake an independent publisher.
-        Owner/service checks serialize publication and cleanup; successful backend
-        publication does not establish downstream client receipt or rendering."""
     def __init__(self,server,session,authorization,capability,factory,streaming,generation=0):
         self.generation=generation;self.source_bound=generation==0;self.socket_claimed=False
         self.restored=generation==0;self.fresh_quran=False;self.resume_id=None;self.gap_floor=0
@@ -80,6 +70,9 @@ class SessionService:
         if streaming and generation==0:session.prayer.quran_origin=None
         session.prayer.external_publisher=True
         self.bridge.notify=self.wake
+        # HTTP presentation shares owner/state locks with this publisher. Flush
+        # admitted captions before a following verse can overtake their queue.
+        self.bridge.flush_publication=self.publish
         try:self.feeder=AzureSessionInput(self.bridge,factory(Key(*self.bridge.identity)))
         except Exception:
             self.bridge.close();self.state='FAILED';raise
@@ -129,12 +122,6 @@ class SessionService:
             for level,fmt,args in diagnostics:log.log(level,fmt,*args)
 
     def _publish_locked(self, diagnostics):
-        """Publish current events and explicit warning dimensions under ownership.
-        
-                diagnostics receives audit observations. UNKNOWN is not itself an
-                explicit Quran/pipeline warning; UNCERTAIN and UNAVAILABLE are. Prayer
-                uncertainty remains a separate dimension. Silence alone is not fresh
-                contradictory evidence and must not manufacture a Quran warning."""
         p=self.session.prayer
         with self.owner.lock,p.state_lock:
             if self.owner.state!='active' or self.owner.uncertain or self.error:
@@ -223,10 +210,6 @@ class SessionService:
         finally:self.close_done.set()
 
 class PrayerServices:
-    """Coordinate creation and cleanup of authenticated per-session prayer services.
-    
-    The shared recognizer factory is injectable for offline tests. Production SDK
-    startup remains an explicit lifecycle operation, never an import side effect."""
     def __init__(self,server,factory=None,streaming=True):
         self.server=server;self.lock=RLock();self.sessions={};self.failures={};self.streaming=streaming
         self.retired={};self.recovery_gates={} 

@@ -12,6 +12,8 @@ import time
 import logging
 from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands, tasleem_phrase_count
 
+POST_FATIHA_BASMALA_PENDING_SECONDS = 10.0
+
 
 # Conservative invocation syntax, not a memorized supplication script. This is
 # considered only inside an active night prayer, after source admission.
@@ -63,6 +65,109 @@ class AzurePrayerRuntime(PrayerRuntime):
         self.external_publisher=False
         self.ambiguous_cues=[]
         self.ameen=AmeenCoordinator(self)
+        self.post_fatiha_basmala = None
+        self.pending_post_fatiha_basmala = None
+
+    def _basmala_scope(self, session):
+        return (session.session_id, self.bridge.identity if self.bridge else None,
+                self.recitation_generation, self.machine.group_index, self.machine.rakah,
+                self.quran_origin)
+
+    def admit_quran_display(self, session, message, source_end):
+        """Presentation-only arbitration, under the shared publication locks.
+
+        Record committed Fatiha evidence, not an in-flight locator snapshot.
+        Never change tracker state, recitation authority or Quran accounting.
+        """
+        scope = self._basmala_scope(session)
+        slot = self.post_fatiha_basmala
+        if slot is None or slot['scope'] != scope:
+            slot = self.post_fatiha_basmala = dict(scope=scope, end=None, shown=False, following=False)
+        self.retire_post_fatiha_basmala(session)
+        if message.get('decision') == 'BASMALA_DISPLAY':
+            if slot['end'] is not None and not slot['following']:
+                if slot['shown']: return False
+                slot['shown'] = True
+                self.pending_post_fatiha_basmala = None
+        elif (message.get('surah') not in (None, 1) or
+                (slot['end'] is not None and message.get('surah') is None)):
+            # Canonical early text may have no location yet. Once displayed,
+            # even that text must not be preceded by a late opening caption.
+            slot['following'] = True
+            self.pending_post_fatiha_basmala = None
+        elif (message.get('surah'), message.get('ayah')) == (1, 7):
+            if message.get('ayahComplete') and slot['end'] is None:
+                slot['end'] = source_end
+        if message.get('surah') == 1:
+            slot['fatiha_source_end'] = source_end
+        return True
+
+    def retire_post_fatiha_basmala(self, session):
+        candidate = self.pending_post_fatiha_basmala
+        slot = self.post_fatiha_basmala
+        if candidate and (candidate['scope'] != self._basmala_scope(session)
+                or candidate['cue_end'] != self.evidence.last_cue_end
+                or time.monotonic() >= candidate['expires_at']
+                or self.machine.state != 'STANDING_RECITATION'
+                or self.recitation_phase not in ('FATIHA', 'AFTER_FATIHA')
+                or getattr(self, 'transport_gap_pending', False) or not self.quran_healthy()
+                or not slot or slot['shown'] or slot['following']):
+            self.pending_post_fatiha_basmala = None
+
+    def retain_post_fatiha_basmala(self, session, start, end, result_id):
+        """One exact, already source-admitted final; no publication authority yet."""
+        self.retire_post_fatiha_basmala(session)
+        slot = self.post_fatiha_basmala
+        if (not slot or slot['scope'] != self._basmala_scope(session)
+                or slot['end'] is not None or slot['shown'] or slot['following']
+                or self.machine.state != 'STANDING_RECITATION' or self.recitation_phase != 'FATIHA'
+                or self.next_occurrence_pending or self.quran_origin is None
+                or getattr(self, 'transport_gap_pending', False) or not self.quran_healthy()
+                or slot.get('fatiha_source_end') is None
+                or not slot['fatiha_source_end'] < start < end
+                or start < self.evidence.last_cue_end):
+            return False
+        if self.pending_post_fatiha_basmala is None:
+            self.pending_post_fatiha_basmala = dict(scope=self._basmala_scope(session),
+                start=start, end=end, result_id=result_id, cue_end=self.evidence.last_cue_end,
+                expires_at=time.monotonic()+POST_FATIHA_BASMALA_PENDING_SECONDS)
+        return True
+
+    def resolve_post_fatiha_basmala(self, session):
+        """Called only after the Fatiha-ending display has been sent, under locks."""
+        self.retire_post_fatiha_basmala(session)
+        candidate = self.pending_post_fatiha_basmala
+        slot = self.post_fatiha_basmala
+        if not candidate or not slot or slot['end'] is None: return None
+        self.pending_post_fatiha_basmala = None
+        return self.azure_post_fatiha_basmala(session, candidate['start'], candidate['end'], candidate['result_id'])
+
+    def azure_post_fatiha_basmala(self, session, start, end, result_id):
+        """A source-admitted exact final can publish a phrase, never a location."""
+        slot = self.post_fatiha_basmala
+        if (not slot or slot['scope'] != self._basmala_scope(session)
+                or slot['end'] is None or slot['shown'] or slot['following']
+                or self.machine.state != 'STANDING_RECITATION'
+                or self.recitation_phase != 'AFTER_FATIHA'
+                or self.next_occurrence_pending or self.quran_origin is None
+                or getattr(self, 'transport_gap_pending', False) or not self.quran_healthy()
+                or not slot['end'] < start < end
+                or start < self.evidence.last_cue_end):
+            return None
+        # Canonical Quran database text only. No raw callback text on the wire.
+        canonical = ' '.join(session.environment['AYAH_WORDS'][1, 1][1])
+        slot['shown'] = True
+        self.pending_post_fatiha_basmala = None
+        return dict(mode='QURAN', action='SHOW_QURAN', contractVersion=1,
+            displayType='STANDALONE', standaloneType='BASMALA',
+            surah=None, ayah=None, text=canonical, display_text=canonical,
+            canonical_text=canonical, matched_start_word=0, matched_end_word=4,
+            display_mode='FULL_PHRASE', decision='BASMALA_DISPLAY', safety='SAFE_TO_DISPLAY',
+            currentState=self.machine.state,
+            evidence=dict(source='AZURE_CONTINUOUS_ASR', resultId=result_id,
+                sourceSampleStart=start, sourceSampleEnd=end,
+                azureRecognizerEpoch=self.bridge.identity[2],
+                recitationGeneration=self.recitation_generation))
 
     def quran_takbir_expected(self, evidence):
         if (not self.machine.quran_allowed() or evidence['cue']!='TAKBIR'
@@ -155,6 +260,9 @@ class AzurePrayerRuntime(PrayerRuntime):
 
     def confirm_recitation(self, session, messages, markers):
         with self.state_lock:
+            # Retire before fresh Quran evidence can clear a transport-gap flag.
+            # This changes only the pending caption, not recovery authorization.
+            self.retire_post_fatiha_basmala(session)
             events=super().confirm_recitation(session, messages, markers)
             if getattr(self,'transport_gap_pending',False) and self.machine.state=='STANDING_RECITATION':
                 if any(m.get('safety')=='SAFE_TO_DISPLAY' and m.get('text') and m.get('surah') is not None
@@ -165,6 +273,7 @@ class AzurePrayerRuntime(PrayerRuntime):
     def commit_cue(self, evidence):
         # SDK phrase spans are not FastConformer VAD island identities.
         self.evidence.last_cue_end = evidence['sourceSampleEnd']
+        self.pending_post_fatiha_basmala = None
         self.evidence.last_cue = evidence['cue']
         self.utterance.boundary = evidence['sourceSampleEnd']
 
@@ -508,14 +617,6 @@ class AzureCueBridge:
             cue = dict(PHRASES).get(fingerprint[0])
             if self.runtime.context.event_driven and tasleem_phrase_count(r.text):
                 cue = 'TASLEEM'
-            # One exact standalone Latin Takbir alias, after final/source/order
-            # admission. This is not general translation or mixed-script repair.
-            # Keep native result/fingerprint unchanged, retain recognizedText in
-            # evidence, and pass Arabic spokenText through ordinary movement guards.
-            canonical_cue_text = None
-            if cue is None and ' '.join(r.text.strip().rstrip('.!?؟').split()).casefold() == 'allahu akbar':
-                cue = 'TAKBIR'
-                canonical_cue_text = 'الله أكبر'
             # Finals have already passed authenticated source/order/dedup guards.
             # Prayer/Quran classification remains conservative. A suspected cue
             # cannot establish prayer membership or block the independent
@@ -589,9 +690,6 @@ class AzureCueBridge:
                 return decision('DUA_TRANSCRIPT_LIMIT_OR_CONTEXT_MISMATCH')
             if (cue in (None,'DUA','TAHMID') and self.runtime.machine.state=='DUA'
                     and getattr(self.runtime,'dua_transcript',None)):
-                # Keep the baseline Fatiha-only recovery check ahead of the
-                # cumulative-caption fast path. Azure opens a check, not an exit.
-                self.runtime.offer_standing_probe(r.text,start,end,session=self.session,final=True)
                 _,hits=commands(r.text)
                 if any(kind not in ('DUA','TAHMID') for _,_,kind in hits):
                     return decision('DUA_MIXED_MOVEMENT_UNSPLITTABLE')
@@ -616,6 +714,15 @@ class AzureCueBridge:
                 # Quran occurrence validation/publication remains in the HTTP path.
                 p=self.runtime
                 basmala=normalize('\u0628\u0633\u0645 \u0627\u0644\u0644\u0647 \u0627\u0644\u0631\u062d\u0645\u0646 \u0627\u0644\u0631\u062d\u064a\u0645')
+                if fingerprint[0] == basmala:
+                    packet = p.azure_post_fatiha_basmala(self.session, start, end, r.result_id)
+                    if packet is not None:
+                        p.pending_events.append(packet)
+                        notify = getattr(self, 'notify', None)
+                        if notify is not None: notify()
+                        return decision('POST_FATIHA_BASMALA_ADMITTED')
+                    if p.retain_post_fatiha_basmala(self.session, start, end, r.result_id):
+                        return decision('POST_FATIHA_BASMALA_PENDING')
                 if (fingerprint[0]==basmala and (p.next_occurrence_pending
                         or (p.machine.state=='PRAYER_START' and self.session.word_progress.surah is None
                             and not self.session.word_progress.last_emitted_offset))
@@ -634,9 +741,9 @@ class AzureCueBridge:
                             boundary=p.recitation_boundary,resultId=r.result_id,
                             rakah=p.machine.rakah,group=p.machine.group_index)
                     return decision('FATIHA_BASMALA_RETAINED_FOR_QURAN_VALIDATION')
-                self.runtime.offer_standing_probe(r.text,start,end,session=self.session,final=True)
+                self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 return decision('NO_COMPLETE_STANDALONE_CUE')
-            evidence = dict(cue=cue, spokenText=canonical_cue_text or r.text, source='AZURE_CONTINUOUS_ASR',
+            evidence = dict(cue=cue, spokenText=r.text, source='AZURE_CONTINUOUS_ASR',
                 utteranceId='azure:'+r.result_id, sourceSampleStart=start, sourceSampleEnd=end,
                 acousticIslandStart=start, acousticIslandEnd=end,
                 sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND',
@@ -646,8 +753,6 @@ class AzureCueBridge:
                 offsetTicks=r.offset_ticks, durationTicks=r.duration_ticks,
                 sequence_number=self.session.continuous_audio_context.next_sequence-1,
                 callbackIndex=r.callback_index)
-            if canonical_cue_text is not None:
-                evidence['recognizedText'] = r.text
             self.runtime.last_evidence = []
             if opening_segments:
                 # Original final text/timestamps above remain unmodified. Earlier
