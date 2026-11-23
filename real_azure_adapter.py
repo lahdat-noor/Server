@@ -33,6 +33,7 @@ class AzureObservation(Result):
     sdk_session_id: str = ''
     callback_index: int = 0
     native_reason: str = ''
+    no_match: bool = False
 
 
 class RealAzureAdapter:
@@ -156,12 +157,16 @@ class RealAzureAdapter:
             native_json=getattr(native, 'json', None))
         try:
             expected = self.sdk.ResultReason.RecognizedSpeech if final else self.sdk.ResultReason.RecognizingSpeech
-            if native.reason != expected:
-                return  # Preserve NoMatch in the journal, never invent a cue.
+            no_match = final and native.reason == getattr(self.sdk.ResultReason, 'NoMatch', None)
+            if native.reason != expected and not no_match:
+                return
+            if no_match and (not self.session_id or
+                    getattr(event, 'session_id', self.session_id) != self.session_id):
+                return  # Ambiguous SDK-session ownership cannot retract a caption.
             observation = AzureObservation(self.key, native.result_id, text, final,
                 offset, duration, row['unix_ns'], row['monotonic_ns'],
                 row['fed_samples'], getattr(event, 'session_id', self.session_id),
-                row['index'], reason)
+                row['index'], reason, no_match)
             self.callback(observation)
         finally:
             # Deliver evidence before potentially slow console I/O.

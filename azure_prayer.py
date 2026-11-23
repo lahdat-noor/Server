@@ -10,11 +10,11 @@ from threading import RLock, Thread
 import hashlib
 import time
 import logging
-from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands
+from prayer_runtime import PrayerRuntime, normalize, PHRASES, commands, tasleem_phrase_count
 
 
 # Conservative invocation syntax, not a memorized supplication script. This is
-# considered only with supported standing and the explicit Qunoot context policy.
+# considered only inside an active night prayer, after source admission.
 _DUA_REQUESTS = frozenset(('اغفر','ارحم','ارحمنا','ارحمني','اهدنا','اهدني',
     'عافنا','عافني','تولنا','تولني','بارك','قنا','قني','اعنا','اعني',
     'اصلح','ارزقنا','ارزقني','احفظنا','احفظني'))
@@ -46,14 +46,10 @@ class AzureResult:
     offset_ticks: int
     duration_ticks: int
     callback_index: int
+    no_match: bool = False
 
 
 class AzurePrayerRuntime(PrayerRuntime):
-    """Adapt prayer evidence to Azure source clocks and serialized Quran work.
-    
-        Source sample positions are absolute capture coordinates; Quran windows
-        use the current buffer origin. Conversion keeps old audio from satisfying
-        fresh recovery after a transport generation or recitation boundary."""
     external_azure = True
 
     def __init__(self, context):
@@ -82,12 +78,9 @@ class AzurePrayerRuntime(PrayerRuntime):
             for r in self.quran_observations)
 
     def defer_or_apply(self, session, evidence):
-        """Defer ambiguous Quran/cue overlaps until their context is resolvable.
-        
-                evidence is already source-qualified. Quran text containing a command
-                word must not become a physical movement solely because Azure heard
-                that word; final resolution retains the existing overlap safeguards."""
-        if self.ambiguous_cues and evidence['cue'] in ('TASMI','TASLEEM'):
+        if self.ambiguous_cues and (evidence['cue'] in ('TASMI','TASLEEM')
+                or (evidence['cue']=='DUA' and self.context.event_driven
+                    and evidence.get('qunootOpeningSegments'))):
             # Distinctive later evidence recovers CURRENT posture; never replay
             # an ambiguous older Takbir as a fictitious observed Ruku.
             self.azure_decisions.append(dict(resultId=self.ambiguous_cues[0][1].get('resultId'),decision='TAKBIR_RETIRED_BY_DISTINCTIVE_'+evidence['cue']))
@@ -188,13 +181,11 @@ class AzurePrayerRuntime(PrayerRuntime):
 
 
 class AzureCueBridge:
-    """Queue trusted SDK observations and validate them before state mutation.
-    
-        Final standalone cues require the current session, epoch, source interval
-        and admitted PCM. Duplicate and stale observations cannot advance prayer.
-        Callback ingress avoids model/session locks; the worker serializes state
-        and publication ownership so concurrent Quran inference cannot overwrite
-        a newer movement or completed prayer."""
+    """One admitted audio/broadcast/epoch, one bounded worker, explicit closure.
+
+    No automatic reconnect or reset reuse. Admission/auth is the existing server
+    register/context handshake; construction is trusted server-side only.
+    """
     def __init__(self, session, broadcast_id, epoch=None, *, capacity=256, origin=0):
         epoch = session.continuous_audio_context.context_epoch if epoch is None else epoch
         if not isinstance(session.prayer, AzurePrayerRuntime) or epoch < 0 or origin < 0:
@@ -212,8 +203,11 @@ class AzureCueBridge:
         self.pcm_records = {}
         self.finals = {}
         self.partials = {}
+        self.invalidated_partials = set()
+        self.dua_partial_source = None
         self.last_final_end = origin
         self.qunoot_opening_pending = None # One final, confined to this bridge/epoch.
+        self.partial_opening = None
         self.last_callback = 0
         self.closed = False
         self.error = None
@@ -288,7 +282,8 @@ class AzureCueBridge:
             return 'SOURCE_NOT_YET_FED_TO_SDK'
         return self.submit(AzureResult(k.audio_id, str(k.broadcast_id), k.epoch,
             observation.result_id, observation.text, observation.final,
-            observation.offset_ticks, observation.duration_ticks, observation.callback_index))
+            observation.offset_ticks, observation.duration_ticks, observation.callback_index,
+            getattr(observation,'no_match',False)))
 
     def drain(self):
         self.queue.join()
@@ -318,14 +313,74 @@ class AzureCueBridge:
         finally:
             for fmt,args in diagnostics:logging.getLogger('uvicorn.error').info(fmt,*args)
 
+    def _strong_qunoot_opening(self, text):
+        words,hits=commands(text)
+        if any(kind not in ('DUA','TAHMID') for _,_,kind in hits):return False
+        value=normalize(text)
+        strong=(_qunoot_invocation(text) or any(kind=='DUA' and
+            (value==phrase or value.startswith(phrase+' ')) for phrase,kind in PHRASES))
+        if not strong:return False
+        return not (len(words)>=4 and any(tokens[j:j+4]==words[:4]
+            for tokens,*_ in self.session.environment['AYAH_WORDS'].values()
+            for j in range(len(tokens)-3)))
+
+    def _partial_dua(self, r, start, end):
+        p=self.runtime
+        if len(r.text)>65536:return 'DUA_PARTIAL_LIMIT'
+        evidence=dict(cue='DUA_SEGMENT',spokenText=r.text,source='AZURE_CONTINUOUS_ASR',
+            resultId=r.result_id,callbackIndex=r.callback_index,audio_context_epoch=r.epoch,azureRecognizerEpoch=r.epoch,
+            sourceSampleStart=start,sourceSampleEnd=end,recognitionFinal=False,
+            sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND')
+        if not p.context.event_driven or getattr(p,'transport_gap_pending',False):return None
+        if p.machine.state=='DUA' and getattr(p,'dua_transcript',None):
+            _,hits=commands(r.text)
+            if any(kind not in ('DUA','TAHMID') for _,_,kind in hits):return 'DUA_PARTIAL_MIXED_MOVEMENT_HOLD'
+            if not any('\u0600'<=c<='\u06ff' and c.isalpha() for c in r.text):return None
+            t=p.dua_transcript
+            if t['admission_state'] and not self._strong_qunoot_opening(r.text):return 'DUA_PARTIAL_OPENING_REVISION_HOLD'
+            packet=p.dua_partial(self.session,evidence)
+            events=[packet] if packet else []
+        else:
+            # Early admission needs positive posture, not a count/Witr assumption.
+            # Missing both Ruku and rising still uses the stronger existing FINAL path.
+            if (p.machine.state not in ('STANDING_UP','BOWING')
+                    or p.standing_confidence not in ('SUPPORTED','RECOVERED_FROM_TASMI')
+                    or p.context.dua_policy!='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'
+                    or len(normalize(r.text).split())<4 or not self._strong_qunoot_opening(r.text)):
+                self.partial_opening=None
+                return None
+            scope=(p.machine.group_index,p.machine.rakah,p.recitation_generation,p.revision,r.epoch)
+            key=(r.result_id,start,tuple(normalize(r.text).split()[:4]),scope)
+            prior=self.partial_opening
+            if not prior or prior['key']!=key:
+                self.partial_opening=dict(key=key,first_end=end)
+                return 'QUNOOT_PARTIAL_AWAITING_STABILITY'
+            if end-prior['first_end']<3200:return 'QUNOOT_PARTIAL_AWAITING_STABILITY'
+            evidence.update(cue='DUA',qunootProvisional=True,
+                qunootOpeningSegments=[dict(text=r.text,resultId=r.result_id,
+                    sourceSampleStart=start,sourceSampleEnd=end,audio_context_epoch=r.epoch)],
+                acousticIslandStart=start,acousticIslandEnd=end)
+            events=p.defer_or_apply(self.session,evidence)
+            if events:p.revision+=1 # Invalidate concurrent Quran before publication.
+            self.partial_opening=None
+        # Match the FINAL path's source diagnostics: SDK intervals are not VAD
+        # islands, and their admission clock is the PCM ledger, not the HTTP buffer.
+        evidence.update(uploadedSampleStart=self.origin,uploadedSampleEnd=self.fed)
+        evidence.pop('speechEnergyThreshold',None)
+        for row in p.last_evidence:
+            if row.get('resultId')==r.result_id:
+                row.update(uploadedSampleStart=self.origin,uploadedSampleEnd=self.fed)
+                row.pop('speechEnergyThreshold',None)
+        p.pending_events.extend(events)
+        if events:
+            self.dua_partial_source=((r.epoch,r.result_id,start),r.offset_ticks,r.offset_ticks+r.duration_ticks)
+            notify=getattr(self,'notify',None)
+            if notify is not None:notify()
+            return 'DUA_PROVISIONAL_SNAPSHOT'
+        return 'DUA_PARTIAL_HELD'
+
     def _process_locked(self, r, diagnostics):
         # Waiting for Quran/publication state must not hold PCM admission's lock.
-        """Validate an SDK result and apply only context-supported fresh evidence.
-        
-                r contains source metadata and text, not client-authoritative movement.
-                diagnostics collects observations outside critical publication work.
-                Qunoot and Tilawah retain explicit context policies; Tasmi uses the
-                shared posture-recovery mechanism rather than a Tilawah exception."""
         with self.owner.lock, self.runtime.state_lock, self.lock:
             before_state=self.runtime.machine.state
             transcript_eligible = False
@@ -352,7 +407,8 @@ class AzureCueBridge:
                         p.pending_events.append(packet)
                         notify = getattr(self, 'notify', None)
                         if notify is not None: notify()
-                if code!='PARTIAL_ONLY':
+                # High-rate provisional revisions never add speech-content logs.
+                if getattr(r,'final',False):
                     offset=getattr(r,'offset_ticks',None);duration=getattr(r,'duration_ticks',None)
                     source_start=self.origin+offset*16000//10000000 if type(offset) is int else None
                     source_end=self.origin+((offset+duration)*16000+9999999)//10000000 if type(offset) is int and type(duration) is int else None
@@ -385,12 +441,45 @@ class AzureCueBridge:
             if r.callback_index <= self.last_callback:
                 return decision('CALLBACK_ORDER')
             self.last_callback = r.callback_index
+            key=(r.epoch,r.result_id,start)
+            if r.no_match:
+                t=getattr(self.runtime,'dua_transcript',None)
+                if (not r.final or not t or not t['provisional'] or
+                        t['provisional_key']!=key or end<t['partial_end'] or
+                        self.dua_partial_source is None or self.dua_partial_source[0]!=key or
+                        r.offset_ticks!=self.dua_partial_source[1] or
+                        r.offset_ticks+r.duration_ticks<self.dua_partial_source[2]):
+                    return decision('NOMATCH_UNRELATED_OR_AMBIGUOUS')
+                if len(self.invalidated_partials)>=8192 or len(self.runtime.pending_events)>=256:
+                    self.error='AZURE_SESSION_EVIDENCE_LIMIT';return decision(self.error)
+                # NoMatch is not an accepted final or prayer movement. Keep
+                # confirmed text/state and allow a later valid final to reconcile.
+                packet=self.runtime.invalidate_dua_provisional(self.session,dict(
+                    source='AZURE_CONTINUOUS_ASR',spokenText='',resultId=r.result_id,
+                    audio_context_epoch=r.epoch,azureRecognizerEpoch=r.epoch,
+                    sourceSampleStart=start,sourceSampleEnd=end))
+                if packet is None:return decision('NOMATCH_NO_PROVISIONAL')
+                self.invalidated_partials.add(key)
+                self.runtime.pending_events.append(packet)
+                self.runtime.revision+=1
+                notify=getattr(self,'notify',None)
+                if notify is not None:notify()
+                return decision('NOMATCH_PROVISIONAL_INVALIDATED')
             if not r.final:
+                if key in self.invalidated_partials:return decision('INVALIDATED_PARTIAL')
+                if start<self.last_final_end:return decision('OVERLAPPING_OR_LATE_PARTIAL')
+                t=getattr(self.runtime,'dua_transcript',None)
+                same_provisional=t and t['provisional_key']==(r.epoch,r.result_id,start)
+                if start<self.runtime.evidence.last_cue_end and not same_provisional:
+                    return decision('PARTIAL_BEFORE_MOVEMENT_BOUNDARY')
+                if self.partials.get(r.result_id)==fingerprint:return decision('DUPLICATE_PARTIAL')
+                if len(self.runtime.pending_events)>=256:
+                    self.error='AZURE_SESSION_EVIDENCE_LIMIT';return decision(self.error)
                 self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 self.partials[r.result_id] = fingerprint
                 while len(self.partials) > 256:
                     self.partials.pop(next(iter(self.partials)))
-                return decision('PARTIAL_ONLY')
+                return decision(self._partial_dua(r,start,end) or 'PARTIAL_ONLY')
             if len(self.finals) >= 8192 or len(self.runtime.pending_events) >= 256:
                 self.error = 'AZURE_SESSION_EVIDENCE_LIMIT'
                 return decision(self.error)
@@ -402,11 +491,23 @@ class AzureCueBridge:
             # save an old invalid Takbir to apply after a later state change.
             previous_final_end=self.last_final_end
             self.last_final_end = end
+            t=getattr(self.runtime,'dua_transcript',None)
+            if (t and t['admission_state'] and r.text.strip() and not self._strong_qunoot_opening(r.text)):
+                revoked=self.runtime.discard_dua_provisional(self.session,dict(
+                    source='AZURE_CONTINUOUS_ASR',spokenText='',audio_context_epoch=r.epoch,azureRecognizerEpoch=r.epoch,
+                    sourceSampleStart=start,sourceSampleEnd=end,resultId=r.result_id))
+                if revoked:
+                    self.runtime.pending_events.append(revoked)
+                    self.runtime.revision+=1
+                    notify=getattr(self,'notify',None)
+                    if notify is not None:notify()
             transcript_eligible = bool(r.text.strip())
             pending=self.qunoot_opening_pending
             self.qunoot_opening_pending=None # Only the immediately following final may complete it.
             opening_segments=None
             cue = dict(PHRASES).get(fingerprint[0])
+            if self.runtime.context.event_driven and tasleem_phrase_count(r.text):
+                cue = 'TASLEEM'
             # One exact standalone Latin Takbir alias, after final/source/order
             # admission. This is not general translation or mixed-script repair.
             # Keep native result/fingerprint unchanged, retain recognizedText in
@@ -420,10 +521,6 @@ class AzureCueBridge:
             # cannot establish prayer membership or block the independent
             # pre/post-prayer transcript below; captions never validate Quran.
             p = self.runtime
-            if p.machine.state=='DUA':
-                # A new Fatiha opening may contradict standing Qunoot. Ordinary
-                # invocations/Quran quotations still follow the Dua transcript.
-                p.offer_standing_probe(r.text,start,end,session=self.session,final=True)
             if p.machine.state in ('OFFLINE','ALIGNING_ROWS','PRAYER_COMPLETE','GROUP_COMPLETE'):
                 _, speech_hits = commands(r.text)
                 words = fingerprint[0].split()
@@ -455,27 +552,13 @@ class AzureCueBridge:
                         notify = getattr(self, 'notify', None)
                         if notify is not None: notify()
                         return decision('GENERAL_SPEECH_FINAL_SEGMENT')
-            if cue=='TASLEEM' and fingerprint[0] not in ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'):
+            if cue=='TASLEEM' and not (self.runtime.context.event_driven and tasleem_phrase_count(r.text)) and fingerprint[0] not in ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'):
                 return decision('TASLEEM_REQUIRES_COMPLETE_PHRASE')
-            # Explicit scheduled post-ruku Witr opening may continue into the
-            # same final. Never split mixed movement commands without timings.
-            if (cue is None and self.runtime.machine.state in ('STANDING_UP','BOWING')
-                    and self.runtime.machine.group.section=='witr'
-                    and self.runtime.machine.rakah==self.runtime.machine.group.count
-                    and self.runtime.rakah_confidence=='SUPPORTED'
-                    and self.runtime.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'):
-                words,hits=commands(r.text)
-                if (any(kind=='DUA' and fingerprint[0].startswith(phrase+' ') for phrase,kind in PHRASES)
-                        and all(kind in ('DUA','TAHMID') for _,_,kind in hits)):
-                    cue='DUA'
             p=self.runtime
             opening_scope=(p.machine.group_index,p.machine.rakah,p.recitation_generation,p.revision)
-            contextual_entry=(p.context.prayer_name in ('Taraweeh','Qiyam')
-                and p.machine.state=='STANDING_UP' and p.standing_confidence=='SUPPORTED'
-                and ((p.context.open_ended and p.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE')
-                    or (not p.context.open_ended and p.rakah_confidence=='SUPPORTED' and p.machine.group.section=='witr'
-                        and p.machine.rakah==p.machine.group.count
-                        and p.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'))
+            contextual_entry=(p.context.event_driven
+                and p.machine.state in ('STANDING_UP','BOWING','PRAYER_START','STANDING_RECITATION')
+                and p.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'
                 and not getattr(p,'transport_gap_pending',False))
             if contextual_entry and cue in (None,'DUA'):
                 _,hits=commands(r.text)
@@ -486,7 +569,15 @@ class AzureCueBridge:
                         and pending['segment']['sourceSampleEnd']==previous_final_end)
                     combined=(pending['segment']['text'].strip()+' '+r.text.strip()) if retained else r.text
                     explicit=any(kind=='DUA' and normalize(r.text).startswith(phrase+' ') for phrase,kind in PHRASES)
-                    if explicit or _qunoot_invocation(r.text) or (retained and _qunoot_invocation(combined)) or cue=='DUA':
+                    strong=explicit or _qunoot_invocation(r.text) or (retained and _qunoot_invocation(combined)) or cue=='DUA'
+                    # Quran containing a supplication is still Quran. In particular,
+                    # a canonical opening cannot be reclassified by a missed posture.
+                    words=normalize(combined).split()
+                    quran_opening=(len(words)>=4 and any(
+                        tokens[j:j+4]==words[:4]
+                        for tokens,*_ in self.session.environment['AYAH_WORDS'].values()
+                        for j in range(len(tokens)-3))) if strong else False
+                    if strong and not quran_opening:
                         cue='DUA'
                         opening_segments=([pending['segment']] if retained else [])+[current]
                     elif len(r.text)<=512 and _incomplete_qunoot_invocation(r.text):
@@ -498,6 +589,9 @@ class AzureCueBridge:
                 return decision('DUA_TRANSCRIPT_LIMIT_OR_CONTEXT_MISMATCH')
             if (cue in (None,'DUA','TAHMID') and self.runtime.machine.state=='DUA'
                     and getattr(self.runtime,'dua_transcript',None)):
+                # Keep the baseline Fatiha-only recovery check ahead of the
+                # cumulative-caption fast path. Azure opens a check, not an exit.
+                self.runtime.offer_standing_probe(r.text,start,end,session=self.session,final=True)
                 _,hits=commands(r.text)
                 if any(kind not in ('DUA','TAHMID') for _,_,kind in hits):
                     return decision('DUA_MIXED_MOVEMENT_UNSPLITTABLE')
@@ -507,6 +601,8 @@ class AzureCueBridge:
                     sourceSampleStart=start,sourceSampleEnd=end,session_id=r.session_id,
                     broadcastSessionId=r.broadcast_id,audio_context_epoch=r.epoch,
                     resultId=r.result_id,callbackIndex=r.callback_index,
+                    recognitionFinal=True,
+                    azureRecognizerEpoch=r.epoch,
                     sourceBoundaryKind='AZURE_SDK_ESTIMATED_PHRASE_NOT_VAD_ISLAND',
                     decision='DUA_FINAL_TRANSCRIPT_SEGMENT')
                 packet=self.runtime.dua_segment(self.session,evidence)

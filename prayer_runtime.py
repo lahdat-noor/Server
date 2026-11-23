@@ -27,6 +27,15 @@ def azure_caption_text(text):
     return text.rstrip('؟?. \t\r\n')
 
 
+def tasleem_phrase_count(text):
+    """Only complete endings, optionally a pair; never a greeting/substring."""
+    value = normalize(text)
+    endings = ('السلام عليكم ورحمة الله', 'السلام عليكم ورحمة الله وبركاته')
+    if value in endings:
+        return 1
+    return 2 if any(value == a + ' ' + b for a in endings for b in endings) else 0
+
+
 PHRASES = (
     ('سمع الله لمن حمده ربنا ولك الحمد', 'TASMI'),
     ('السلام عليكم ورحمة الله وبركاته', 'TASLEEM'),
@@ -161,22 +170,22 @@ class RollingEvidence:
 
 @dataclass
 class PrayerMachine:
-    """Apply context-supported posture transitions without performing recognition.
-    
-    PrayerRuntime supplies source-qualified evidence and tracks independent
-    count confidence. A plausible posture must not certify unobserved rakahs."""
     context: object
     state: str = 'OFFLINE'
     group_index: int = 0
     rakah: int = 0
     marker: object = None
     completed_rakahs: int = 0 # Current open group, not an assumed target length.
+    next_group_index: object = None # Reserved exactly once by night-prayer Tasleem.
 
     @property
     def group(self):
         if self.context.open_ended:
             from prayer_context import Group
             return Group(f'open-{self.group_index+1}', 'unclassified', None)
+        if self.context.event_driven and self.group_index >= len(self.context.groups):
+            from prayer_context import Group
+            return Group(f'night-{self.group_index+1}', 'unclassified', None)
         return self.context.groups[self.group_index]
 
     def quran_allowed(self):
@@ -192,19 +201,20 @@ class PrayerMachine:
             self.state = 'STANDING_RECITATION'
         elif cue == 'TASMI' and old in ('BOWING', 'TILAWAH_PENDING', 'PRAYER_START', 'STANDING_RECITATION'):
             self.state, self.marker = 'STANDING_UP', None
-        elif (cue == 'DUA' and old == 'STANDING_UP' and
-                ((self.context.open_ended and self.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE')
-                 or (not self.context.open_ended and self.group.section == 'witr' and self.rakah == self.group.count and self.context.dua_policy != 'DISABLED'))):
+        elif (cue == 'DUA' and old == 'STANDING_UP' and self.context.event_driven
+                and self.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'):
             self.state = 'DUA'
         elif cue == 'SUJUD_DHIKR' and old == 'TILAWAH_PENDING':
             self.state = 'TILAWAH_SUJUD'
         elif cue == 'TASLEEM' and old == 'FINAL_TASHAHHUD':
-            self.state = 'PRAYER_COMPLETE' if not self.context.open_ended and self.group_index + 1 == len(self.context.groups) else 'GROUP_COMPLETE'
+            self.state = 'PRAYER_COMPLETE' if not self.context.event_driven and self.group_index + 1 == len(self.context.groups) else 'GROUP_COMPLETE'
+            if self.context.event_driven:self.next_group_index=self.group_index+1
         elif cue == 'TAKBIR':
             if old in ('OFFLINE', 'ALIGNING_ROWS'):
                 self.rakah, self.state = 1, 'PRAYER_START'
             elif old == 'GROUP_COMPLETE':
-                self.group_index += 1
+                self.group_index = self.next_group_index if self.next_group_index is not None else self.group_index + 1
+                self.next_group_index = None
                 self.completed_rakahs = 0
                 self.rakah, self.state = 1, 'PRAYER_START'
             elif old in ('PRAYER_START', 'STANDING_RECITATION'):
@@ -225,7 +235,7 @@ class PrayerMachine:
                 kernel._advance(GP1Cue.TAKBIR)
                 self.state = kernel.state.value
             elif old == 'SUJUD_SECOND':
-                if self.context.open_ended:
+                if self.group.count is None:
                     # This Takbir does not distinguish sitting from rising.
                     self.state = 'POST_SUJUD_UNCERTAIN'
                 elif self.rakah == self.group.count:
@@ -238,10 +248,13 @@ class PrayerMachine:
             elif old == 'MIDDLE_TASHAHHUD':
                 self.rakah += 1
                 self.state = 'PRAYER_START'
-            elif old == 'TILAWAH_SUJUD' or (old == 'TILAWAH_PENDING' and self.marker
-                    and self.context.tilawah_policy != 'DISABLED'):
-                # Marker plus two distinct source-confirmed Takbirs supports
-                # return without requiring audible prostration dhikr.
+            elif old == 'FINAL_TASHAHHUD' and self.context.event_driven:
+                # The plan predicts sitting, but only a Tasleem ends this group.
+                # A further Takbir is ambiguous; existing Quran recovery resolves it.
+                self.state = 'POST_SUJUD_UNCERTAIN'
+            elif old == 'TILAWAH_SUJUD':
+                # A bare second Takbir cannot resolve pending Ruku/Sujud ambiguity.
+                # Confirmed prostration or existing Quran recovery establishes return.
                 self.state, self.marker = 'STANDING_RECITATION', None
             else:
                 return 'INVALID_PREDECESSOR'
@@ -249,18 +262,12 @@ class PrayerMachine:
                 self.marker = None
         else:
             return 'INVALID_PREDECESSOR'
-        if self.context.open_ended and old=='SITTING_BETWEEN' and self.state=='SUJUD_SECOND':
+        if self.context.event_driven and old=='SITTING_BETWEEN' and self.state=='SUJUD_SECOND':
             self.completed_rakahs=self.rakah
         return 'TRANSITION' if self.state != old else 'STATE_HOLD'
 
 
 class PrayerRuntime:
-    """Coordinate session-local prayer evidence, canonical Quran recovery and events.
-    
-        Posture, rakah confidence and Quran position are separate facts. Strong
-        evidence may repair posture without proving a missed movement sequence.
-        Callers serialize mutations with state_lock; publication remains owned by
-        the authenticated service rather than this state adapter."""
     def __init__(self, context):
         self.context = context
         self.machine = PrayerMachine(context)
@@ -278,7 +285,7 @@ class PrayerRuntime:
         self.recitation_generation=0
         self.standing_confidence='UNKNOWN'
         self.rakah_confidence='SUPPORTED'
-        if context.open_ended:self.observed_rakah_total=0
+        if context.event_driven:self.observed_rakah_total=0
         self.standing_probe=None
         self.recovery_log=[]
         self.weak_quran_updates=0
@@ -445,9 +452,10 @@ class PrayerRuntime:
         next_count=bool(not tilawah and fatiha and self.rakah_confidence=='SUPPORTED' and boundary
             and boundary==dict(state=before,rakah=self.machine.rakah,group=self.machine.group_index,
                 generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
-            and ((self.context.open_ended and before in ('SUJUD_SECOND','POST_SUJUD_UNCERTAIN')
+            and ((self.context.event_driven and before in ('SUJUD_SECOND','POST_SUJUD_UNCERTAIN','FINAL_TASHAHHUD')
                   and self.machine.completed_rakahs==self.machine.rakah)
                  or (not self.context.open_ended and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD')
+                     and self.machine.group.count is not None
                      and self.machine.rakah<self.machine.group.count)))
         if next_count:self.machine.rakah+=1
         self.machine.state='STANDING_RECITATION'
@@ -547,13 +555,6 @@ class PrayerRuntime:
         return self.apply_cues(session, cues, upload_start)
 
     def apply_cues(self, session, cues, upload_start):
-        """Apply source-qualified cues while preserving independent count evidence.
-        
-                session owns the canonical trackers; cues carry utterance/source spans
-                and upload_start anchors their audio interval. Tasmi can repair standing
-                posture and clear a mistaken Tilawah interpretation. Generic Takbir,
-                dhikr and supplication are deliberately weaker evidence. Existing
-                predecessor/count checks prevent unsupported movement reconstruction."""
         self.last_evidence = []
         events = []
         for evidence in cues:
@@ -571,11 +572,13 @@ class PrayerRuntime:
                 reason = 'OPENING_REQUIRES_STANDALONE_TAKBIR'
             elif (evidence['cue']=='TASLEEM' and before in ('GROUP_COMPLETE','PRAYER_COMPLETE')
                     and (evidence.get('source')!='AZURE_CONTINUOUS_ASR' or normalize(opening_text) in
-                         ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته'))
+                         ('السلام عليكم ورحمة الله','السلام عليكم ورحمة الله وبركاته') or
+                         (self.context.event_driven and tasleem_phrase_count(opening_text)))
                     and self.tasleem_phrases.get(self.machine.group_index,(None,0))[1]==1
                     and evidence.get('sourceSampleStart',evidence['acousticIslandStart'])>=self.tasleem_phrases[self.machine.group_index][0]):
                 reason='SUPPLEMENTARY_SPOKEN_TASLEEM'
             elif (evidence['cue']=='TASLEEM' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
+                    and not (self.context.event_driven and tasleem_phrase_count(opening_text))
                     and normalize(opening_text) not in ('السلام عليكم ورحمة الله',
                                                        'السلام عليكم ورحمة الله وبركاته')):
                 reason='TASLEEM_REQUIRES_COMPLETE_PHRASE'
@@ -587,9 +590,11 @@ class PrayerRuntime:
                     ((not self.context.open_ended and before=='FINAL_TASHAHHUD') or
                      (self.context.open_ended and before in ('SUJUD_SECOND','POST_SUJUD_UNCERTAIN')
                       and self.machine.completed_rakahs==self.machine.rakah and self.machine.rakah>=1)))
-                self.machine.state=('PRAYER_COMPLETE' if not self.context.open_ended and self.machine.group_index+1==len(self.context.groups)
+                self.machine.state=('PRAYER_COMPLETE' if not self.context.event_driven and self.machine.group_index+1==len(self.context.groups)
                                     else 'GROUP_COMPLETE')
                 self.machine.marker=None
+                if self.context.event_driven:
+                    self.machine.next_group_index=self.machine.group_index+1
                 reason='TRANSITION' if normal else 'RECOVERED_FROM_TASLEEM'
                 if not normal:
                     self.rakah_confidence='UNCERTAIN'
@@ -602,6 +607,11 @@ class PrayerRuntime:
                 # first rakah; it does not repair the previous group's history.
                 self.rakah_confidence='SUPPORTED'
                 reason=self.machine.apply(evidence['cue'])
+                self.machine.marker=None
+                self.standing_probe=None
+                self.known_standing_boundary=None
+                # Per-group rakah state resets above; the observed total remains
+                # cumulative (or unknown) across groups, as in the baseline.
             elif (evidence['cue']=='TASMI' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
                     and before not in ('OFFLINE','ALIGNING_ROWS','GROUP_COMPLETE','PRAYER_COMPLETE')):
                 if before=='STANDING_UP':
@@ -614,20 +624,19 @@ class PrayerRuntime:
                     if reason=='RECOVERED_FROM_TASMI':
                         evidence['recovery']=dict(reason='RUKU_CUE_NOT_OBSERVED' if before in ('PRAYER_START','STANDING_RECITATION') else 'INTERMEDIATE_MOVEMENTS_NOT_OBSERVED',
                             previousState=before,establishedState='STANDING_UP',retroactiveEvents=[])
-            elif evidence['cue']=='DUA' and self.context.open_ended:
-                reason=(self.machine.apply('DUA') if before=='STANDING_UP'
-                    and self.standing_confidence=='SUPPORTED'
+            elif evidence['cue']=='DUA' and self.context.event_driven:
+                admitted=(evidence.get('source')=='AZURE_CONTINUOUS_ASR'
+                    and evidence.get('qunootOpeningSegments')
+                    and before in ('STANDING_UP','BOWING','PRAYER_START','STANDING_RECITATION')
                     and not getattr(self,'transport_gap_pending',False)
-                    and self.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'
-                    else 'CONTEXTUAL_DUA_REQUIRES_SUPPORTED_POST_RUKU')
-            elif (evidence['cue']=='DUA' and evidence.get('source')=='AZURE_CONTINUOUS_ASR'
-                    and before=='BOWING' and self.rakah_confidence=='SUPPORTED'
-                    and self.machine.group.section=='witr' and self.machine.rakah==self.machine.group.count
-                    and self.context.dua_policy=='WITR_POST_RUKU_EXPLICIT_PHRASE'):
-                self.machine.state='DUA'
-                reason='RECOVERED_FROM_DUA'
-                evidence['recovery']=dict(reason='POST_RUKU_DUA_WITH_RISING_CUE_NOT_OBSERVED',
-                    previousState=before,establishedState='DUA',retroactiveEvents=[])
+                    and self.context.dua_policy=='CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE')
+                if admitted:
+                    self.machine.state='DUA'
+                    reason='TRANSITION' if before=='STANDING_UP' else 'RECOVERED_FROM_DUA'
+                    if reason=='RECOVERED_FROM_DUA':
+                        evidence['recovery']=dict(reason='STRONG_NIGHT_QUNOOT_OPENING',
+                            previousState=before,establishedState='DUA',retroactiveEvents=[])
+                else:reason='CONTEXTUAL_DUA_REQUIRES_SUPPORTED_OPENING'
             elif evidence['cue']=='DUA' and self.rakah_confidence!='SUPPORTED':
                 reason='DUA_REQUIRES_SUPPORTED_RAKAH'
             elif before=='DUA' and (evidence['cue']=='SUJUD_DHIKR' or
@@ -638,7 +647,7 @@ class PrayerRuntime:
             elif before=='DUA' and evidence['cue']=='TASLEEM' and self.standing_confidence=='UNCERTAIN':
                 self.machine.state='TASLEEM_OBSERVED';reason='TRANSITION'
             elif evidence['cue']=='TAKBIR' and before=='TILAWAH_PENDING':
-                reason=self.machine.apply(evidence['cue']) if self.machine.marker and self.context.tilawah_policy!='DISABLED' else 'AMBIGUOUS_POSTURE_CUE_OBSERVED'
+                reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
             elif evidence['cue']=='TASMI' and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN'):
                 # A distinctive current rising phrase may recover posture even
                 # when both standing and bowing cues were lost. Never count a
@@ -660,7 +669,7 @@ class PrayerRuntime:
                 reason='AMBIGUOUS_POSTURE_CUE_OBSERVED' # no invented posture/count
             else:
                 reason = self.machine.apply(evidence['cue'])
-            if self.context.open_ended:
+            if self.context.event_driven:
                 if reason=='RECOVERED_FROM_TASLEEM' or self.rakah_confidence!='SUPPORTED':
                     self.observed_rakah_total=None
                 if (before=='SITTING_BETWEEN' and self.machine.state=='SUJUD_SECOND'
@@ -679,8 +688,6 @@ class PrayerRuntime:
                 evidence['supplementarySpokenTasleem']=True
                 self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],2)
                 if self.machine.state=='GROUP_COMPLETE':
-                    # Two source-distinct endings close this prayer, not the
-                    # broadcast. Allow speech until the next group's Takbir.
                     self.speech_completed_group=self.machine.group.identity
                     self.speech_post_floor=evidence['sourceSampleEnd']
                     self.speech_post_blocked=False
@@ -721,11 +728,16 @@ class PrayerRuntime:
                     evidence.update(rakahConfidence=self.rakah_confidence,lastConfirmedRakah=self.machine.rakah,postureConfidence=self.standing_confidence)
                 self.commit_cue(evidence)
                 if evidence['cue']=='TASLEEM' and self.machine.state in ('GROUP_COMPLETE','PRAYER_COMPLETE'):
-                    self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],1)
+                    self.tasleem_phrases[self.machine.group_index]=(evidence['acousticIslandEnd'],
+                        tasleem_phrase_count(opening_text) if self.context.event_driven else 1)
+                    if self.machine.state=='GROUP_COMPLETE' and self.tasleem_phrases[self.machine.group_index][1]>=2:
+                        self.speech_completed_group=self.machine.group.identity
+                        self.speech_post_floor=evidence['sourceSampleEnd']
+                        self.speech_post_blocked=False
                 self.known_standing_boundary=(dict(state=self.machine.state,rakah=self.machine.rakah,
                     group=self.machine.group_index,generation=self.recitation_generation,source_end=self.evidence.last_cue_end)
                     if (self.machine.state in ('SUJUD_SECOND','MIDDLE_TASHAHHUD')
-                        or self.context.open_ended and self.machine.state=='POST_SUJUD_UNCERTAIN')
+                        or self.context.event_driven and self.machine.state in ('POST_SUJUD_UNCERTAIN','FINAL_TASHAHHUD'))
                     and self.rakah_confidence=='SUPPORTED' else None)
                 if self.standing_probe is not None and self.standing_probe['start']<evidence['acousticIslandEnd']:
                     self.standing_probe=None # common path: Azure overrides commit_cue
@@ -741,11 +753,6 @@ class PrayerRuntime:
         self.utterance.commit(self.evidence, evidence)
 
     def note_quran_result(self, session, raw, messages):
-        """Update Quran support from current tracker evidence and fresh voiced input.
-        
-        Canonical output and exact new-audio repeats can resolve position doubt.
-        Silence or gated processing is not a failed Quran observation. Posture and
-        count confidence remain separate from the Quran-position dimension."""
         total=self.evidence.total;previous=self.quran_activity_total
         self.quran_activity_total=total
         # New admitted voiced samples, not an old rolling hypothesis or elapsed
@@ -896,11 +903,6 @@ class PrayerRuntime:
         return events + self.confirm_recitation(session,messages,markers)
 
     def event(self, session, before, evidence):
-        """Build a cue event and maintain session-owned DUA and speech transcript exits.
-        
-        Only admitted evidence can supply displayed spoken text. A DUA exit carries
-        the original transcript identity even when recovery has no replacement words;
-        publication ordering is assigned later under the existing session locks."""
         state = self.machine.state
         text = evidence.get('spokenText', '') if evidence.get('source') in ('PRIMARY_ASR', 'FASTCONFORMER_UTTERANCE_ASR', 'AZURE_CONTINUOUS_ASR') else ''
         if evidence.get('source') == 'AZURE_CONTINUOUS_ASR':
@@ -921,6 +923,8 @@ class PrayerRuntime:
         if self.context.open_ended:
             packet.update(structureMode='OPEN_ENDED',groupType='UNCLASSIFIED',
                 observedRakahTotal=self.observed_rakah_total,rakahConfidence=self.rakah_confidence)
+        if self.context.event_driven and state=='GROUP_COMPLETE':
+            packet['nextGroupIndex']=(self.machine.next_group_index if self.machine.next_group_index is not None else self.machine.group_index+1)+1
         # Session-owned transcript survives authenticated transport replacement.
         # Only an actually accepted DUA entry opens it; observations cannot.
         if state == 'DUA' and before != 'DUA' and evidence.get('cue') == 'DUA':
@@ -931,7 +935,13 @@ class PrayerRuntime:
             packet['text'] = text
             self.dua_transcript = dict(
                 identity=f'{session.session_id}:dua:{self.machine.group_index}:{self.recitation_generation}:{evidence["sourceSampleStart"]}',
-                index=0, text=text, group=self.machine.group_index, rakah=self.machine.rakah)
+                index=0, text=text, group=self.machine.group_index, rakah=self.machine.rakah,
+                confirmed='' if evidence.get('qunootProvisional') else text,
+                provisional=text if evidence.get('qunootProvisional') else '',
+                provisional_key=(evidence.get('azureRecognizerEpoch',evidence['audio_context_epoch']),evidence.get('resultId'),evidence['sourceSampleStart'])
+                    if evidence.get('qunootProvisional') else None,
+                partial_end=evidence['sourceSampleEnd'], publish_end=evidence['sourceSampleEnd'],
+                admission_state=before if evidence.get('qunootProvisional') else None)
             packet.update(duaTranscriptPhase='START')
         elif before == 'DUA' and state != 'DUA' and getattr(self, 'dua_transcript', None):
             packet.update(duaTranscriptId=self.dua_transcript['identity'],
@@ -941,6 +951,7 @@ class PrayerRuntime:
             packet.update(duaTranscriptId=self.dua_transcript['identity'], duaSegmentIndex=0,
                           presentationLayer='DUA_TRANSCRIPT', durationMs=0,
                           clearPolicy='CONFIRMED_DUA_EXIT')
+            self._dua_snapshot(packet, evidence)
         speech = getattr(self, 'speech_transcript', None)
         if speech:
             packet.update(speechTranscriptId=speech['identity'],
@@ -954,12 +965,6 @@ class PrayerRuntime:
     def confirm_general_speech_completion(self, session, group_id, revision, generation, service):
         # Authenticated caller holds owner/state locks. This is presentation
         # intent only: never manufacture prayer completion or alter counts.
-        """Commit post-group General Speech only for the same live completion.
-        
-                The group, revision, service and generation arguments bind delayed
-                recognition to its original completed group. A later opening or source
-                replacement must invalidate it rather than reopen stale captions or
-                erase the new prayer. First-valid-Tasleem completion is preserved."""
         if (not self.context.open_ended or self.machine.state != 'GROUP_COMPLETE'
                 or group_id != self.machine.group.identity or type(revision) is not int
                 or revision != self.revision or generation != service.generation
@@ -979,11 +984,6 @@ class PrayerRuntime:
                     sourceSampleFloor=self.speech_post_floor)
 
     def general_speech_segment(self, session, evidence):
-        """Return an authoritative cumulative snapshot only at supported speech boundaries.
-        
-        Active-prayer speech is not General Speech. Completion and source floors
-        prevent old recognition from crossing a group boundary. Unity owns the local
-        inactivity timeout; backend accumulation is not an audio-activity timer."""
         state = self.machine.state
         if state in ('OFFLINE', 'ALIGNING_ROWS') and not getattr(self, 'speech_pre_blocked', False):
             phase, floor = 'PRE_PRAYER', -1
@@ -1018,21 +1018,25 @@ class PrayerRuntime:
     def dua_segment(self, session, evidence):
         # Caller holds the existing state/publication locks, after source/dedup
         # validation. Never infer words or advance the Quran/prayer machine.
-        """Extend the current group/rakah-owned DUA transcript from admitted evidence.
-        
-        The caller has already checked source freshness and duplicates under locks.
-        Budget exhaustion retains confirmed text; it neither advances prayer posture
-        nor grants Quran authority to a quotation inside Qunoot."""
         transcript = getattr(self, 'dua_transcript', None)
         if (not transcript or self.machine.state != 'DUA'
                 or transcript['group'] != self.machine.group_index
                 or transcript['rakah'] != self.machine.rakah):
             return None
         segment = azure_caption_text(evidence['spokenText']) if evidence.get('source') == 'AZURE_CONTINUOUS_ASR' else evidence['spokenText']
-        text = (transcript['text'] + ' ' + segment.strip()).strip()
+        confirmed = (transcript['confirmed'] + ' ' + segment.strip()).strip()
+        key=(evidence.get('azureRecognizerEpoch',evidence['audio_context_epoch']),evidence.get('resultId'),evidence['sourceSampleStart'])
+        clear=(key==transcript['provisional_key'] or not transcript['provisional_key']
+            or evidence['sourceSampleEnd']>=transcript['provisional_key'][2])
+        provisional='' if clear else transcript['provisional']
+        text = (confirmed + ' ' + provisional).strip()
         # Same finite budget on both ends; retain confirmed text if exhausted.
-        if len(text) > 65536 or transcript['index'] >= 8191:
+        if len(text) > 65536 or (len(transcript['text'])>=65536 and not transcript['provisional']) or transcript['index'] >= 8191:
             return None
+        transcript['confirmed']=confirmed
+        if clear:
+            transcript.update(provisional='',provisional_key=None)
+        transcript['admission_state']=None
         transcript['text'] = text
         transcript['index'] += 1
         packet = self.event(session, 'DUA', evidence)
@@ -1040,4 +1044,67 @@ class PrayerRuntime:
                       duaSegmentIndex=transcript['index'], duaTranscriptPhase='UPDATE',
                       presentationLayer='DUA_TRANSCRIPT', durationMs=0,
                       clearPolicy='CONFIRMED_DUA_EXIT')
+        self._dua_snapshot(packet, evidence)
+        return packet
+
+    def _dua_snapshot(self, packet, evidence):
+        t=self.dua_transcript
+        packet.update(duaSnapshotVersion=1,duaConfirmedText=t['confirmed'],
+            duaProvisionalText=t['provisional'],duaSourceEpoch=evidence.get('azureRecognizerEpoch',evidence['audio_context_epoch']))
+
+    def dua_partial(self, session, evidence):
+        """Replace only the uncommitted suffix; never mutate Quran/count or commit a cue."""
+        t=getattr(self,'dua_transcript',None)
+        if (not t or self.machine.state!='DUA' or t['group']!=self.machine.group_index
+                or t['rakah']!=self.machine.rakah or t['index']>=8190):return None
+        # Reserve the last protocol revision for final reconciliation/recovery.
+        key=(evidence.get('azureRecognizerEpoch',evidence['audio_context_epoch']),evidence['resultId'],evidence['sourceSampleStart'])
+        end=evidence['sourceSampleEnd']
+        old=t['provisional_key']
+        if old and (key[0]<old[0] or (key==old and end<t['partial_end'])
+                or (key!=old and key[2]<t['partial_end'])):return None
+        value=azure_caption_text(evidence['spokenText']).strip()
+        text=(t['confirmed']+' '+value).strip()
+        if not value or len(text)>65536 or (key==old and value==t['provisional']):return None
+        # At most one update per 100 ms of newly admitted SDK source progress.
+        if end-t['publish_end']<1600:return None
+        t.update(provisional=value,provisional_key=key,partial_end=end,publish_end=end,text=text,index=t['index']+1)
+        packet=self.event(session,'DUA',evidence)
+        packet.update(text=text,duaTranscriptId=t['identity'],duaSegmentIndex=t['index'],
+            duaTranscriptPhase='UPDATE',presentationLayer='DUA_TRANSCRIPT',durationMs=0,
+            clearPolicy='CONFIRMED_DUA_EXIT')
+        self._dua_snapshot(packet,evidence)
+        return packet
+
+    def invalidate_dua_provisional(self, session, evidence):
+        """Retract only an owned NoMatch suffix; do not revoke DUA admission."""
+        t=getattr(self,'dua_transcript',None)
+        # Keep the last revision available for an authoritative final/recovery.
+        if not t or not t['provisional'] or self.machine.state!='DUA' or t['index']>=8190:return None
+        t.update(provisional='',provisional_key=None,text=t['confirmed'],index=t['index']+1)
+        packet=self.event(session,'DUA',evidence)
+        packet.update(text=t['text'],duaTranscriptId=t['identity'],duaSegmentIndex=t['index'],
+            duaTranscriptPhase='UPDATE',duaProvisionalInvalidated=True,
+            presentationLayer='DUA_TRANSCRIPT',durationMs=0,
+            clearPolicy='CONFIRMED_DUA_EXIT',safety='SAFE_TO_DISPLAY',visible=True)
+        self._dua_snapshot(packet,evidence)
+        return packet
+
+    def discard_dua_provisional(self, session, evidence):
+        """Drop old-source speculation on recovery or an authoritative opening retraction."""
+        t=getattr(self,'dua_transcript',None)
+        if not t or not t['provisional']:return None
+        if not t['confirmed'] and t['admission_state']:
+            self.machine.state=t['admission_state']
+            packet=self.event(session,'DUA',evidence)
+            packet.update(text='',visible=False,safety='DO_NOT_DISPLAY',eventType='DUA',
+                duaAdmissionRevoked=True,presentationLayer='DUA_TRANSCRIPT',durationMs=0,
+                clearPolicy='CONFIRMED_DUA_EXIT')
+            return packet
+        t.update(provisional='',provisional_key=None,text=t['confirmed'],index=t['index']+1)
+        packet=self.event(session,'DUA',evidence)
+        packet.update(text=t['text'],duaTranscriptId=t['identity'],duaSegmentIndex=t['index'],
+            duaTranscriptPhase='UPDATE',presentationLayer='DUA_TRANSCRIPT',durationMs=0,
+            clearPolicy='CONFIRMED_DUA_EXIT',safety='SAFE_TO_DISPLAY',visible=True)
+        self._dua_snapshot(packet,evidence)
         return packet

@@ -80,6 +80,10 @@ class ListeningAzure:
         for result in pending:
             if result.key != self.key or not result.final:
                 continue
+            # Shared adapter NoMatch is a control observation, not recognized
+            # speech. Do not consume its ID/source range or block a later final.
+            if getattr(result, 'no_match', False):
+                continue
             if (not result.result_id or result.result_id in self.seen_results
                     or type(result.offset_ticks) is not int
                     or type(result.duration_ticks) is not int

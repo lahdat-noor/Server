@@ -1,10 +1,3 @@
-"""Quran recognition HTTP routes and session-bound canonical tracking pipeline.
-
-FastConformer hypotheses are untrusted input: Locator and Word Cursor guards
-select verified reference words before publication. Installed tracking layers
-share each recognition session's environment; weights and reference data are
-process-wide. Prayer callbacks and request publication cooperate through the
-existing locks and transaction guards, never by trusting client ASR text."""
 from pathlib import Path
 from contextlib import nullcontext
 import re
@@ -26,7 +19,8 @@ from recognition_sessions import (RecognitionSession, RecognitionSessions,
     RecognitionSessionError, current_recognition as _bound_recognition)
 from rapidfuzz import fuzz
 from difflib import SequenceMatcher
-from prayer_context import parse_context, ContextError
+from prayer_context import (parse_context, ContextError, context_receipt,
+    accepted_context_summary, backend_revision, log_context)
 from prayer_runtime import PrayerRuntime
 from azure_prayer import AzurePrayerRuntime
 from quran_transaction import QuranTransaction, QuranRequestGuard
@@ -865,10 +859,6 @@ def find_additional_consecutive_ayahs_in_chunk(chunk_text, surah, selected_ayah,
 # =========================================================
 
 class SequentialTracker:
-    """Retain verse-location continuity and pending transitions for one session.
-    
-    A candidate match is not automatically a location change. Initial, backward
-    and cross-surah evidence have distinct guards to prevent common-word jumps."""
     def __init__(self, max_forward_jump=1, resync_score=98):
         self.last_surah = None
         self.last_ayah = None
@@ -1646,6 +1636,17 @@ def ensure_message_diagnostics(messages, transcription):
 # =========================================================
 
 app = FastAPI(title="Quran Recognition & Tracking Server", version="wordgap-v3-basmala-acoustic-recovery-v4.1-context-recovery-v2")
+
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+
+@app.exception_handler(RequestValidationError)
+async def context_request_validation(request, exc):
+    if request.url.path == '/initialize-prayer-context':
+        # Do not log exc/body: framework validation can include private inputs.
+        log_context('[PrayerContextRejected]', dict(reason='MISSING_OR_INVALID_REQUEST_FIELDS',
+            status=422, diagnostic_id=None, stage='REQUEST_VALIDATION'))
+    return await request_validation_exception_handler(request, exc)
 app.add_middleware(RequestTimingMiddleware)
 model_lock = threading.Lock()
 
@@ -2765,11 +2766,6 @@ def reset_session(authorization: str = Header(None),
 def register_broadcast(session_id: str = Form(...), selected_mosque_id: str = Form(...),
                        broadcast_session_id: str = Form(...), authorization: str = Header(None),
                        x_quran_session: str = Header(None)):
-    """Register the exact authenticated active broadcast for an existing audio ID.
-    
-    Database activation alone is insufficient. Publisher authorization verifies
-    the token, association, active row and reset-issued session proof; sanitized
-    failures retain their HTTP status without exposing upstream response bodies."""
     try:
         recognition_sessions.get(session_id)
         return publisher.register(session_id, session_id, authorization,
@@ -2793,6 +2789,7 @@ def prayer_state_capabilities():
                 quranTrackingPolicy='CONFIRMED_RAKAH_ONLY',
                 modes=['PRAYER', 'TEST'], broadcastIntents=['LIVE', 'TEST'],
                 prayerStructureRequired=True, supportedTilawahMarkers=[list(k) for k in PRAYER_MARKERS],
+                nightPrayerBehaviorVersion=1,
                 movementPolicy='CONSERVATIVE_RAW_ASR_SPEECH_ISLANDS',
                 realMovementAudioAcceptance='OFFLINE_REAL_AUDIO_PASSED_LIVE_PENDING',
                 liveUnityEndToEndValidated=False,
@@ -2807,18 +2804,16 @@ def prayer_state_capabilities():
                     realPostRollRequired=True,
                     boundaryCaps=['RETAINED_PCM', 'COMMITTED_SOURCE_END',
                                   'PREVIOUS_ISLAND_END', 'NEXT_ISLAND_START']),
-                duaTranscriptionSupported=False)
+                duaTranscriptionSupported=AZURE_PRAYER_ENABLED,
+                duaSnapshotVersion=1 if AZURE_PRAYER_ENABLED else None,
+                provisionalDuaSupported=AZURE_PRAYER_ENABLED)
 
 
 @app.post('/initialize-prayer-context')
 def initialize_prayer_context(session_id: str = Form(...), broadcast_session_id: str = Form(...),
                              context_json: str = Form(...), authorization: str = Header(None),
                              x_quran_session: str = Header(None)):
-    """Bind validated immutable prayer structure before admitting the first audio.
-    
-    The exact active publication owner is mandatory. Repeated identical context
-    is accepted; changing structure requires a new audio lifecycle. Scheduling
-    provenance is not a substitute for authentication or publication ownership."""
+    receipt = context_receipt(context_json)
     try:
         if not ENABLE_PRAYER_STATE:
             raise ContextError('Prayer State feature disabled')
@@ -2843,20 +2838,33 @@ def initialize_prayer_context(session_id: str = Form(...), broadcast_session_id:
                     session.prayer = (AzurePrayerRuntime if AZURE_PRAYER_ENABLED else PrayerRuntime)(context)
                     if AZURE_PRAYER_ENABLED:
                         session.azure_owner = ctx  # Existing verified ownership; never client ASR text.
+                context = session.prayer.context
+                accepted = accepted_context_summary(context)
+                log_context('[PrayerContextAccepted]', dict(accepted, **receipt,
+                    prayer_state=session.prayer.machine.state, nightPrayerBehaviorVersion=1,
+                    duaSnapshotVersion=1 if AZURE_PRAYER_ENABLED else None,
+                    backendRevision=backend_revision(), stage='CONTEXT_INSTALLED'))
                 return dict(success=True, session_id=session_id, broadcast_id=ctx.broadcast_id,
+                            **receipt, acceptedContext=accepted, backendRevision=backend_revision(),
                             context_digest=context.digest, mode=context.mode,
                             broadcast_intent=context.broadcast_intent, execution_mode='PRAYER',
                             schedule_fallback=context.fallback,
                             structureMode=context.structure_mode,
+                            nightPrayerBehaviorVersion=1,
+                            prayerName=context.prayer_name, duaPolicy=context.dua_policy,
+                            gregorianDate=context.gregorian_date, tilawahPolicy=context.tilawah_policy,
+                            duaSnapshotVersion=1 if AZURE_PRAYER_ENABLED else None,
                             group_count=None if context.open_ended else len(context.groups),
                             prayer_state_active=True, opening_takbir_required=True,
                             prayer_state=session.prayer.machine.state,
                             quran_tracker_active=session.prayer.machine.quran_allowed(),
                             quran_tracking_policy='CONFIRMED_RAKAH_ONLY')
     except ContextError as exc:
-        return JSONResponse(status_code=422, content=dict(success=False, error=str(exc)))
+        log_context('[PrayerContextRejected]', dict(receipt, reason=str(exc), status=422, stage='CONTEXT_VALIDATION'))
+        return JSONResponse(status_code=422, content=dict(success=False, error=str(exc), **receipt))
     except (SessionError, RecognitionSessionError) as exc:
-        return JSONResponse(status_code=exc.status, content=dict(success=False, error=str(exc)))
+        log_context('[PrayerContextRejected]', dict(receipt, reason=str(exc), status=exc.status, stage='OWNERSHIP_OR_INITIALIZATION'))
+        return JSONResponse(status_code=exc.status, content=dict(success=False, error=str(exc), **receipt))
 
 
 @app.post("/stop-broadcast-publication")
@@ -3346,8 +3354,8 @@ async def upload_audio_context(
                         (m.get("display_mode") == "INCREMENTAL_WORDS" or
                          m.get("decision") == "BASMALA_DISPLAY"))
                 )
-                # Only actual voiced decoding can stall recognition. Silence and
-                # prayer-gated requests must not expand the next inference view.
+                # Preserve baseline stall accounting: skipped/silent requests
+                # cannot expand the next inference view.
                 state.record_recognition_outcome(new_confirmed_words,
                     attempted=not azure_nonrecitation and new_rms >= SILENCE_RMS_THRESHOLD)
     

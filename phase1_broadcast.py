@@ -23,21 +23,11 @@ class PublicationError(Exception):
 
 
 class SupabaseREST:
-    """Verify remote ownership and send additive metadata through Supabase REST.
-
-    Remote acceptance is not subscriber delivery. Upstream failures are mapped
-    to sanitized errors so response bodies, tokens and credentials stay private.
-    """
     def __init__(self):
         self.url = os.getenv("SUPABASE_URL", "").rstrip("/")
         self.key = os.getenv("SUPABASE_SERVER_KEY", "")
 
     def request(self, method, path, token=None, body=None):
-        """Return decoded JSON or raise a sanitized configuration/upstream error.
-
-        The caller chooses the authorization path. HTTP failures, transport
-        failures and invalid JSON must not be mistaken for an inactive-row 409.
-        """
         if not self.url.startswith("https://") or not self.key:
             raise PublicationError(503, "Supabase server configuration unavailable")
         headers = {"apikey": self.key, "Content-Type": "application/json"}
@@ -118,12 +108,6 @@ class SupabaseREST:
 
 
 class SingleImamPublisher:
-    """Publish only for an authenticated, exactly registered active audio owner.
-
-    Recognition decisions arrive in response messages; this adapter does not
-    invent them. Ambiguous sends block replay/fallback because a subscriber may
-    already have received the packet even if the REST response was lost.
-    """
     def __init__(self, backend=None, enabled=None, sessions=None):
         self.enabled = (os.getenv("ENABLE_SERVER_QURAN_PUBLISH", "false").lower() == "true"
                         if enabled is None else enabled)
@@ -169,13 +153,6 @@ class SingleImamPublisher:
 
     def _finish(self, response, session_id, sequence, authorization, mosque,
                 requested, publish_audio, capability, records):
-        """Annotate publication outcomes while preserving the existing send lock.
-
-        Ordinary text requires display safety. Strict status packets and the
-        identity-bound, content-free Quran-recovery DUA END are control metadata,
-        not missing speech. END must retain its transcript metadata; a text-only
-        transport cannot safely express it. REST acceptance never proves rendering.
-        """
         if not isinstance(response, dict) or not response.get("success"):
             return response
         if "publication" in response or not requested:
@@ -195,17 +172,28 @@ class SingleImamPublisher:
                         for value in message['dimensions'].values())
                 and isinstance(message.get('reason'),str)
                 and text in (None,'') and not any(key in message for key in ('surah','ayah','wordStart','wordEnd')))
-            dua_end = bool(message and message.get('action')=='SHOW_INFO'
-                and message.get('displayType')=='PRAYER_EVENT' and message.get('contractVersion')==2
-                and message.get('eventType')=='DUA' and message.get('duaTranscriptPhase')=='END'
-                and message.get('previousState')=='DUA' and message.get('currentState')=='STANDING_RECITATION'
-                and message.get('presentationLayer')=='DUA_TRANSCRIPT'
-                and message.get('clearPolicy')=='CONFIRMED_DUA_EXIT'
+            dua_end=bool(message and message.get('action')=='SHOW_INFO'
+                and message.get('displayType')=='PRAYER_EVENT' and message.get('eventType')=='DUA'
+                and message.get('contractVersion')==2 and message.get('duaTranscriptPhase')=='END'
+                and message.get('previousState')=='DUA' and message.get('currentState') in ('STANDING_RECITATION','STANDING_UP','BOWING')
+                and message.get('presentationLayer')=='DUA_TRANSCRIPT' and message.get('clearPolicy')=='CONFIRMED_DUA_EXIT'
                 and type(message.get('durationMs')) is int and message['durationMs']==0
                 and isinstance(message.get('duaTranscriptId'),str) and 0<len(message['duaTranscriptId'])<=256
-                and type(message.get('duaSegmentIndex')) is int and 0<=message['duaSegmentIndex']<=8191
-                and text=='' and not any(key in message for key in ('surah','ayah','wordStart','wordEnd')))
-            if not status_packet and not dua_end and not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
+                and type(message.get('duaSegmentIndex')) is int and 0<=message['duaSegmentIndex']<=8191 and text==''
+                and not any(key in message for key in ('surah','ayah','wordStart','wordEnd'))
+                and (message.get('currentState')=='STANDING_RECITATION' or message.get('duaAdmissionRevoked') is True))
+            dua_invalidation=bool(message and message.get('action')=='SHOW_INFO'
+                and message.get('displayType')=='PRAYER_EVENT' and message.get('eventType')=='DUA'
+                and message.get('contractVersion')==2 and message.get('currentState')=='DUA'
+                and message.get('duaTranscriptPhase')=='UPDATE' and message.get('duaProvisionalInvalidated') is True
+                and message.get('duaSnapshotVersion')==1 and message.get('duaConfirmedText')==''
+                and message.get('duaProvisionalText')=='' and text==''
+                and message.get('presentationLayer')=='DUA_TRANSCRIPT' and message.get('clearPolicy')=='CONFIRMED_DUA_EXIT'
+                and message.get('durationMs')==0 and isinstance(message.get('duaTranscriptId'),str)
+                and type(message.get('duaSegmentIndex')) is int and 0<message['duaSegmentIndex']<=8191
+                and type(message.get('duaSourceEpoch')) is int and message['duaSourceEpoch']>=0
+                and message.get('safety')=='SAFE_TO_DISPLAY' and message.get('visible') is True)
+            if not status_packet and not dua_end and not dua_invalidation and not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
                     and isinstance(text, str) and text.strip()):
                 continue
             if not publish_audio:
@@ -238,10 +226,11 @@ class SingleImamPublisher:
                         continue
                     if not self.enabled:
                         raise PublicationError(503, "Server publishing disabled; Unity fallback before send")
-                    # A text-only adapter cannot preserve transcript identity/END.
-                    if dua_end and not callable(getattr(self.backend,'publish_display',None)):
+                    # Content-free DUA controls require identity-bearing metadata.
+                    # Preserve the baseline guard, including empty invalidation.
+                    if (dua_end or dua_invalidation) and not callable(getattr(self.backend,'publish_display',None)):
                         message['publication_owner']='skip'
-                        message['publication_error']='DUA END requires metadata-preserving publication'
+                        message['publication_error']='DUA control requires metadata-preserving publication'
                         report['skipped']+=1
                         continue
                     report["attempted"] += 1

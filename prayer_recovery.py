@@ -16,18 +16,6 @@ def validate_generation(manager,service,generation):
 
 def recover(manager,sid,auth,cap,broadcast,expected,recovery_id,cancelled):
     # Authenticate before accessing any idempotency/cache state.
-    """Replace a failed audio generation without replacing the prayer session.
-    
-        Authenticate auth/cap/broadcast before idempotency lookup. expected and
-        recovery_id bind a bounded, serialized restart; cancelled prevents an
-        abandoned request from installing new resources. Return generation/source
-        metadata, not recovered posture or a reconstructed movement history.
-    
-        Acoustic hypotheses and temporary evidence are discarded across the gap;
-        canonical trackers and last-confirmed machine history remain. Active
-        planned prayers lose count confidence because the gap cannot establish
-        movement history; posture recovery must not certify missing rakahs.
-        Lifecycle boundaries and existing open-ended recovery remain unchanged."""
     owner=manager.server.registry.access(sid,auth,cap,renew=True)
     if owner is None or owner.state!='active' or owner.broadcast_id!=str(broadcast):
         raise RecoveryError('ACTIVE_BROADCAST_REQUIRED',403)
@@ -113,11 +101,6 @@ def response(service):
         sessionId=service.session.session_id,broadcastSessionId=service.owner.broadcast_id)
 
 def bind_source(service,origin):
-    """Bind one fresh absolute capture origin to the authenticated generation.
-    
-        origin must lie within the bounded admitted gap. Reset source floors and
-        record the discontinuity without inventing audio or advancing Quran words.
-        Return source-admission metadata; this does not confirm recognition."""
     if type(origin) is not int or origin<service.gap_floor or origin-service.gap_floor>16000*60:
         raise RecoveryError('INVALID_FRESH_SOURCE_BOUNDARY')
     with service.lock,service.owner.lock,service.session.prayer.state_lock:
@@ -128,6 +111,13 @@ def bind_source(service,origin):
         service.bridge.origin=origin;service.bridge.fed=origin
         p.quran_origin=origin;p.quran_audio_floor=origin;p.recitation_boundary=origin
         p.evidence.last_cue_end=origin
+        dropped=p.discard_dua_provisional(service.session,dict(source='AZURE_CONTINUOUS_ASR',
+            spokenText='',audio_context_epoch=service.session.continuous_audio_context.context_epoch,
+            azureRecognizerEpoch=service.bridge.identity[2],
+            sourceSampleStart=origin,sourceSampleEnd=origin,reason='REPLACEMENT_SOURCE'))
+        if dropped:
+            p.pending_events.append(dropped)
+            service.wake()
         gaps=getattr(service.session,'transport_gaps',[])
         gaps.append(dict(generation=service.generation,pcmGapStart=service.gap_floor,
             quranGapStart=service.prior_quran_end,sourceStart=origin,
@@ -138,11 +128,6 @@ def bind_source(service,origin):
         admitted_samples=origin,sequence=0,recovered=False)
 
 def check_recovery(service):
-    """Restore pipeline support only after fresh processing and SDK start.
-    
-        fresh_quran denotes a successfully processed request, not necessarily
-        recognized canonical words. Pipeline health therefore cannot independently
-        certify Quran position, prayer posture or rakah count."""
     if service.restored or service.closed or not service.source_bound or not service.fresh_quran:return
     a=service.feeder.adapter
     # session_started is supplied by the real SDK adapter, not a WSS handshake.

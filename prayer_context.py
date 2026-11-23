@@ -2,6 +2,9 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
+from pathlib import Path
+import re
 
 FARD = {'Fajr': 2, 'Dhuhr': 4, 'Asr': 4, 'Maghrib': 3, 'Isha': 4}
 
@@ -49,10 +52,16 @@ class Context:
     broadcast_intent: str = 'LIVE'
     readings: tuple = ()
     structure_mode: str = 'PLANNED'
+    gregorian_date: str = ''  # Validated provenance; never a calendar/policy override.
 
     @property
     def open_ended(self):
         return self.structure_mode == 'OPEN_ENDED'
+
+    @property
+    def event_driven(self):
+        # Saved groups guide Quran lookup; they are not night-prayer ending proof.
+        return self.prayer_name in ('Taraweeh', 'Qiyam')
 
     def scheduled_readings(self, group_id, rakah):
         return tuple(r for r in self.readings if r.group_id == group_id and r.rakah_number == rakah)
@@ -71,12 +80,6 @@ class Context:
 
 
 def parse_context(raw, ayah_lengths):
-    """Validate wrapper JSON and return an immutable prayer-structure context.
-    
-    Reference ayah lengths bound scheduled readings. Identity fields describe
-    provenance rather than authorization. Explicit Test structure and deliberately
-    unspecified named night-prayer structure have distinct contracts; absent or
-    malformed structure must not be replaced with an invented plan."""
     if not isinstance(raw, str) or len(raw.encode('utf-8')) > 65536:
         raise ContextError('Context exceeds 64 KiB')
     try:
@@ -127,7 +130,7 @@ def parse_context(raw, ayah_lengths):
         raise ContextError('prayerId/name mismatch')
     from datetime import date
     try:
-        date.fromisoformat(p.get('gregorianDate', ''))
+        owning_date = date.fromisoformat(p.get('gregorianDate', '')).isoformat()
     except (TypeError, ValueError):
         raise ContextError('Gregorian date required') from None
     rows = p.get('rakahs')
@@ -231,10 +234,58 @@ def parse_context(raw, ayah_lengths):
     tilawah = data.get('tilawahPolicy', 'DISABLED')
     if dua not in ('DISABLED', 'WITR_POST_RUKU_EXPLICIT_PHRASE','CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'):
         raise ContextError('Unknown duaPolicy')
-    if dua == 'CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE' and structure_mode != 'OPEN_ENDED':
-        raise ContextError('Contextual DUA requires explicit OPEN_ENDED mode')
+    if dua == 'CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE' and name not in ('Taraweeh', 'Qiyam'):
+        raise ContextError('Contextual DUA requires a night prayer')
     if dua == 'WITR_POST_RUKU_EXPLICIT_PHRASE' and (structure_mode != 'PLANNED' or name not in ('Qiyam', 'Taraweeh') or not any(g.section == 'witr' for g in groups)):
         raise ContextError('DUA requires scheduled Witr')
     if tilawah not in ('DISABLED', 'MARKER_THEN_TAKBIR_AND_SUJUD_DHIKR'):
         raise ContextError('Unknown tilawahPolicy')
-    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent, tuple(readings), structure_mode)
+    # Accept legacy client policies, but derive eligibility from confirmed identity.
+    # Keep the input digest unchanged for immutable/idempotent initialization.
+    if name in ('Taraweeh', 'Qiyam'):
+        dua = 'CONTEXTUAL_POST_RUKU_EXPLICIT_PHRASE'
+    return Context(mode, name, groups, digest, dua, tilawah, fallback, intent, tuple(readings), structure_mode, owning_date)
+
+
+def context_receipt(raw):
+    """Exact submitted UTF-8 bytes, distinct from the existing canonical digest."""
+    digest = hashlib.sha256(raw.encode('utf-8')).hexdigest() if isinstance(raw, str) else None
+    return dict(diagnostic_id=digest[:16] if digest else None, submitted_context_digest=digest)
+
+
+def backend_revision():
+    path = Path(__file__).with_name('BUILD_REVISION')
+    try:
+        value = path.read_text(encoding='utf-8').strip()
+        return value if re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', value) else None
+    except OSError:
+        return None
+
+
+def accepted_context_summary(context):
+    """Only installed normalized structure; no user/mosque/DB identities or speech."""
+    groups = [dict(groupId=g.identity, section=g.section, rakahCount=g.count,
+                   rakahNumbers=list(range(1, g.count + 1)),
+                   mainTasleemNumber=int(g.identity.split('-')[1]) if g.section == 'main' else None)
+              for g in context.groups]
+    return dict(context_digest=context.digest, prayerName=context.prayer_name,
+        mode=context.mode, broadcast_intent=context.broadcast_intent, schedule_fallback=context.fallback,
+        gregorianDate=context.gregorian_date, structureMode=context.structure_mode,
+        group_count=None if context.open_ended else len(groups), groups=groups,
+        mainGroupCount=sum(g.section=='main' for g in context.groups),
+        mainRakahCount=sum(g.count for g in context.groups if g.section=='main'),
+        totalRakahCount=None if context.open_ended else sum(g.count for g in context.groups),
+        # Saved main Tasleems are distinct from total group-ending Tasleems.
+        tasleemCount=None if context.open_ended else sum(g.section=='main' for g in context.groups),
+        groupEndingTasleemCount=None if context.open_ended else len(groups),
+        readings=[dict(groupId=r.group_id,rakahNumber=r.rakah_number,order=r.order,
+                       surahId=r.surah_id,startAyah=r.start_ayah,endAyah=r.end_ayah) for r in context.readings],
+        hasWitr=any(g.section=='witr' for g in context.groups),
+        hasShaf=any(g.section=='shaf' for g in context.groups),
+        duaPolicy=context.dua_policy, tilawahPolicy=context.tilawah_policy,
+        eventDrivenNightPrayer=context.event_driven)
+
+
+def log_context(prefix, record):
+    logging.getLogger('uvicorn.error').info('%s %s', prefix,
+        json.dumps(record,ensure_ascii=False,separators=(',', ':')))

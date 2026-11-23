@@ -8,17 +8,13 @@ from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket,WebSocketDisconnect
 from prayer_service import PrayerServices,PCMSourceClosed
 from prayer_recovery import recover,gate,validate_generation,RecoveryError
+from prayer_context import context_receipt, backend_revision, log_context
 
 def _set_quran_origin(service, origin):
     with service.session.prayer.state_lock:
         if service.session.prayer.quran_origin is None:service.session.prayer.quran_origin=origin
 
 class AzureIntegratedApp:
-    """Wrap the Quran HTTP application with authenticated prayer PCM lifecycle.
-    
-    Services own source admission, SDK feeding and publication. This ASGI layer
-    binds transport generations and bounds concurrent work; socket receipt alone
-    is not evidence of a prayer movement or successful Worshipper delivery."""
     def __init__(self,server,factory=None):
         self.server=server;self.services=PrayerServices(server,factory,streaming=True)
         self.slots=asyncio.Semaphore(8)
@@ -59,10 +55,6 @@ class AzureIntegratedApp:
     def broadcast_ready(self, mosque, broadcast_id):
         # Public discovery only: no credentials, recognizer creation, database
         # requests or lease renewal. Busy/ambiguous initialization fails closed.
-        """Return a nonblocking readiness snapshot for the exact active broadcast.
-        
-        Busy, ambiguous or incompletely initialized ownership fails closed. Discovery
-        does not renew authorization, start an SDK session or query the database."""
         if self.server.recognizer_model is None or not self.services.lock.acquire(False):return False
         try:
             if self.services.stopping:return False
@@ -219,6 +211,9 @@ class AzureIntegratedApp:
                     await asyncio.to_thread(self.services.close,old)
             except Exception as exc:
                 status=getattr(exc,'status',503 if isinstance(exc,(TimeoutError,RuntimeError)) else 409)
+                if path=='/initialize-prayer-context':
+                    log_context('[PrayerContextRejected]', dict(context_receipt(form.get('context_json')),
+                        reason='INVALID_REQUEST_OR_ADMISSION',status=status,stage='AZURE_ADMISSION'))
                 return await JSONResponse(dict(success=False,error='AZURE_ADMISSION_FAILED',errorType=type(exc).__name__,detailCode=getattr(exc,'code','ADMISSION_REJECTED'),retryable=getattr(exc,'retryable',False)),status)(scope,receive,send)
         captured=[]
         async def capture(e):captured.append(e)
@@ -245,7 +240,7 @@ class AzureIntegratedApp:
             return await JSONResponse(reply,code)(scope,receive,send)
         if path=='/prayer-state-capabilities' and code==200:
             reply=json.loads(b''.join(e.get('body',b'') for e in captured))
-            reply.update(integrationRevision='azure-release1-readiness-20261030-07',
+            reply.update(backendRevision=backend_revision(), integrationRevision='azure-release1-readiness-20261030-07',
                 repositoryBaseline='3aa55f14c04283ebc35fec1f9266b93f91d9e26e',
                 realAzureEnabled=os.environ.get('LAHDAT_ENABLE_REAL_AZURE')=='1',
                 azureConfigurationPresent={name:bool(os.environ.get(name,'').strip())
@@ -273,7 +268,10 @@ class AzureIntegratedApp:
                     prayer_pcm_transport='WEBSOCKET_PCM16_16000_100MS')
                 return await JSONResponse(reply)(scope,receive,send)
             except Exception:
-                return await JSONResponse(dict(success=False,error='AZURE_START_FAILED_RESET_REQUIRED'),503)(scope,receive,send)
+                log_context('[PrayerContextRejected]', dict(context_receipt(form.get('context_json')),
+                    reason='AZURE_START_FAILED_RESET_REQUIRED',status=503,stage='AZURE_PREPARATION'))
+                return await JSONResponse(dict(success=False,error='AZURE_START_FAILED_RESET_REQUIRED',
+                    **context_receipt(form.get('context_json'))),503)(scope,receive,send)
         if path=='/stop-broadcast-publication' and code==200:
             await asyncio.to_thread(self.services.close,sid)
             if stop_finalization is not None:
