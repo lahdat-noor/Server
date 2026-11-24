@@ -1312,7 +1312,16 @@ def install(env, Accepted):
                         if len(hits)>1:return []
             if len(hits)!=1:return []
             first,offset,path,whole=hits[0]
-            if (first[0]==self.surah or first[1]!=1 or offset!=0 or not whole
+            # Additional authority ONLY after completed Fatiha: one whole first
+            # ayah plus >=2 exact words of ayah 2, >=5 words overall. The entire
+            # original query must still have exactly one global occurrence.
+            partial_count=len(words)-len(db[path[0]][0])
+            session=env.get('recognition_session');prayer=getattr(session,'prayer',None)
+            partial_opening=(not whole and prior==(1,7) and len(path)==2
+                and prayer is not None and prayer.machine.quran_allowed()
+                and not getattr(prayer,'transport_gap_pending',False)
+                and len(words)>=5 and 2<=partial_count<len(db[path[1]][0]))
+            if (first[0]==self.surah or first[1]!=1 or offset!=0 or not (whole or partial_opening)
                     or len(path) not in (2,3)):
                 return []
             if any(self.confirmed.get(k) or self.pending_observed.get(k)
@@ -1326,24 +1335,27 @@ def install(env, Accepted):
             self.pending_cross_surah=None
             messages=[];position=prefix
             for key in path:
-                n=len(db[key][0]);indices=tuple(range(position,position+n))
-                obs=Observation(tuple(db[key][0]),deepcopy(source),indices)
+                n=min(len(db[key][0]),len(words)-(position-prefix))
+                indices=tuple(range(position,position+n))
+                obs=Observation(tuple(db[key][0][:n]),deepcopy(source),indices)
                 self.ledger.record(key,db[key][0],obs,allowed=set(range(n)))
                 message=self._message_for(key,0,n,hypothesis,'EXACT_OPENING_CROSS_SURAH')
-                message.update(tracking_rule='EXACT_SINGLE_QUERY_OPENING_PATH',
-                               transition_proof=dict(complete_ayahs=[list(k) for k in path],
-                                   independent_acoustic_votes=0,source_sequence=source['sequence_number']))
+                proof=dict(complete_ayahs=[list(k) for k in (path[:-1] if partial_opening else path)],
+                    independent_acoustic_votes=0,source_sequence=source['sequence_number'])
+                if partial_opening:
+                    proof['partial_ayah']=dict(surah=path[-1][0],ayah=path[-1][1],observed_word_count=partial_count)
+                message.update(tracking_rule='EXACT_SINGLE_QUERY_OPENING_PATH',transition_proof=proof)
                 messages.append(message)
                 self.confirmed[key]=set(range(n));self.last_emitted_offset[key]=n-1
                 self.phrase_acoustic_anchor[self._phrase_identity(key)]=(key,source['audio_context_epoch'],source['inference_window_end_sample'])
                 position+=n
-            self.last_full_ayah=path[-1]
+            self.last_full_ayah=path[-2] if partial_opening else path[-1]
             # Match native _emit's legacy mirror after the validated full path.
             # Hold diagnostics and legacy endpoints must see the committed lock.
             legacy = env['tracker']
             legacy.last_surah, legacy.last_ayah = path[-1]
-            legacy.last_word_end_index = len(db[path[-1]][0])
-            legacy.last_display_text = ' '.join(db[path[-1]][1])
+            legacy.last_word_end_index = n
+            legacy.last_display_text = ' '.join(db[path[-1]][1][:n])
             self._current_progress_messages=self._current_progress_messages+messages
             self._log('EXACT_OPENING_PATH_TRANSITION',path=[list(k) for k in path],source_sequence=source['sequence_number'],independent_acoustic_votes=0)
             return messages

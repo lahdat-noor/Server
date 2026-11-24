@@ -156,6 +156,14 @@ class AzurePrayerRuntime(PrayerRuntime):
             return None
         # Canonical Quran database text only. No raw callback text on the wire.
         canonical = ' '.join(session.environment['AYAH_WORDS'][1, 1][1])
+        # Acoustic authority is the source-admitted final above, not its visual
+        # publication. Keep absolute capture coordinates: Quran buffers can reset
+        # independently, so the tracker must convert/check them when consumed.
+        slot['azure_receipt'] = dict(scope=slot['scope'], start=start, end=end,
+            fatiha_end=slot['end'], cue_end=self.evidence.last_cue_end,
+            audio_context_epoch=session.continuous_audio_context.context_epoch,
+            sequence_number=session.continuous_audio_context.next_sequence-1,
+            result_id=result_id)
         slot['shown'] = True
         self.pending_post_fatiha_basmala = None
         return dict(mode='QURAN', action='SHOW_QURAN', contractVersion=1,

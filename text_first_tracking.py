@@ -335,6 +335,36 @@ def install(env, WorkingE):
                 and (self.surah,self.ayah)==(1,7) and self._final_anchor
                 and self.last_emitted_offset.get((1,7),-1)==len(db[1,7][0])-1)
 
+        def _azure_short_opening_receipt(self, p, source):
+            """Convert a validated final, never a displayed packet, to this buffer."""
+            session=env.get('recognition_session');state=env['continuous_audio_context']
+            if not getattr(p,'external_azure',False):return None
+            with p.state_lock:
+                slot=p.post_fatiha_basmala
+                receipt=slot.get('azure_receipt') if slot else None
+                if (not receipt or slot['following'] or not p.quran_healthy()
+                        or getattr(p,'transport_gap_pending',False)
+                        or receipt['scope']!=p._basmala_scope(session)
+                        or receipt['cue_end']!=p.evidence.last_cue_end
+                        or receipt['audio_context_epoch']!=state.context_epoch
+                        or source.get('session_id')!=session.session_id
+                        or source.get('audio_context_epoch')!=state.context_epoch
+                        or source.get('source_kind')!='PRIMARY_ASR'
+                        or source['sequence_number']<=receipt['sequence_number']
+                        or self._final_anchor['audio_context_epoch']!=state.context_epoch
+                        or not receipt['fatiha_end']<receipt['start']<receipt['end']):return None
+                base=p.quran_origin+p.evidence.total-len(state.samples)
+                start,end=receipt['start']-base,receipt['end']-base
+                if not 0<=start<end<=len(state.samples):return None
+                if start<self._final_anchor['inference_window_end_sample']:return None
+                return dict(generation=p.recitation_generation,surah=None,basmala=True,
+                    sequence=receipt['sequence_number'],source=dict(
+                        session_id=session.session_id,audio_context_epoch=state.context_epoch,
+                        sequence_number=receipt['sequence_number'],
+                        inference_window_start_sample=start,inference_window_end_sample=end,
+                        source_kind='AZURE_VALIDATED_POST_FATIHA_BASMALA',
+                        result_id=receipt['result_id'],scope=receipt['scope']))
+
         def _short_opening_transition(self, hypothesis):
             from integrated_tracking import Observation
             # The ordinary three-word guard remains intact. A short whole
@@ -343,6 +373,9 @@ def install(env, WorkingE):
             opening=self._accepted_basmala_opening
             p=getattr(env.get('recognition_session'),'prayer',None)
             src=self._source;words=norm(hypothesis).split()
+            if (p and 1<=len(words)<3 and self._completed_fatiha_cursor()
+                    and (not opening or opening.get('surah') is not None)):
+                opening=self._azure_short_opening_receipt(p,src) or opening
             if (not p or not p.machine.quran_allowed() or not opening
                     or opening.get('surah') is not None or not opening.get('basmala')
                     or opening['generation']!=p.recitation_generation
@@ -373,6 +406,7 @@ def install(env, WorkingE):
             if len(hits)!=1:return []
             s,a,j=hits[0]
             if s==1 or a!=1 or j or words!=db[s,a][0]:return []
+            self._accepted_basmala_opening=opening
             old=self.surah;self.surah,self.ayah=s,a
             obs=Observation(tuple(words),deepcopy(src),tuple(range(len(words))))
             self.ledger.record((s,a),db[s,a][0],obs,allowed=set(range(len(words))))
