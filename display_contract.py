@@ -15,6 +15,9 @@ PAYLOAD_FIELDS = (
     'syncStatus', 'dimensions', 'reason',
     'visible', 'presentationLayer', 'durationMs', 'clearPolicy', 'clearTargetMessageId',
     'context_inferred_word_indices', 'word_evidence_labels', 'context_recovery_records', 'caption_basis',
+    'quranPreviewVersion','quranPreviewId','quranPreviewRevision','quranPreviewPhase',
+    'quranLocationStatus','captionEvidence','quranPreviewStartWord','quranPreviewEndWord',
+    'quranPreviewOccurrenceId',
 )
 
 
@@ -34,6 +37,11 @@ def annotate_messages(messages, session, sequence, ayah_words, broadcast_id=None
                        messageId=f'{session.session_id}:{sequence}:{index}')
         if 'recitation_occurrence_id' in message:
             message['recitationOccurrenceId'] = message['recitation_occurrence_id']
+        if message.get('quranPreviewVersion')==1 and message.get('quranPreviewPhase') in ('UPDATE','CANCEL'):
+            message.update(contractVersion=2,displayType='QURAN_PREVIEW',action='SHOW_QURAN')
+            session.display_sequence+=1
+            message['displaySequence']=session.display_sequence
+            continue
         if message.get('decision') == 'BASMALA_DISPLAY':
             message.update(displayType='STANDALONE', standaloneType='BASMALA')
             _order_display(message, session)

@@ -703,6 +703,9 @@ class AzureCueBridge:
                     return decision('DUA_MIXED_MOVEMENT_UNSPLITTABLE')
                 if not any('\u0600' <= c <= '\u06ff' and c.isalpha() for c in r.text):
                     return decision('DUA_NO_ARABIC_SPEECH')
+                # Eligible finals may open the same Fatiha-only check as partials.
+                # Keep DUA active until fresh FastConformer evidence verifies recovery.
+                self.runtime.offer_standing_probe(r.text,start,end,session=self.session)
                 evidence=dict(cue='DUA_SEGMENT',spokenText=r.text,source='AZURE_CONTINUOUS_ASR',
                     sourceSampleStart=start,sourceSampleEnd=end,session_id=r.session_id,
                     broadcastSessionId=r.broadcast_id,audio_context_epoch=r.epoch,

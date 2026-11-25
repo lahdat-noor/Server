@@ -193,7 +193,13 @@ class SingleImamPublisher:
                 and type(message.get('duaSegmentIndex')) is int and 0<message['duaSegmentIndex']<=8191
                 and type(message.get('duaSourceEpoch')) is int and message['duaSourceEpoch']>=0
                 and message.get('safety')=='SAFE_TO_DISPLAY' and message.get('visible') is True)
-            if not status_packet and not dua_end and not dua_invalidation and not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
+            preview_cancel=bool(message and message.get('contractVersion')==2
+                and message.get('displayType')=='QURAN_PREVIEW' and message.get('quranPreviewVersion')==1
+                and message.get('quranPreviewPhase')=='CANCEL' and message.get('quranLocationStatus')=='PENDING'
+                and isinstance(message.get('quranPreviewId'),str)
+                and type(message.get('quranPreviewRevision')) is int and message['quranPreviewRevision']>0
+                and message.get('safety')=='SAFE_TO_DISPLAY' and text=='')
+            if not status_packet and not dua_end and not dua_invalidation and not preview_cancel and not (message and str(message.get("safety", "")).upper() == "SAFE_TO_DISPLAY"
                     and isinstance(text, str) and text.strip()):
                 continue
             if not publish_audio:

@@ -355,6 +355,9 @@ class PrayerRuntime:
             hits=[(key,j) for key in index.get(words[0],()) if key in db
                 for j in range(len(db[key][0])-len(words)+1) if db[key][0][j:j+len(words)]==words]
             if len(hits)==1:kind='CONTINUATION'
+        if self.machine.state=='TILAWAH_PENDING':
+            from tilawah_episode import probe_kind
+            kind=probe_kind(self, session, text, kind)
         now=(getattr(self,'quran_origin',0) or 0)+self.evidence.total
         expires=min(end+128000,start+480000)
         if (kind is None or end<=start or end<=self.evidence.last_cue_end or start<self.evidence.last_cue_end
@@ -378,6 +381,9 @@ class PrayerRuntime:
         if final and strong and start>=self.standing_probe['start']:
             self.sync.set_sync_status('quran','UNCERTAIN',
                 'QURAN_RECITATION_CONTRADICTS_POSTURE','QURAN_RECOVERY')
+        if self.machine.state=='TILAWAH_PENDING':
+            from tilawah_episode import bind_probe
+            bind_probe(self,session)
         return not reuse
 
     def quran_check_allowed(self):
@@ -387,6 +393,9 @@ class PrayerRuntime:
         freshness must still match; it cannot start a prayer or authorize Quran text."""
         if self.machine.quran_allowed():return True
         p=self.standing_probe
+        if self.machine.state=='TILAWAH_PENDING':
+            from tilawah_episode import probe_current
+            if not probe_current(self,p):return False
         now=(getattr(self,'quran_origin',0) or 0)+self.evidence.total
         bridge=getattr(self,'bridge',None)
         return bool(self.recitation_recovery_applicable() and p and p.get('state')==self.machine.state
@@ -414,6 +423,11 @@ class PrayerRuntime:
                 standing boundary may justify count progression; generic recovery
                 preserves unknown history. Any later contextual prefix is display-only."""
         p=self.standing_probe
+        combined=None
+        if self.machine.state=='TILAWAH_PENDING':
+            from tilawah_episode import verify
+            combined=verify(self,session,raw,capture_start,capture_end)
+            if combined is None:return None
         if (not p or not self.quran_check_allowed() or not self.recitation_recovery_applicable()
                 or capture_start<p['start'] or capture_end<=p['end'] or capture_end>p['expires']):return None
         words=normalize(raw).split();basmala=['بسم','الله','الرحمن','الرحيم']
@@ -446,6 +460,7 @@ class PrayerRuntime:
             hits=[(key,j) for key in index.get(words[0],()) if key in db
                 for j in range(len(db[key][0])-len(words)+1) if db[key][0][j:j+len(words)]==words]
             alternative=len(hits)==1
+        if combined is not None:alternative=True
         if not fatiha and not alternative:return None
         before=self.machine.state
         boundary=self.known_standing_boundary
@@ -495,6 +510,10 @@ class PrayerRuntime:
         logging.getLogger('uvicorn.error').info(
             '[PrayerRecitationRecovery] previous=%s current=%s rakah=%s confidence=%s countAdvanced=%s',
             before,self.machine.state,self.machine.rakah,self.rakah_confidence,next_count)
+        if combined is not None:
+            self.recovery_log[-1]['tilawahCombinedEvidence']=combined
+            from tilawah_episode import close
+            close(self,'RECOVERED_FROM_COMBINED_EVIDENCE')
         # Never concatenate fragments into a fictional current ASR query.
         return raw
 
@@ -683,6 +702,8 @@ class PrayerRuntime:
                     retroactiveEvents=[])
             self.last_evidence.append(dict(evidence, previousState=before,
                                           state=self.machine.state, decision=reason))
+            from tilawah_episode import accepted_cue
+            accepted_cue(self, session, before, evidence, reason)
             self.utterance.last['transitionDecision'] = reason
             if reason=='SUPPLEMENTARY_SPOKEN_TASLEEM':
                 evidence['supplementarySpokenTasleem']=True
@@ -768,9 +789,19 @@ class PrayerRuntime:
             return
         observed=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
         tracker=session.word_progress
+        preview=any(m.get('quranPreviewVersion')==1 and m.get('quranPreviewPhase')=='UPDATE'
+            and m.get('safety')=='SAFE_TO_DISPLAY' and m.get('text') for m in messages)
+        if any(m.get('quranPreviewPhase')=='CANCEL' for m in messages) and not observed:
+            self.quran_location_status='UNRESOLVED'
+        if preview and not observed:
+            self.weak_quran_updates=0
+            self.quran_location_status='PENDING'
+            self.sync.set_sync_status('quran','SUPPORTED','CANONICAL_TEXT_LOCATION_PENDING','QURAN_CAPTION')
+            return # Text support never enters the located-Quran recovery observations.
         gaps=any(row.get('event') in ('RECOVERY_UNCERTAIN_HOLD','CURSOR_HOLD','FORWARD_SYNC_UNCERTAIN')
                  for row in getattr(tracker,'trace',[]))
         if observed:
+            self.quran_location_status='CONFIRMED'
             self.weak_quran_updates=0
             self.sync.set_sync_status('quran','SUPPORTED',
                 'BOUNDED_CONTEXT_RECOVERY' if any(m.get('context_inferred_word_indices') for m in observed) else 'QURAN_POSITION_OBSERVED','QURAN_TRACKER')
@@ -842,7 +873,8 @@ class PrayerRuntime:
             next_context=bool(pending and pending.get('surah')!=1 and pending_source and source
                 and all(pending_source.get(k)==source.get(k) for k in ('session_id','audio_context_epoch')))
             if (self.recitation_phase=='AFTER_FATIHA' and not self.quran_expectation
-                    and not (coordinator and coordinator.closed) and not next_context):
+                    and not (coordinator and coordinator.closed) and not next_context
+                    and getattr(self,'quran_location_status',None)!='UNRESOLVED'):
                 self.weak_quran_updates=0
                 return
             key=(tracker.surah,tracker.ayah);db=session.environment['AYAH_WORDS']
@@ -896,6 +928,8 @@ class PrayerRuntime:
                     self.machine.marker = key
                 elif key != self.machine.marker:
                     self.machine.marker = None
+        from tilawah_episode import confirmed_marker
+        confirmed_marker(self, session, messages, markers)
         return events
 
     def run(self, session, raw, samples, window_start, window_end, messages, markers, isolated=None):

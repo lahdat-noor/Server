@@ -59,6 +59,170 @@ def install(env, WorkingE):
             # Publication record of an opening accepted by the EXISTING
             # locator/rakah authority. Never advanced by epochs or repetitions.
             self._accepted_basmala_opening=None
+            self._caption_preview=None
+            self._caption_probe=None
+            self._caption_counter=0
+
+        def _caption_control(self, preview, phase):
+            return dict(mode='QURAN',surah=None,ayah=None,text='',
+                safety='SAFE_TO_DISPLAY',decision='QURAN_PREVIEW_'+phase,
+                quranPreviewVersion=1,quranPreviewId=preview['id'],
+                quranPreviewRevision=preview['revision']+1,quranPreviewPhase=phase,
+                quranLocationStatus='PENDING',captionEvidence='PRIMARY_ASR_CANONICAL_CONSENSUS',
+                recitation_occurrence_id=preview['scope'][2],
+                counts_as_current_update_progress=False,current_recognized_word_count=0)
+
+
+        def _prayer_caption(self, hypothesis, messages):
+            """Presentation evidence only; never seeds the locator, ledger or cursor.
+
+            Reuse the historical whole-query occurrence/lexical-consensus rule.
+            A corrupt tail can only expose a prefix repeated in a newer primary
+            decode, not an invented completion or an independent acoustic vote.
+            """
+            p=getattr(env.get('recognition_session'),'prayer',None)
+            if p is None:return messages
+            src=self._source;state=env['continuous_audio_context']
+            bridge=getattr(p,'bridge',None)
+            identity=getattr(bridge,'identity',None)
+            scope=(state.session_id,identity[1] if identity else None,self.occurrence_id,
+                p.recitation_generation,p.machine.group_index,p.machine.rakah,
+                state.context_epoch,p.evidence.last_cue_end,identity)
+            preview=self._caption_preview;control=[]
+            located=[m for m in messages if m.get('surah') and m.get('safety')=='SAFE_TO_DISPLAY']
+            # Existing cross-surah recovery may allocate the next cursor
+            # occurrence while confirming this very caption. All OTHER source
+            # and prayer scope dimensions must remain identical.
+            located_occurrence=bool(preview and located and scope[2]==preview['scope'][2]+1
+                and all(a==b for i,(a,b) in enumerate(zip(scope,preview['scope'])) if i!=2))
+            if preview and preview['scope']!=scope and not located_occurrence:
+                control.append(self._caption_control(preview,'CANCEL'))
+                self._caption_preview=None;preview=None;self._caption_probe=None
+            if located:
+                if preview:
+                    winners=[root for root in preview['paths'] if
+                        set(range(root[2],root[2]+len(preview['words'])))<=self.confirmed.get(root[:2],set())
+                        and not set(range(root[2],root[2]+len(preview['words']))) & self.contextual_gap_recovered.get(root[:2],set())
+                        and any((m.get('surah'),m.get('ayah'))==root[:2]
+                            and m.get('matched_start_word',0)<root[2]+len(preview['words'])
+                            and m.get('matched_end_word',0)>root[2] for m in located)]
+                    if len(winners)==1:
+                        root=winners[0]
+                        for m in located:
+                            if (m.get('surah'),m.get('ayah'))==root[:2]:
+                                m.update(quranPreviewVersion=1,quranPreviewId=preview['id'],
+                                    quranPreviewRevision=preview['revision']+1,quranPreviewPhase='RESOLVE',
+                                    quranLocationStatus='CONFIRMED',quranPreviewStartWord=root[2],
+                                    quranPreviewEndWord=root[2]+len(preview['words']),
+                                    quranPreviewOccurrenceId=preview['scope'][2])
+                        self._caption_preview=None
+                    else:
+                        control.append(self._caption_control(preview,'CANCEL'));self._caption_preview=None
+                self._caption_probe=None
+                return control+messages
+            # Gated/silent packets never reach here with a primary hypothesis.
+            from adaptive_recovery import AdaptiveSingleWordRecovery
+            healthy=not getattr(p,'external_azure',False) or p.quran_healthy()
+            eligible=(p.machine.quran_allowed() and healthy and not p.next_occurrence_pending
+                and (self.surah is None or self._completed_fatiha_cursor())
+                and not getattr(p,'transport_gap_pending',False)
+                and src.get('source_kind')=='PRIMARY_ASR'
+                and src.get('session_id')==state.session_id
+                and src.get('audio_context_epoch')==state.context_epoch
+                and src.get('sequence_number')==state.next_sequence-1
+                and AdaptiveSingleWordRecovery.fresh_update(self))
+            # Use the already admitted voiced islands and existing 180ms guard.
+            shift=p.evidence.total-len(state.samples)
+            islands=list(p.evidence.closed_islands)
+            if p.evidence.in_speech:
+                islands.append(dict(acousticIslandStart=p.evidence.island_start,acousticIslandEnd=p.evidence.island_end))
+            floor=src['inference_window_start_sample']
+            if self._completed_fatiha_cursor() and self._final_anchor:
+                anchor=self._final_anchor
+                if anchor.get('audio_context_epoch')==src['audio_context_epoch']:
+                    floor=max(floor,anchor['inference_window_end_sample'])
+            eligible=eligible and any(
+                i['acousticIslandStart']-shift>=floor
+                and i['acousticIslandEnd']-shift<=src['inference_window_end_sample']
+                and i['acousticIslandEnd']-i['acousticIslandStart']>=2880 for i in islands)
+            words=norm(hypothesis).split()
+            if not eligible:return control+messages
+            if env['contains_basmala'](hypothesis) or not 4<=len(words)<=64:
+                self._caption_probe=None
+                return control+messages
+            options=occurrences(words)
+            if not options:
+                # No arbitrary substring rescue: only an ordered leading prefix
+                # that remains identical in two fresh decodes of this scope.
+                prefix=[];hits=[]
+                for count in range(len(words)-1,3,-1):
+                    hits=occurrences(words[:count])
+                    if hits:prefix=words[:count];break
+                prior=self._caption_probe
+                self._caption_probe=dict(scope=scope,words=prefix,source=deepcopy(src)) if prefix else None
+                if not prefix and preview:
+                    control.append(self._caption_control(preview,'CANCEL'));self._caption_preview=None
+                if (not prefix or not prior or prior['scope']!=scope
+                        or prior['source']['sequence_number']>=src['sequence_number']
+                        or prior['source']['inference_window_end_sample']>=src['inference_window_end_sample']):
+                    return control+messages
+                count=0
+                for a,b in zip(prior['words'],prefix):
+                    if a!=b:break
+                    count+=1
+                if count<4:return control+messages
+                words=prefix[:count];options=occurrences(words)
+            else:self._caption_probe=None
+            if not options or len(options)>8:return control+messages
+            paths={root for root in options}
+            if preview:
+                # Same adjacency rule as the historical _early frontier: new
+                # windows may start at a different word, but cannot skip a gap
+                # or reinterpret the previously supported canonical suffix.
+                extensions={}
+                for root in preview['paths']:
+                    frontier=root[2]+len(preview['words'])
+                    compatible=[q for q in options if q[:2]==root[:2]
+                        and q[2]<frontier and q[2]+len(words)>=frontier]
+                    if len(compatible)==1:
+                        end=compatible[0][2]+len(words)
+                        extensions[root]=db[root[:2]][0][root[2]:end]
+                paths=set(extensions)
+                if not paths:
+                    # A shorter overlapping revision supplies no new suffix,
+                    # but is not contradictory evidence against the retained
+                    # caption. Never cancel merely because a window shortened.
+                    if any(q[:2]==root[:2] and q[2]<root[2]+len(preview['words'])
+                            and q[2]+len(words)>root[2] for root in preview['paths'] for q in options):
+                        return control+messages
+                    control.append(self._caption_control(preview,'CANCEL'))
+                    self._caption_preview=None;self._caption_probe=None
+                    return control+messages
+                values=list(extensions.values())
+                if any(v!=values[0] for v in values[1:]):return control+messages
+                words=values[0]
+                if words==preview['words']:return control+messages
+            if len(words)>64:return control+messages
+            displays=[[lexical(w) for w in db[root[:2]][1][root[2]:root[2]+len(words)]] for root in paths]
+            if any(d!=displays[0] for d in displays[1:]):return control+messages
+            if preview is None:
+                self._caption_counter+=1
+                preview=dict(id=f'{state.session_id}:caption:{self.occurrence_id}:{self._caption_counter}',
+                    revision=0,scope=scope)
+            preview.update(paths=paths,words=words,revision=preview['revision']+1,source=deepcopy(src))
+            self._caption_preview=preview
+            text=' '.join(displays[0])
+            return control+messages+[dict(mode='QURAN',surah=None,ayah=None,text=text,display_text=text,
+                safety='SAFE_TO_DISPLAY',decision='E_TEXT_CONFIRMED_LOCATION_PENDING',
+                quranPreviewVersion=1,quranPreviewId=preview['id'],quranPreviewRevision=preview['revision'],
+                quranPreviewPhase='UPDATE',quranLocationStatus='PENDING',
+                captionEvidence='PRIMARY_ASR_CANONICAL_CONSENSUS',
+                recitation_occurrence_id=self.occurrence_id,
+                caption_basis='ORDERED_ASR_CANONICAL_TEXT_CONSENSUS',
+                original_recognition_source=deepcopy(src),independent_acoustic_verification=False,
+                context_inferred_word_indices=[],has_unverified_context_words=False,
+                counts_as_current_update_progress=False,current_recognized_word_count=0)]
+
 
         def _pub_log(self,event,**data):
             self.publication_events.append(dict(event=event,**deepcopy(data)))
@@ -524,7 +688,8 @@ def install(env, WorkingE):
                 if self._publication_scope_hold:
                     return [m for m in messages if not m.get('surah')]
                 if self.surah is None:
-                    return messages+self._early(hypothesis)
+                    return (self._prayer_caption(hypothesis,messages) if getattr(self,'_require_located_publication',False)
+                            else messages+self._early(hypothesis))
                 self._reconcile(messages)
                 if self._conflict_until:
                     epoch,end=self._conflict_until
@@ -536,7 +701,7 @@ def install(env, WorkingE):
                 for message in output:
                     message['publication_open_gaps']={f'{occ}:{s}:{a}':sorted(js) for (occ,s,a),js in self._open_publication_gaps.items() if js}
                     message['publication_underlying_cursor']=[self.surah,self.ayah]
-                return output
+                return self._prayer_caption(hypothesis,output) if getattr(self,'_require_located_publication',False) else output
             finally:self._publication_active=False
 
     return TextFirstQuranTracker

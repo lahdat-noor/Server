@@ -3298,8 +3298,8 @@ async def upload_audio_context(
                             int(round(recovery_duration * AUDIO_CONTEXT_SAMPLE_RATE)) if recovery_used
                             else state.inference_window_length_samples)
                     matching_transcription = transcription
-                    # The admitted prayer sender requires verse coordinates.
-                    # Do not count an unlocated preview as already delivered.
+                    # Located deliveries and scoped caption previews remain
+                    # separate; previews never count as numbered cursor progress.
                     current_recognition().word_progress._require_located_publication = prayer_runtime is not None
                     if prayer_runtime is not None and prayer_runtime.next_occurrence_pending:
                         if fresh_prayer_query and current_recognition().word_progress.begin_prayer_occurrence(
@@ -3457,8 +3457,10 @@ async def upload_audio_context(
                             # Reassign presentation ordinals after state events so wire
                             # order is monotonic. Original matching messages stay intact.
                             for message in messages:
-                                if message.get('safety') == 'SAFE_TO_DISPLAY' and message.get('text'):
-                                    if (getattr(prayer_runtime, 'external_azure', False) and
+                                if message.get('safety') == 'SAFE_TO_DISPLAY' and (message.get('text') or
+                                        message.get('quranPreviewVersion')==1 and message.get('quranPreviewPhase')=='CANCEL'):
+                                    if (getattr(prayer_runtime, 'external_azure', False)
+                                            and message.get('quranPreviewPhase')!='CANCEL' and
                                             not prayer_runtime.admit_quran_display(current_recognition(), message, basmala_source_end)):
                                         continue
                                     if message.get('surah') not in (None,1) and ameen_presentation:
