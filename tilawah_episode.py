@@ -23,6 +23,8 @@ def close(p,reason):
     e=getattr(p,'tilawah_episode',None)
     if e is not None:
         e['phase']='CLOSED';e['closedReason']=reason
+        probe=getattr(p,'standing_probe',None)
+        if probe and probe.get('tilawahEpisode'):p.standing_probe=None
 
 
 def _valid(p,s,ready=False):
@@ -61,9 +63,10 @@ def accepted_cue(p,s,before,evidence,reason):
     if not e:return
     after=p.machine.state
     first=(before=='STANDING_RECITATION' and after=='TILAWAH_PENDING' and reason=='TRANSITION')
-    second=(before==after=='TILAWAH_PENDING' and reason=='AMBIGUOUS_POSTURE_CUE_OBSERVED')
+    second=(before in ('TILAWAH_PENDING','TILAWAH_SUJUD') and after=='TILAWAH_PENDING'
+            and reason=='AMBIGUOUS_POSTURE_CUE_OBSERVED')
     if evidence.get('cue')!='TAKBIR' or not (first or second):
-        if after not in ('STANDING_RECITATION','TILAWAH_PENDING'):close(p,'SUPERSEDED_MOVEMENT')
+        if after not in ('STANDING_RECITATION','TILAWAH_PENDING','TILAWAH_SUJUD'):close(p,'SUPERSEDED_MOVEMENT')
         return
     b=getattr(p,'bridge',None);start=evidence.get('sourceSampleStart');end=evidence.get('sourceSampleEnd')
     identity=getattr(b,'identity',None)
@@ -95,6 +98,20 @@ def _local(p,s):
     db=s.environment['AYAH_WORDS'];key=e['marker'];nxt=(key[0],key[1]+1)
     if nxt not in db:return None
     return e,db,key,nxt
+
+
+def activate_primary(p,s):
+    """The accepted pair opens checking only, after cue boundaries are committed."""
+    e=_valid(p,s,True)
+    if not e or e['phase']!='READY' or e.get('primaryStarted') or p.machine.state!='TILAWAH_PENDING':return
+    start=max(e['takbirs'][-1]['end'],p.evidence.last_cue_end)
+    p.standing_probe=dict(start=start,end=start,expires=start+128000,hard_end=start+480000,
+        epoch=e['takbirs'][-1]['epoch'],state=p.machine.state,generation=p.recitation_generation,
+        kind='CONTINUATION',progress=[],progress_end=start,progress_sources=[])
+    e['primaryStarted']=True
+    bind_probe(p,s)
+    p.recovery_log.append(dict(reason='TWO_TAKBIR_OPENS_CHECK_ONLY',state=p.machine.state,start=start))
+    p.recovery_log=p.recovery_log[-128:]
 
 
 def probe_kind(p,s,text,strict_kind):
@@ -143,6 +160,11 @@ def _verified_words(words,db,key,nxt):
         if (nxt[0],a) not in db:break
         target+=db[nxt[0],a][0]
     if words==target[:len(words)] and len(words)<=len(target):return True
+    # Permit a nearby later ayah only when its heard prefix identifies exactly
+    # one local canonical location. No skipped words become acoustic evidence.
+    hits=[(k,j) for k in (key,nxt,(nxt[0],nxt[1]+1),(nxt[0],nxt[1]+2)) if k in db
+          for j in range(len(db[k][0])-len(words)+1) if db[k][0][j:j+len(words)]==words]
+    if len(hits)==1 and hits[0][1]==0 and nxt[1]<hits[0][0][1]<=nxt[1]+2:return True
     # Repeated marker words must be an actual canonical suffix; never manufacture
     # the next ayah or advance the cursor based on a missed Azure opening.
     prior=db[key][0]

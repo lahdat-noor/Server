@@ -484,7 +484,9 @@ class PrayerRuntime:
         self.quran_expectation=None;self.quran_observations=[];self.standing_probe=None
         self.known_standing_boundary=None
         if not tilawah:self.recitation_generation+=1
-        if tilawah:self.machine.marker=None
+        if tilawah:
+            self.machine.marker=None
+            self.tilawah_acoustic_generation=self.recitation_generation
         if hasattr(self,'revision'):self.revision+=1
         supported=self.rakah_confidence=='SUPPORTED'
         self.sync.set_sync_status('prayer','SUPPORTED' if supported else 'UNCERTAIN',
@@ -665,7 +667,14 @@ class PrayerRuntime:
                 reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
             elif before=='DUA' and evidence['cue']=='TASLEEM' and self.standing_confidence=='UNCERTAIN':
                 self.machine.state='TASLEEM_OBSERVED';reason='TRANSITION'
-            elif evidence['cue']=='TAKBIR' and before=='TILAWAH_PENDING':
+            elif evidence['cue']=='TAKBIR' and before in ('TILAWAH_PENDING','TILAWAH_SUJUD'):
+                # Once the accepted pair has opened its check, a further fresh
+                # movement cue supersedes it without inventing a known posture.
+                from tilawah_episode import _valid
+                episode=_valid(self,session)
+                if episode and episode['phase']=='READY':
+                    self.machine.state='POST_SUJUD_UNCERTAIN';self.machine.marker=None
+                else:self.machine.state='TILAWAH_PENDING'
                 reason='AMBIGUOUS_POSTURE_CUE_OBSERVED'
             elif evidence['cue']=='TASMI' and before in ('SUJUD_SECOND','MIDDLE_TASHAHHUD','POST_SUJUD_UNCERTAIN'):
                 # A distinctive current rising phrase may recover posture even
@@ -762,6 +771,8 @@ class PrayerRuntime:
                     and self.rakah_confidence=='SUPPORTED' else None)
                 if self.standing_probe is not None and self.standing_probe['start']<evidence['acousticIslandEnd']:
                     self.standing_probe=None # common path: Azure overrides commit_cue
+                from tilawah_episode import activate_primary
+                activate_primary(self,session)
                 events.append(self.event(session, before, evidence))
                 if (reason == 'TRANSITION' and self.machine.state == 'PRAYER_START'
                         and before in ('OFFLINE', 'ALIGNING_ROWS', 'SUJUD_SECOND', 'MIDDLE_TASHAHHUD', 'GROUP_COMPLETE')):

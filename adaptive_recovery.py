@@ -127,6 +127,11 @@ class AdaptiveSingleWordRecovery:
         """
         from hashlib import sha256
         db=self.db;source=tracker._source
+        # A verified Tilawah return retains its cursor, but omitted Quran is
+        # not publishable context in this recitation generation.
+        runtime=getattr(self.env.get('recognition_session'),'prayer',None)
+        if runtime is not None and getattr(runtime,'tilawah_acoustic_generation',None)==runtime.recitation_generation:
+            return []
         if not self.fresh_update(tracker) or left_key not in db or target not in db:
             return []
         if forward_confirmed:
