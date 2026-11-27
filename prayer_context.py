@@ -61,7 +61,7 @@ class Context:
     @property
     def event_driven(self):
         # Saved groups guide Quran lookup; they are not night-prayer ending proof.
-        return self.prayer_name in ('Taraweeh', 'Qiyam')
+        return self.prayer_name in ('Taraweeh', 'Qiyam', 'UNSPECIFIED_PRAYER')
 
     def scheduled_readings(self, group_id, rakah):
         return tuple(r for r in self.readings if r.group_id == group_id and r.rakah_number == rakah)
@@ -104,15 +104,19 @@ def parse_context(raw, ayah_lengths):
             raise ContextError('PRAYER_STRUCTURE_REQUIRED: rehearsal needs an explicit prayer and schemaVersion 1 context; no prayer or rakah count is assumed')
         raise ContextError('Wrapper schemaVersion 1 required')
     name = p.get('prayerName')
-    if name not in (*FARD, 'Taraweeh', 'Qiyam'):
+    if name == 'Other':
+        name = 'UNSPECIFIED_PRAYER'  # Compatibility with earlier open-ended clients.
+    if name not in (*FARD, 'Taraweeh', 'Qiyam', 'UNSPECIFIED_PRAYER'):
         raise ContextError('Unknown prayerName')
     structure_mode = data.get('structureMode', 'PLANNED')
     if structure_mode not in ('PLANNED','OPEN_ENDED'):
         raise ContextError('Unknown structureMode')
-    if structure_mode == 'OPEN_ENDED' and (name not in ('Taraweeh','Qiyam')
+    if name == 'UNSPECIFIED_PRAYER' and structure_mode != 'OPEN_ENDED':
+        raise ContextError('UNSPECIFIED_PRAYER requires OPEN_ENDED')
+    if structure_mode == 'OPEN_ENDED' and (name not in ('Taraweeh','Qiyam','UNSPECIFIED_PRAYER')
             or data.get('structureIntent') != 'INTENTIONALLY_UNSPECIFIED'
-            or data.get('planLoadStatus') != 'SUCCESS_ABSENT'):
-        raise ContextError('OPEN_ENDED requires explicit unspecified night structure after successful absent-plan read')
+            or data.get('planLoadStatus') != ('NOT_APPLICABLE' if name == 'UNSPECIFIED_PRAYER' else 'SUCCESS_ABSENT')):
+        raise ContextError('OPEN_ENDED requires explicit unspecified context and matching plan provenance')
     for flag in ('hasPrayer', 'hasPlan'):
         if type(p.get(flag)) is not bool:
             raise ContextError('Boolean ' + flag + ' required')
@@ -123,9 +127,9 @@ def parse_context(raw, ayah_lengths):
     if type(day) is float and day.is_integer():
         day = int(day)
     integer(day, 'dayId', maximum=31)
-    integer(p.get('prayerId'), 'prayerId', maximum=7)
+    integer(p.get('prayerId'), 'prayerId', maximum=8)
     expected_id = {'Fajr': 1, 'Dhuhr': 2, 'Asr': 3, 'Maghrib': 4, 'Isha': 5,
-                   'Taraweeh': 6, 'Qiyam': 7}[name]
+                   'Taraweeh': 6, 'Qiyam': 7, 'UNSPECIFIED_PRAYER': 8}[name]
     if p['prayerId'] != expected_id:
         raise ContextError('prayerId/name mismatch')
     from datetime import date
@@ -283,7 +287,7 @@ def accepted_context_summary(context):
         hasWitr=any(g.section=='witr' for g in context.groups),
         hasShaf=any(g.section=='shaf' for g in context.groups),
         duaPolicy=context.dua_policy, tilawahPolicy=context.tilawah_policy,
-        eventDrivenNightPrayer=context.event_driven)
+        eventDrivenNightPrayer=context.prayer_name in ('Taraweeh', 'Qiyam'))
 
 
 def log_context(prefix, record):
